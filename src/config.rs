@@ -1,0 +1,408 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct EnvEntry {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HubAppEntry {
+    #[serde(default = "default_app_id")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub subtitle: String,
+    /// Local .exe path for native docked apps; empty when `WebUrl` is set.
+    #[serde(default)]
+    pub executable_path: String,
+    /// Optional URL for built-in Shared-WebView2 tabs (e.g. Facebook, Instagram, Threads, YouTube).
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub arguments: String,
+    #[serde(default)]
+    pub wake_arguments: String,
+    #[serde(default)]
+    pub open_on_startup: bool,
+    #[serde(default)]
+    pub top_crop_px: i32,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default = "default_sleep_policy")]
+    pub sleep_policy: String,
+    #[serde(default = "default_sleep_minutes")]
+    pub sleep_after_minutes: i32,
+    #[serde(default)]
+    pub git_hub_repo: String,
+    #[serde(default)]
+    pub asset_pattern: String,
+    #[serde(default)]
+    pub installed_version: String,
+    #[serde(default)]
+    pub environment: Vec<EnvEntry>,
+}
+
+fn default_app_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU32 = AtomicU32::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    format!("{:08x}{:04x}", (n & 0xFFFF_FFFF) as u32, seq & 0xFFFF)
+}
+
+fn default_category() -> String {
+    "Other".to_string()
+}
+
+fn default_sleep_policy() -> String {
+    "AfterIdle".to_string()
+}
+
+fn default_sleep_minutes() -> i32 {
+    5
+}
+
+impl Default for HubAppEntry {
+    fn default() -> Self {
+        Self {
+            id: default_app_id(),
+            name: String::new(),
+            subtitle: String::new(),
+            executable_path: String::new(),
+            web_url: String::new(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: default_category(),
+            sleep_policy: default_sleep_policy(),
+            sleep_after_minutes: default_sleep_minutes(),
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        }
+    }
+}
+
+impl HubAppEntry {
+    pub fn is_web_app(&self) -> bool {
+        !self.web_url.trim().is_empty()
+    }
+
+    pub fn resolved_executable_path(&self) -> String {
+        expand_env_vars(&self.executable_path)
+    }
+
+    pub fn exists_or_web(&self) -> bool {
+        if self.is_web_app() {
+            return true;
+        }
+        let exe = self.resolved_executable_path();
+        !exe.is_empty() && Path::new(&exe).is_file()
+    }
+
+    pub fn detect_installed_version(&self) -> String {
+        if self.is_web_app() {
+            return "Web".to_string();
+        }
+        let exe = self.resolved_executable_path();
+        if !exe.is_empty() && Path::new(&exe).is_file() {
+            if let Some(v) = crate::sys::get_file_version(&exe) {
+                let norm = Self::normalize_version(&v);
+                if !norm.is_empty() && norm != "0.0.0.0" && norm != "0.0.0" {
+                    return norm;
+                }
+            }
+        }
+        Self::normalize_version(&self.installed_version)
+    }
+
+    pub fn normalize_version(raw: &str) -> String {
+        let mut s = raw.trim();
+        if let Some(rest) = s.strip_prefix('v').or_else(|| s.strip_prefix('V')) {
+            s = rest;
+        }
+        if let Some(idx) = s.find(|c| c == ' ' || c == '+') {
+            s = &s[..idx];
+        }
+        s.trim().to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HubConfig {
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub close_children_on_quit: bool,
+    #[serde(default)]
+    pub auto_mute_other_audio: bool,
+    #[serde(default = "default_true")]
+    pub cap_background_cpu: bool,
+    #[serde(default)]
+    pub share_child_webview2_data: bool,
+    #[serde(default = "default_true")]
+    pub web_adblock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub web_sponsorblock_enabled: bool,
+    /// YouTube video codec policy: "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
+    #[serde(default = "default_yt_codec")]
+    pub yt_codec_mode: String,
+    #[serde(default = "default_true")]
+    pub web_optimize_media: bool,
+    #[serde(default = "default_neg_one")]
+    pub window_x: i32,
+    #[serde(default = "default_neg_one")]
+    pub window_y: i32,
+    #[serde(default = "default_win_w")]
+    pub window_width: i32,
+    #[serde(default = "default_win_h")]
+    pub window_height: i32,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default)]
+    pub apps: Vec<HubAppEntry>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_yt_codec() -> String {
+    "BlockAv1".to_string()
+}
+fn default_neg_one() -> i32 {
+    i32::MIN
+}
+fn default_win_w() -> i32 {
+    1280
+}
+fn default_win_h() -> i32 {
+    820
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            close_children_on_quit: true,
+            auto_mute_other_audio: false,
+            cap_background_cpu: true,
+            share_child_webview2_data: false,
+            web_adblock_enabled: true,
+            web_sponsorblock_enabled: true,
+            yt_codec_mode: default_yt_codec(),
+            web_optimize_media: true,
+            window_x: i32::MIN,
+            window_y: i32::MIN,
+            window_width: 1280,
+            window_height: 820,
+            window_maximized: false,
+            apps: Vec::new(),
+        }
+    }
+}
+
+impl HubConfig {
+    pub fn config_dir() -> PathBuf {
+        let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(appdata).join("RustHub")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.json")
+    }
+
+    pub fn shared_webview_data_dir() -> PathBuf {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(local).join("RustHub").join("SharedWebView2")
+    }
+
+    /// Separate UDF for standalone child Tauri/Pake WebView2 apps so they NEVER collide with RustHub's SharedWebView2.
+    pub fn child_shared_webview_data_dir() -> PathBuf {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(local).join("RustHub").join("ChildSharedWebView2")
+    }
+
+    pub fn adblock_dir() -> PathBuf {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(local).join("RustHub").join("adblock")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if !path.exists() {
+            let defaults = Self::create_default();
+            defaults.save();
+            return defaults;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(_) => {
+                // Transient I/O lock or permission error -> do NOT overwrite user's config.json on disk!
+                return Self::create_default();
+            }
+        };
+        let clean = raw.trim_start_matches('\u{feff}');
+        if let Ok(mut cfg) = serde_json::from_str::<HubConfig>(clean) {
+            if Self::ensure_known_repo_metadata(&mut cfg) {
+                cfg.save();
+            }
+            return cfg;
+        }
+        // Corrupt JSON -> preserve a timestamped backup before regenerating defaults
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = path.with_file_name(format!("config.json.bak.{ts}"));
+        let _ = fs::copy(&path, &backup);
+        let defaults = Self::create_default();
+        defaults.save();
+        defaults
+    }
+
+    fn ensure_known_repo_metadata(cfg: &mut HubConfig) -> bool {
+        let mut changed = false;
+        for a in &mut cfg.apps {
+            if a.id.eq_ignore_ascii_case("ytm-rs") {
+                if a.git_hub_repo.is_empty() {
+                    a.git_hub_repo = "grapedjuice/ytm-rs".into();
+                    changed = true;
+                }
+                if a.asset_pattern.is_empty() {
+                    a.asset_pattern = "ytm-rs-portable-*.zip".into();
+                    changed = true;
+                }
+                if a.category.is_empty() || a.category == "Other" {
+                    a.category = "Music".into();
+                    a.sleep_policy = "Never".into();
+                    a.sleep_after_minutes = 0;
+                    changed = true;
+                }
+            } else if a.id.eq_ignore_ascii_case("spotifast") {
+                if a.git_hub_repo.is_empty() {
+                    a.git_hub_repo = "crmne/spotifast".into();
+                    changed = true;
+                }
+                if a.asset_pattern.is_empty() {
+                    a.asset_pattern = "spotifast-*-x86_64-pc-windows-msvc.zip".into();
+                    changed = true;
+                }
+                if a.category.is_empty() || a.category == "Other" {
+                    a.category = "Music".into();
+                    a.sleep_policy = "Never".into();
+                    a.sleep_after_minutes = 0;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn save(&self) {
+        let dir = Self::config_dir();
+        let _ = fs::create_dir_all(&dir);
+        let path = Self::config_path();
+        let tmp = dir.join("config.json.tmp");
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            if fs::write(&tmp, json.as_bytes()).is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::copy(&tmp, &path);
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    pub fn create_default() -> Self {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        let programs = PathBuf::from(local).join("Programs");
+        let mut cfg = Self::default();
+        cfg.apps.push(HubAppEntry {
+            id: "ytm-rs".into(),
+            name: "YT Music".into(),
+            subtitle: "ytm-rs · YouTube Music".into(),
+            executable_path: programs
+                .join("ytm-rs")
+                .join("ytm-rs.exe")
+                .to_string_lossy()
+                .into_owned(),
+            web_url: String::new(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Music".into(),
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
+            git_hub_repo: "grapedjuice/ytm-rs".into(),
+            asset_pattern: "ytm-rs-portable-*.zip".into(),
+            installed_version: String::new(),
+            environment: vec![EnvEntry {
+                key: "YTM_NATIVE_TITLEBAR".into(),
+                value: "1".into(),
+            }],
+        });
+        cfg.apps.push(HubAppEntry {
+            id: "spotifast".into(),
+            name: "Spotifast".into(),
+            subtitle: "Spotifast · Spotify".into(),
+            executable_path: programs
+                .join("Spotifast")
+                .join("spotifast.exe")
+                .to_string_lossy()
+                .into_owned(),
+            web_url: String::new(),
+            arguments: String::new(),
+            wake_arguments: "show".into(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Music".into(),
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
+            git_hub_repo: "crmne/spotifast".into(),
+            asset_pattern: "spotifast-*-x86_64-pc-windows-msvc.zip".into(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        });
+        cfg
+    }
+}
+
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(end_rel) = input[i + 1..].find('%') {
+                let var_name = &input[i + 1..i + 1 + end_rel];
+                if !var_name.is_empty() {
+                    if let Ok(val) = std::env::var(var_name) {
+                        out.push_str(&val);
+                        i += end_rel + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}

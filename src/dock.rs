@@ -1,0 +1,1849 @@
+use crate::audio::{self, AudioState};
+use crate::config::{HubAppEntry, HubConfig};
+use crate::pip::PipHostWindow;
+use crate::sys::{
+    can_control_process, get_process_image_path, get_process_tree_working_set_bytes,
+    get_window_class, get_window_exstyle, get_window_pid, get_window_style, get_window_title,
+    is_process_running_by_exe, kill_process_tree_filtered, refresh_notification_area,
+    resume_process_tree_filtered, set_dwm_corner_pref,
+    set_process_tree_background_efficiency_filtered, set_window_aumid, set_window_long,
+    suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit, window_dpi_scale,
+    ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+};
+use crate::webview::{SharedWebEngine, WebTabSlot};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetParent, GetWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE, WM_USER,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
+};
+
+pub const WM_LAUNCH_RESULT: u32 = WM_USER + 201;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabState {
+    Idle,
+    Launching,
+    Embedded,
+    Detached,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningWindowInfo {
+    pub hwnd: HWND,
+    #[allow(dead_code)]
+    pub pid: u32,
+    pub title: String,
+    pub exe_path: String,
+    pub process_name: String,
+}
+
+pub struct LaunchResultMsg {
+    pub tab_uid: u64,
+    pub gen: u32,
+    pub hwnd: Option<HWND>,
+    pub error: Option<String>,
+}
+
+static NEXT_TAB_UID: AtomicU64 = AtomicU64::new(1);
+
+pub struct TabInstance {
+    pub uid: u64,
+    pub app: HubAppEntry,
+    pub state: TabState,
+    pub status_message: String,
+    pub live_title: String,
+    pub is_active: bool,
+    pub is_sleeping: bool,
+    pub has_active_audio: bool,
+    pub is_audio_muted: bool,
+
+    // Native docked .exe fields
+    pub child_hwnd: HWND,
+    pub child_pid: u32,
+    owner_hwnd: HWND,
+    orig_style: isize,
+    orig_exstyle: isize,
+    orig_rect: RECT,
+    was_zoomed: bool,
+    has_saved_styles: bool,
+    last_crop_w: i32,
+    last_crop_h: i32,
+    last_crop_px: i32,
+    has_crop_rgn: bool,
+    last_synced_x: i32,
+    last_synced_y: i32,
+    last_synced_w: i32,
+    last_synced_h: i32,
+    pub(crate) uses_shared_child_wv2: bool,
+    launch_gen: Arc<AtomicU32>,
+    eff_gen: Arc<AtomicU32>,
+
+    // Shared WebView2 slot (Some when app.is_web_app())
+    pub web_slot: Option<Rc<RefCell<WebTabSlot>>>,
+
+    // Picture-in-Picture floating host
+    pub pip: Option<PipHostWindow>,
+    pub pip_crop_mode: bool,
+
+    // Per-tab nested Job Object for 0% overhead OS-kernel background CPU cap & crash-safe kill-on-close
+    tab_cpu_job: Option<TabCpuCapJob>,
+    cap_bg_cpu_enabled: bool,
+    close_children_on_quit: bool,
+
+    inactive_since: Option<Instant>,
+}
+
+impl TabInstance {
+    pub fn new(app: HubAppEntry, owner_hwnd: HWND) -> Self {
+        let title = app.name.clone();
+        Self {
+            uid: NEXT_TAB_UID.fetch_add(1, Ordering::Relaxed),
+            app,
+            state: TabState::Idle,
+            status_message: String::new(),
+            live_title: title,
+            is_active: false,
+            is_sleeping: false,
+            has_active_audio: false,
+            is_audio_muted: false,
+            child_hwnd: HWND::default(),
+            child_pid: 0,
+            owner_hwnd,
+            orig_style: 0,
+            orig_exstyle: 0,
+            orig_rect: RECT::default(),
+            was_zoomed: false,
+            has_saved_styles: false,
+            last_crop_w: 0,
+            last_crop_h: 0,
+            last_crop_px: 0,
+            has_crop_rgn: false,
+            last_synced_x: i32::MIN,
+            last_synced_y: i32::MIN,
+            last_synced_w: 0,
+            last_synced_h: 0,
+            uses_shared_child_wv2: false,
+            launch_gen: Arc::new(AtomicU32::new(0)),
+            eff_gen: Arc::new(AtomicU32::new(0)),
+            web_slot: None,
+            pip: None,
+            pip_crop_mode: false,
+            tab_cpu_job: None,
+            cap_bg_cpu_enabled: true,
+            close_children_on_quit: true,
+            inactive_since: None,
+        }
+    }
+
+    pub fn web_slot_id(&self) -> Option<u32> {
+        self.web_slot.as_ref().map(|s| s.borrow().slot_id)
+    }
+
+    pub fn set_close_children_on_quit(&mut self, enable: bool) {
+        self.close_children_on_quit = enable;
+        if let Some(ref mut job) = self.tab_cpu_job {
+            job.set_kill_on_close(enable);
+        }
+    }
+
+    pub fn is_web(&self) -> bool {
+        self.app.is_web_app()
+    }
+
+    pub fn is_in_pip(&self) -> bool {
+        self.pip.is_some()
+    }
+
+    pub fn is_child_alive(&self) -> bool {
+        if self.is_web() {
+            return self.web_slot.is_some();
+        }
+        !self.child_hwnd.0.is_null() && unsafe { IsWindow(self.child_hwnd).as_bool() }
+    }
+
+    pub fn set_cap_bg_cpu_enabled(&mut self, enabled: bool) {
+        self.cap_bg_cpu_enabled = enabled;
+        self.apply_efficiency_for_state(!self.is_active && !self.is_in_pip());
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        if active {
+            self.inactive_since = None;
+            self.wake_now();
+            self.apply_efficiency_for_state(false);
+        } else {
+            self.inactive_since = Some(Instant::now());
+            if !self.is_in_pip() {
+                self.apply_efficiency_for_state(true);
+            }
+        }
+    }
+
+    pub fn launch_or_attach(
+        &mut self,
+        owner_hwnd: HWND,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+        share_child_wv2: bool,
+        web_engine: &SharedWebEngine,
+    ) {
+        self.owner_hwnd = owner_hwnd;
+        if self.is_web() {
+            // If retrying after a WebView2 error/crash, dispose the broken slot first so Retry creates a fresh tab!
+            let need_recreate = match &self.web_slot {
+                None => true,
+                Some(s) => s.borrow().error.is_some() || s.borrow().closed || self.state == TabState::Error,
+            };
+            if need_recreate {
+                if let Some(old) = self.web_slot.take() {
+                    WebTabSlot::close_rc(&old);
+                }
+                let slot = web_engine.create_tab_slot(
+                    &self.app.id,
+                    &self.app.web_url,
+                    owner_hwnd,
+                    content_client_rect,
+                    self.is_active && hub_visible,
+                );
+                self.web_slot = Some(slot);
+                self.state = TabState::Launching;
+                self.status_message = format!("Đang mở {}...", self.app.name);
+            } else {
+                self.wake_now();
+                self.state = TabState::Embedded;
+                self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+            }
+            return;
+        }
+
+        if self.state == TabState::Launching {
+            return;
+        }
+        if self.is_child_alive()
+            && !owner_hwnd.0.is_null()
+            && unsafe { GetWindow(self.child_hwnd, GW_OWNER) }.ok() == Some(owner_hwnd)
+        {
+            self.wake_now();
+            self.state = TabState::Embedded;
+            self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+            self.focus_child(hub_visible);
+            return;
+        }
+
+        let exe = self.app.resolved_executable_path();
+        if exe.is_empty() || !Path::new(&exe).is_file() {
+            self.state = TabState::Error;
+            self.status_message = format!("Không tìm thấy file thực thi: {exe}");
+            return;
+        }
+
+        let gen = self.launch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.uses_shared_child_wv2 = share_child_wv2;
+        self.state = TabState::Launching;
+        self.status_message = format!("Đang khởi động {}...", self.app.name);
+
+        let app_clone = self.app.clone();
+        let tab_uid = self.uid;
+        let owner_raw = owner_hwnd.0 as usize;
+        let gen_arc = self.launch_gen.clone();
+
+        std::thread::spawn(move || {
+            let owner = HWND(owner_raw as *mut _);
+            let mut spawned_pid: Option<u32> = None;
+            let mut found = find_main_window_by_exe(&exe, owner);
+            if found.is_none() {
+                let already = is_process_running_by_exe(&exe);
+                let args = if already && !app_clone.wake_arguments.is_empty() {
+                    app_clone.wake_arguments.clone()
+                } else {
+                    app_clone.arguments.clone()
+                };
+                let mut cmd = Command::new(&exe);
+                if let Some(dir) = Path::new(&exe).parent() {
+                    cmd.current_dir(dir);
+                }
+                if !args.trim().is_empty() {
+                    for part in split_args(&args) {
+                        cmd.arg(part);
+                    }
+                }
+                // RustHub Host Contract
+                cmd.env("RUSTHUB_HOST", "1");
+                cmd.env("RUSTHUB_NO_TRAY", "1");
+                cmd.env("RUSTHUB_NO_TITLEBAR", "1");
+                // Zero-feature-loss WebView2 / Tauri optimization
+                if std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_err() {
+                    cmd.env(
+                        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate --renderer-process-limit=2 --disk-cache-size=104857600",
+                    );
+                }
+                if share_child_wv2 {
+                    // Use dedicated ChildSharedWebView2 folder so child Tauri/Pake apps NEVER collide with RustHub's SharedWebView2!
+                    let shared = HubConfig::child_shared_webview_data_dir();
+                    let _ = std::fs::create_dir_all(&shared);
+                    cmd.env("WEBVIEW2_USER_DATA_FOLDER", shared);
+                }
+                for env in &app_clone.environment {
+                    if !env.key.is_empty() {
+                        cmd.env(&env.key, &env.value);
+                    }
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        let launched_pid = child.id();
+                        spawned_pid = Some(launched_pid);
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_secs(15)
+                            && gen_arc.load(Ordering::SeqCst) == gen
+                        {
+                            found = find_main_window_by_pid(launched_pid, owner)
+                                .or_else(|| find_main_window_by_exe(&exe, owner));
+                            if found.is_some() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(70));
+                        }
+                        if gen_arc.load(Ordering::SeqCst) != gen {
+                            // User cancelled/closed the tab mid-launch -> clean up the spawned process cleanly!
+                            kill_process_tree_filtered(launched_pid, share_child_wv2);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        post_launch_result(
+                            owner,
+                            LaunchResultMsg {
+                                tab_uid,
+                                gen,
+                                hwnd: None,
+                                error: Some(format!("Lỗi khởi động: {e}")),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                if let Some(lpid) = spawned_pid {
+                    kill_process_tree_filtered(lpid, share_child_wv2);
+                }
+                return;
+            }
+            if found.is_some() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                if let Some(lpid) = spawned_pid {
+                    kill_process_tree_filtered(lpid, share_child_wv2);
+                }
+                return;
+            }
+            post_launch_result(
+                owner,
+                LaunchResultMsg {
+                    tab_uid,
+                    gen,
+                    hwnd: found,
+                    error: if found.is_none() {
+                        Some(format!("Không tìm thấy cửa sổ của {} (quá thời gian chờ).", app_clone.name))
+                    } else {
+                        None
+                    },
+                },
+            );
+        });
+    }
+
+    pub fn handle_launch_result(
+        &mut self,
+        res: LaunchResultMsg,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) {
+        if res.gen != self.launch_gen.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(hwnd) = res.hwnd {
+            self.attach_native_window(hwnd, self.owner_hwnd, content_client_rect, content_screen_rect, hub_visible);
+        } else {
+            self.state = TabState::Error;
+            self.status_message = res.error.unwrap_or_else(|| "Không thể gắn cửa sổ.".into());
+        }
+    }
+
+    pub fn attach_existing_window(
+        &mut self,
+        hwnd: HWND,
+        owner_hwnd: HWND,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) {
+        self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        self.attach_native_window(hwnd, owner_hwnd, content_client_rect, content_screen_rect, hub_visible);
+    }
+
+    /// Owned Borderless Top-Level Docking — 100% NVIDIA OpenGL / RTX 3070 & WebView2 safe!
+    fn attach_native_window(
+        &mut self,
+        hwnd: HWND,
+        owner_hwnd: HWND,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) {
+        unsafe {
+            if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+                self.state = TabState::Error;
+                self.status_message = "Cửa sổ mục tiêu đã đóng.".into();
+                return;
+            }
+            self.owner_hwnd = owner_hwnd;
+            let pid = get_window_pid(hwnd);
+            if !can_control_process(pid) {
+                self.child_hwnd = HWND::default();
+                self.child_pid = 0;
+                self.has_saved_styles = false;
+                self.state = TabState::Error;
+                self.status_message =
+                    "Không thể gắn cửa sổ đang chạy quyền Administrator (UIPI). Hãy chạy cửa sổ đó ở quyền thường hoặc chạy RustHub với Administrator."
+                        .into();
+                return;
+            }
+            self.child_hwnd = hwnd;
+            self.child_pid = pid;
+            self.is_sleeping = false;
+            self.last_crop_w = 0;
+            self.last_crop_h = 0;
+            self.last_synced_x = i32::MIN;
+            self.last_synced_y = i32::MIN;
+            self.last_synced_w = 0;
+            self.last_synced_h = 0;
+
+            let title = get_window_title(hwnd);
+            if !title.is_empty() {
+                self.live_title = title;
+            }
+
+            self.was_zoomed = IsZoomed(hwnd).as_bool();
+            if IsIconic(hwnd).as_bool() || self.was_zoomed {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+
+            if !self.has_saved_styles {
+                self.orig_style = get_window_style(hwnd);
+                self.orig_exstyle = get_window_exstyle(hwnd);
+                let _ = GetWindowRect(hwnd, &mut self.orig_rect);
+                self.has_saved_styles = true;
+            }
+
+            let _ = ShowWindow(hwnd, SW_HIDE);
+
+            let strip_style = (WS_CAPTION.0
+                | WS_THICKFRAME.0
+                | WS_MINIMIZEBOX.0
+                | WS_MAXIMIZEBOX.0
+                | WS_SYSMENU.0
+                | WS_CHILD.0
+                | WS_BORDER.0
+                | WS_DLGFRAME.0
+                | WS_MAXIMIZE.0
+                | WS_MINIMIZE.0) as isize;
+            let mut style = self.orig_style & !strip_style;
+            style |= (WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
+
+            let strip_ex = (WS_EX_DLGMODALFRAME.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_STATICEDGE.0
+                | WS_EX_APPWINDOW.0) as isize;
+            let mut ex_style = self.orig_exstyle & !strip_ex;
+            ex_style |= WS_EX_TOOLWINDOW.0 as isize;
+
+            set_window_long(hwnd, GWL_STYLE, style);
+            set_window_long(hwnd, GWL_EXSTYLE, ex_style);
+            if !owner_hwnd.0.is_null() {
+                set_window_long(hwnd, GWLP_HWNDPARENT, owner_hwnd.0 as isize);
+                if GetWindow(hwnd, GW_OWNER).ok() != Some(owner_hwnd) {
+                    // Roll back hidden/borderless styles before aborting so the user's window is NEVER stranded invisible!
+                    set_window_long(hwnd, GWL_STYLE, self.orig_style);
+                    set_window_long(hwnd, GWL_EXSTYLE, self.orig_exstyle);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(
+                        hwnd,
+                        if self.was_zoomed {
+                            SW_SHOWMAXIMIZED
+                        } else {
+                            SW_SHOWNORMAL
+                        },
+                    );
+                    self.child_hwnd = HWND::default();
+                    self.child_pid = 0;
+                    self.has_saved_styles = false;
+                    self.state = TabState::Error;
+                    self.status_message =
+                        "Windows (UIPI) từ chối gắn cửa sổ này — kiểm tra quyền Administrator."
+                            .into();
+                    return;
+                }
+            }
+
+            // Per-tab Job Object enforces both background CPU cap & crash-safe kill-on-close
+            // while releasing cleanly without killing when the user explicitly detaches the window!
+            // Skip Job assignment for shared-UDF child WebView2 apps so capping/closing App A never affects sibling App B's shared msedgewebview2.exe.
+            self.tab_cpu_job = if self.uses_shared_child_wv2 {
+                None
+            } else {
+                TabCpuCapJob::create_for_pid(pid, self.close_children_on_quit)
+            };
+            set_window_aumid(hwnd, Some(APP_USER_MODEL_ID));
+            set_dwm_corner_pref(hwnd, DWMWCP_DONOTROUND);
+
+            let target = self.compute_target_screen_rect(content_screen_rect);
+            let tw = (target.right - target.left).max(1);
+            let th = (target.bottom - target.top).max(1);
+            self.apply_top_crop_region(tw, th);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                target.left,
+                target.top,
+                tw,
+                th,
+                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+
+            suppress_child_tray_icons(pid);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(900));
+                suppress_child_tray_icons(pid);
+            });
+
+            self.state = TabState::Embedded;
+            self.status_message.clear();
+            if !self.is_active {
+                self.inactive_since = Some(Instant::now());
+                self.apply_efficiency_for_state(true);
+            }
+            self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+        }
+    }
+
+    pub fn apply_efficiency_for_state(&mut self, background: bool) {
+        if self.is_web() {
+            if !self.is_sleeping {
+                if let Some(ref slot) = self.web_slot {
+                    // Trim WebView2 renderer heap/caches in background without interrupting audio or WebSockets
+                    WebTabSlot::set_low_memory_rc(slot, background);
+                }
+            }
+            return;
+        }
+        let pid = self.child_pid;
+        if self.state != TabState::Embedded || pid == 0 || self.is_sleeping {
+            return;
+        }
+        // Never throttle CPU of Music apps or active audio tabs -> zero stutter!
+        let apply_eco_cpu = background
+            && !self.has_active_audio
+            && !self.app.category.eq_ignore_ascii_case("Music");
+
+        // Zero-polling OS kernel CPU cap (15%) via per-tab nested Job Object when enabled
+        if let Some(ref mut job) = self.tab_cpu_job {
+            if apply_eco_cpu && self.cap_bg_cpu_enabled {
+                job.set_cpu_cap(Some(1500)); // 15.0% max CPU
+            } else {
+                job.set_cpu_cap(None);
+            }
+        }
+
+        let gen = self.eff_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = self.eff_gen.clone();
+        let exclude_wv2 = self.uses_shared_child_wv2;
+        std::thread::spawn(move || {
+            set_process_tree_background_efficiency_filtered(
+                pid,
+                background,
+                apply_eco_cpu,
+                exclude_wv2,
+                Some((&gen_arc, gen)),
+            );
+        });
+    }
+
+    pub fn toggle_pip_crop(
+        &mut self,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+    ) {
+        if !self.is_in_pip() {
+            return;
+        }
+        self.pip_crop_mode = !self.pip_crop_mode;
+        if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                WebTabSlot::set_video_focus_mode_rc(slot, self.pip_crop_mode);
+            }
+        } else if self.is_child_alive() {
+            self.last_crop_w = 0;
+            self.last_crop_h = 0;
+            self.last_synced_x = i32::MIN;
+            self.last_synced_y = i32::MIN;
+            self.last_synced_w = 0;
+            self.last_synced_h = 0;
+            if !self.pip_crop_mode && self.app.top_crop_px <= 0 {
+                unsafe {
+                    let _ = SetWindowRgn(
+                        self.child_hwnd,
+                        windows::Win32::Graphics::Gdi::HRGN::default(),
+                        true,
+                    );
+                }
+            }
+            self.sync_bounds_only(content_client_rect, content_screen_rect);
+        }
+        if let Some(ref pip) = self.pip {
+            pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
+        }
+    }
+
+    pub fn enter_pip(
+        &mut self,
+        hub_hwnd: HWND,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) -> bool {
+        if self.state != TabState::Embedded || !self.is_child_alive() || self.is_in_pip() {
+            return false;
+        }
+        self.wake_now();
+        self.apply_efficiency_for_state(false);
+        let title = if self.live_title.is_empty() {
+            &self.app.name
+        } else {
+            &self.live_title
+        };
+        let exe = self.app.resolved_executable_path();
+        let Some(pip_win) = PipHostWindow::create(hub_hwnd, &self.app.id, title, &exe, self.is_audio_muted) else {
+            return false;
+        };
+        let pip_hwnd = pip_win.hwnd();
+        if self.is_web() {
+            let vrect = pip_win.video_client_rect();
+            pip_win.show();
+            if let Some(ref slot) = self.web_slot {
+                slot.borrow_mut().visible = true;
+                WebTabSlot::set_parent_window_rc(slot, pip_hwnd, vrect);
+            }
+            self.pip = Some(pip_win);
+            return true;
+        }
+
+        set_window_long(self.child_hwnd, GWLP_HWNDPARENT, pip_hwnd.0 as isize);
+        pip_win.show();
+        self.pip = Some(pip_win);
+        self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+        // Promote owned native child into TOPMOST band so it sits crisply in front of the TOPMOST PiP host
+        unsafe {
+            let _ = SetWindowPos(
+                self.child_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        true
+    }
+
+    pub fn exit_pip(
+        &mut self,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) {
+        let Some(old_pip) = self.pip.take() else {
+            return;
+        };
+        if self.pip_crop_mode {
+            self.pip_crop_mode = false;
+            if self.is_web() {
+                if let Some(ref slot) = self.web_slot {
+                    WebTabSlot::set_video_focus_mode_rc(slot, false);
+                }
+            } else if self.is_child_alive() {
+                self.last_crop_w = 0;
+                self.last_crop_h = 0;
+                unsafe {
+                    let _ = SetWindowRgn(
+                        self.child_hwnd,
+                        windows::Win32::Graphics::Gdi::HRGN::default(),
+                        true,
+                    );
+                }
+            }
+        }
+        if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                let was_fs = {
+                    let mut b = slot.borrow_mut();
+                    let fs = b.is_fullscreen;
+                    b.is_fullscreen = false;
+                    fs
+                };
+                // Always exit DOM HTML5 fullscreen before reparenting back into the normal Hub tab!
+                if was_fs {
+                    WebTabSlot::exit_dom_fullscreen_rc(slot);
+                }
+                WebTabSlot::set_parent_window_rc(slot, self.owner_hwnd, content_client_rect);
+            }
+            old_pip.destroy();
+            self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+            return;
+        }
+        if self.is_child_alive() && !self.owner_hwnd.0.is_null() {
+            set_window_long(self.child_hwnd, GWLP_HWNDPARENT, self.owner_hwnd.0 as isize);
+            // Explicitly clear WS_EX_TOPMOST acquired while owned by TopMost PiP window!
+            unsafe {
+                let _ = SetWindowPos(
+                    self.child_hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        old_pip.destroy();
+        self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
+    }
+
+    pub fn sleep_now(&mut self) -> bool {
+        if self.state != TabState::Embedded || self.is_sleeping || self.is_active || self.is_in_pip() {
+            return false;
+        }
+        if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                let skip = {
+                    let b = slot.borrow();
+                    b.is_suspended() || b.is_suspend_pending() || b.is_in_suspend_backoff()
+                };
+                if skip {
+                    return false;
+                }
+                WebTabSlot::try_suspend_rc(slot);
+                // Real sleeping state mirrors async TrySuspendCompletedHandler confirmation
+                self.is_sleeping = slot.borrow().is_suspended();
+                if self.is_sleeping {
+                    self.has_active_audio = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Guarantee native child window is synchronously hidden BEFORE NtSuspendProcess freezes its message loop
+        // (eliminates ghost-window overlay if ShowWindowAsync(SW_HIDE) was still in flight!).
+        if !self.child_hwnd.0.is_null() && unsafe { IsWindow(self.child_hwnd).as_bool() } {
+            unsafe {
+                if IsWindowVisible(self.child_hwnd).as_bool() {
+                    if IsHungAppWindow(self.child_hwnd).as_bool() {
+                        return false;
+                    }
+                    let _ = ShowWindow(self.child_hwnd, SW_HIDE);
+                    if IsWindowVisible(self.child_hwnd).as_bool() {
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.child_pid != 0 && suspend_process_tree_filtered(self.child_pid, self.uses_shared_child_wv2) {
+            self.is_sleeping = true;
+            self.has_active_audio = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn wake_now(&mut self) {
+        if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                let was = {
+                    let b = slot.borrow();
+                    self.is_sleeping || b.is_suspended() || b.is_suspend_pending()
+                };
+                WebTabSlot::resume_rc(slot);
+                if was {
+                    self.is_sleeping = false;
+                    self.inactive_since = if self.is_active { None } else { Some(Instant::now()) };
+                }
+            } else {
+                self.is_sleeping = false;
+            }
+            return;
+        }
+        if !self.is_sleeping {
+            return;
+        }
+        if self.child_pid != 0 {
+            resume_process_tree_filtered(self.child_pid, self.uses_shared_child_wv2);
+        }
+        self.is_sleeping = false;
+        // Guarantee woken child is never stuck WS_DISABLED if a modal closed while it was suspended
+        if !self.child_hwnd.0.is_null()
+            && unsafe { IsWindow(self.child_hwnd).as_bool() && !IsHungAppWindow(self.child_hwnd).as_bool() }
+        {
+            unsafe {
+                let _ = EnableWindow(self.child_hwnd, true);
+            }
+        }
+        self.inactive_since = if self.is_active { None } else { Some(Instant::now()) };
+    }
+
+    pub fn toggle_mute(&mut self) -> bool {
+        let target = !self.is_audio_muted;
+        self.set_muted(target)
+    }
+
+    pub fn set_muted(&mut self, mute: bool) -> bool {
+        if self.state != TabState::Embedded {
+            return false;
+        }
+        let ok = if self.is_web() {
+            self.web_slot
+                .as_ref()
+                .map(|s| WebTabSlot::set_muted_rc(s, mute))
+                .unwrap_or(false)
+        } else if self.child_pid != 0 {
+            audio::set_process_tree_mute(self.child_pid, mute)
+        } else {
+            false
+        };
+        if ok {
+            self.is_audio_muted = mute;
+            if let Some(ref pip) = self.pip {
+                pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
+            }
+        }
+        ok
+    }
+
+    pub fn update_audio_and_sleep(
+        &mut self,
+        audio_snapshot: &HashMap<u32, AudioState>,
+        proc_map: Option<&ProcessTreeMap>,
+        allow_auto_sleep: bool,
+    ) -> (bool, bool) {
+        let mut newly_started = false;
+        if self.state != TabState::Embedded || self.is_sleeping {
+            return (false, false);
+        }
+        let mut changed = false;
+        let (playing, muted) = if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                if WebTabSlot::poll_state_rc(slot) {
+                    changed = true;
+                }
+                let (last_title, p, m) = {
+                    let b = slot.borrow();
+                    (b.last_title.clone(), b.is_playing_audio, b.is_muted)
+                };
+                if !last_title.is_empty() && last_title != self.live_title {
+                    self.live_title = last_title;
+                    if let Some(ref pip) = self.pip {
+                        pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
+                    }
+                    changed = true;
+                }
+                (p, m)
+            } else {
+                (false, false)
+            }
+        } else if self.child_pid != 0 {
+            if let Some(pm) = proc_map {
+                let st = audio::get_tree_audio_state_with_map(self.child_pid, audio_snapshot, pm);
+                (st.is_active, st.has_session && st.is_muted)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+
+        if playing && !self.has_active_audio && !muted {
+            newly_started = true;
+        }
+        if playing != self.has_active_audio || muted != self.is_audio_muted {
+            self.has_active_audio = playing;
+            self.is_audio_muted = muted;
+            if !self.is_active && !self.is_in_pip() {
+                self.apply_efficiency_for_state(true);
+            }
+            if let Some(ref pip) = self.pip {
+                pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
+            }
+            changed = true;
+        }
+
+        // Smart per-app auto-sleep for inactive non-PiP tabs (paused while modal dialogs are open to prevent EnableWindow deadlocks!)
+        if allow_auto_sleep
+            && !self.is_active
+            && !self.is_in_pip()
+            && self.app.sleep_after_minutes > 0
+            && !self.app.sleep_policy.eq_ignore_ascii_case("Never")
+        {
+            let since = *self.inactive_since.get_or_insert_with(Instant::now);
+            if self.app.sleep_policy.eq_ignore_ascii_case("WhenSilent") && playing && !muted {
+                self.inactive_since = Some(Instant::now());
+            } else if since.elapsed() >= Duration::from_secs((self.app.sleep_after_minutes as u64) * 60) {
+                if self.sleep_now() {
+                    changed = true;
+                }
+            }
+        }
+        (changed, newly_started)
+    }
+
+    pub fn sync_visibility_and_bounds(
+        &mut self,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) {
+        if self.is_web() {
+            // Ensure active visible or PiP WebView2 tabs wake cleanly before computing visibility
+            if (self.is_active && hub_visible) || self.is_in_pip() {
+                self.wake_now();
+            }
+            let mut newly_embedded = false;
+            let mut had_error = false;
+            if let Some(slot) = self.web_slot.clone() {
+                {
+                    let mut b = slot.borrow_mut();
+                    if let Some(ref err) = b.error {
+                        self.state = TabState::Error;
+                        self.status_message = err.clone();
+                        // Explicitly hide host_hwnd & controller so Direct2D Error/Retry UI and other tabs are NEVER obscured!
+                        b.visible = false;
+                        had_error = true;
+                    } else {
+                        self.is_sleeping = b.is_suspended();
+                        if b.controller.is_some() {
+                            if self.state != TabState::Embedded {
+                                newly_embedded = true;
+                            }
+                            self.state = TabState::Embedded;
+                            self.status_message.clear();
+                        }
+                        if let Some(ref pip) = self.pip {
+                            b.visible = true;
+                            let pr = pip.video_client_rect();
+                            if (pr.right - pr.left) > 16 && (pr.bottom - pr.top) > 16 {
+                                b.bounds = pr;
+                            }
+                        } else {
+                            b.visible = self.is_active && hub_visible && !self.is_sleeping;
+                            // Never shrink WebView2 bounds to 1x1 when Hub is minimized (prevents full DOM reflow & tile discard!)
+                            if hub_visible
+                                && (content_client_rect.right - content_client_rect.left) > 16
+                                && (content_client_rect.bottom - content_client_rect.top) > 16
+                            {
+                                b.bounds = content_client_rect;
+                            }
+                        }
+                    }
+                }
+                WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+                if had_error {
+                    return;
+                }
+                WebTabSlot::notify_parent_moved_rc(&slot);
+            }
+            if newly_embedded && !self.is_active && !self.is_in_pip() {
+                self.apply_efficiency_for_state(true);
+            }
+            return;
+        }
+
+        if self.state != TabState::Embedded || !self.is_child_alive() {
+            return;
+        }
+        let should_show = if self.is_in_pip() {
+            true
+        } else {
+            self.is_active && hub_visible
+        };
+
+        if should_show {
+            self.wake_now();
+            self.sync_native_bounds(content_screen_rect, false);
+            unsafe {
+                let _ = ShowWindowAsync(self.child_hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else {
+            self.last_synced_x = i32::MIN;
+            self.last_synced_y = i32::MIN;
+            unsafe {
+                let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Pre-commit lockstep sync during `WM_WINDOWPOSCHANGING`:
+    /// - Native owned children move synchronously before DWM commits Hub's move (0-frame lag).
+    /// - WebView2 `WS_CHILD` moves automatically with Hub in DWM; skips `NotifyParentWindowPositionChanged`
+    ///   until post-commit `WM_WINDOWPOSCHANGED` and skips unchanged bounds/visibility IPC (0 calls on pure move!).
+    pub fn sync_bounds_pre_commit(&mut self, content_client_rect: RECT, content_screen_rect: RECT) {
+        if self.is_web() {
+            if let Some(slot) = self.web_slot.clone() {
+                {
+                    let mut b = slot.borrow_mut();
+                    b.bounds = if let Some(ref pip) = self.pip {
+                        pip.video_client_rect()
+                    } else {
+                        content_client_rect
+                    };
+                }
+                WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+            }
+            return;
+        }
+        self.sync_native_bounds(content_screen_rect, false);
+    }
+
+    pub fn sync_bounds_only(&mut self, content_client_rect: RECT, content_screen_rect: RECT) {
+        if self.is_web() {
+            if let Some(slot) = self.web_slot.clone() {
+                {
+                    let mut b = slot.borrow_mut();
+                    b.bounds = if let Some(ref pip) = self.pip {
+                        pip.video_client_rect()
+                    } else {
+                        content_client_rect
+                    };
+                }
+                WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+                WebTabSlot::notify_parent_moved_rc(&slot);
+            }
+            return;
+        }
+        self.sync_native_bounds(content_screen_rect, false);
+    }
+
+    fn scaled_crop_px(&self, dip: i32) -> i32 {
+        if dip <= 0 {
+            return 0;
+        }
+        let ref_hwnd = self
+            .pip
+            .as_ref()
+            .map(|p| p.hwnd())
+            .filter(|h| !h.0.is_null())
+            .unwrap_or_else(|| {
+                if self.is_child_alive() {
+                    self.child_hwnd
+                } else {
+                    self.owner_hwnd
+                }
+            });
+        let scale = if !ref_hwnd.0.is_null() {
+            window_dpi_scale(ref_hwnd)
+        } else {
+            1.0
+        };
+        ((dip as f32) * scale).round() as i32
+    }
+
+    fn compute_target_screen_rect(&self, content_screen_rect: RECT) -> RECT {
+        if let Some(ref pip) = self.pip {
+            let mut r = pip.video_screen_rect();
+            if self.pip_crop_mode && !self.is_web() {
+                let crop_dip = if self.app.top_crop_px > 0 {
+                    self.app.top_crop_px
+                } else {
+                    52
+                };
+                r.top -= self.scaled_crop_px(crop_dip);
+            }
+            return r;
+        }
+        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0));
+        RECT {
+            left: content_screen_rect.left,
+            top: content_screen_rect.top - crop,
+            right: content_screen_rect.right.max(content_screen_rect.left + 1),
+            bottom: content_screen_rect.bottom.max(content_screen_rect.top + 1),
+        }
+    }
+
+    fn apply_top_crop_region(&mut self, w: i32, h: i32) {
+        let crop_dip = if self.is_in_pip() {
+            if self.pip_crop_mode && !self.is_web() {
+                if self.app.top_crop_px > 0 {
+                    self.app.top_crop_px
+                } else {
+                    52
+                }
+            } else {
+                0
+            }
+        } else {
+            self.app.top_crop_px.max(0)
+        };
+        let crop = self.scaled_crop_px(crop_dip);
+        if !self.is_child_alive() {
+            return;
+        }
+        if crop <= 0 {
+            if self.has_crop_rgn {
+                self.has_crop_rgn = false;
+                self.last_crop_w = 0;
+                self.last_crop_h = 0;
+                self.last_crop_px = 0;
+                unsafe {
+                    let _ = SetWindowRgn(
+                        self.child_hwnd,
+                        windows::Win32::Graphics::Gdi::HRGN::default(),
+                        true,
+                    );
+                }
+            }
+            return;
+        }
+        if self.has_crop_rgn && self.last_crop_w == w && self.last_crop_h == h && self.last_crop_px == crop {
+            return;
+        }
+        unsafe {
+            let rgn = CreateRectRgn(0, crop, w, h);
+            if !rgn.0.is_null() {
+                if SetWindowRgn(self.child_hwnd, rgn, true) != 0 {
+                    self.has_crop_rgn = true;
+                    self.last_crop_w = w;
+                    self.last_crop_h = h;
+                    self.last_crop_px = crop;
+                } else {
+                    let _ = DeleteObject(rgn);
+                }
+            }
+        }
+    }
+
+    fn sync_native_bounds(&mut self, content_screen_rect: RECT, force: bool) {
+        if self.state != TabState::Embedded || !self.is_child_alive() || self.is_sleeping {
+            return;
+        }
+        let r = self.compute_target_screen_rect(content_screen_rect);
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        let same_size = !force && self.last_synced_w == w && self.last_synced_h == h;
+        if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top {
+            return;
+        }
+        self.apply_top_crop_region(w, h);
+        unsafe {
+            let hung = IsHungAppWindow(self.child_hwnd).as_bool();
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if same_size {
+                // Pure move without size change -> DWM shifts existing surface instantaneously (0-frame lag!)
+                flags |= SWP_NOSIZE;
+            }
+            if hung {
+                flags |= SWP_ASYNCWINDOWPOS;
+            }
+            let _ = SetWindowPos(self.child_hwnd, HWND::default(), r.left, r.top, w, h, flags);
+            self.last_synced_x = r.left;
+            self.last_synced_y = r.top;
+            self.last_synced_w = w;
+            self.last_synced_h = h;
+        }
+    }
+
+    pub fn focus_child(&mut self, hub_visible: bool) {
+        if !self.is_active && !self.is_in_pip() {
+            return;
+        }
+        if !hub_visible && !self.is_in_pip() {
+            return;
+        }
+        self.wake_now();
+        if self.is_web() {
+            if let Some(ref slot) = self.web_slot {
+                WebTabSlot::focus_rc(slot);
+            }
+            return;
+        }
+        if self.is_child_alive() {
+            unsafe {
+                let _ = SetForegroundWindow(self.child_hwnd);
+            }
+        }
+    }
+
+    pub fn detach(&mut self, show_window: bool) {
+        if self.is_web() {
+            self.launch_gen.fetch_add(1, Ordering::SeqCst);
+            // WebView2 tabs cannot detach to standalone OS windows; if in PiP, safely reparent host_hwnd
+            // back to owner_hwnd FIRST before destroying pip_hwnd so host_hwnd is NEVER destroyed!
+            if let Some(old_pip) = self.pip.take() {
+                if self.pip_crop_mode {
+                    self.pip_crop_mode = false;
+                    if let Some(ref slot) = self.web_slot {
+                        WebTabSlot::set_video_focus_mode_rc(slot, false);
+                    }
+                }
+                if let Some(ref slot) = self.web_slot {
+                    let (was_fs, bounds) = {
+                        let mut b = slot.borrow_mut();
+                        let fs = b.is_fullscreen;
+                        b.is_fullscreen = false;
+                        (fs, b.bounds)
+                    };
+                    if was_fs {
+                        WebTabSlot::exit_dom_fullscreen_rc(slot);
+                    }
+                    WebTabSlot::set_parent_window_rc(slot, self.owner_hwnd, bounds);
+                }
+                old_pip.destroy();
+            }
+            return;
+        }
+        // Only embedded live native windows can be detached (never mark Idle/Error/Launching tabs as Detached!)
+        if self.state != TabState::Embedded || !self.is_child_alive() {
+            return;
+        }
+        self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        // Cancel any in-flight background EcoQoS worker BEFORE restoring NORMAL priority!
+        self.eff_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(pip) = self.pip.take() {
+            pip.destroy();
+        }
+        self.pip_crop_mode = false;
+        // Drop per-tab Job Object -> Drop cleanly clears CPU cap AND KILL_ON_JOB_CLOSE so detached app survives exit!
+        self.tab_cpu_job = None;
+        self.wake_now();
+        if self.child_pid != 0 {
+            set_process_tree_background_efficiency_filtered(
+                self.child_pid,
+                false,
+                false,
+                self.uses_shared_child_wv2,
+                None,
+            );
+        }
+        let hwnd = self.child_hwnd;
+        self.child_hwnd = HWND::default();
+        self.child_pid = 0;
+        self.last_crop_w = 0;
+        self.last_crop_h = 0;
+        self.last_crop_px = 0;
+        self.has_crop_rgn = false;
+        self.last_synced_x = i32::MIN;
+        self.last_synced_y = i32::MIN;
+        self.last_synced_w = 0;
+        self.last_synced_h = 0;
+        self.has_active_audio = false;
+        self.is_audio_muted = false;
+        self.live_title = self.app.name.clone();
+
+        unsafe {
+            if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+                if !IsHungAppWindow(hwnd).as_bool() {
+                    let _ = EnableWindow(hwnd, true);
+                }
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                set_window_long(hwnd, GWLP_HWNDPARENT, 0);
+                set_window_aumid(hwnd, None);
+                let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
+                set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
+                if self.has_saved_styles {
+                    set_window_long(hwnd, GWL_STYLE, self.orig_style);
+                    set_window_long(hwnd, GWL_EXSTYLE, self.orig_exstyle);
+                }
+                let ow = self.orig_rect.right - self.orig_rect.left;
+                let oh = self.orig_rect.bottom - self.orig_rect.top;
+                let w = if ow > 300 { ow } else { 1200 };
+                let h = if oh > 300 { oh } else { 780 };
+                let x = if self.orig_rect.left > -10000 {
+                    self.orig_rect.left
+                } else {
+                    120
+                };
+                let y = if self.orig_rect.top > -10000 {
+                    self.orig_rect.top
+                } else {
+                    80
+                };
+                let flags = SWP_NOZORDER
+                    | SWP_FRAMECHANGED
+                    | if show_window {
+                        SWP_SHOWWINDOW
+                    } else {
+                        SWP_NOACTIVATE
+                    };
+                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h, flags & !SWP_NOZORDER);
+                if show_window {
+                    let _ = ShowWindow(
+                        hwnd,
+                        if self.was_zoomed {
+                            SW_SHOWMAXIMIZED
+                        } else {
+                            SW_SHOWNORMAL
+                        },
+                    );
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        self.has_saved_styles = false;
+        self.state = TabState::Detached;
+        self.status_message.clear();
+    }
+
+    pub fn close_child(&mut self, immediate_kill: bool) {
+        self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        if self.is_web() {
+            // Close WebView2 controller & host_hwnd BEFORE destroying parent pip_hwnd!
+            if let Some(slot) = self.web_slot.take() {
+                WebTabSlot::close_rc(&slot);
+            }
+            if let Some(pip) = self.pip.take() {
+                pip.destroy();
+            }
+            self.pip_crop_mode = false;
+            self.state = TabState::Idle;
+            self.is_sleeping = false;
+            self.has_active_audio = false;
+            self.is_audio_muted = false;
+            return;
+        }
+        if let Some(pip) = self.pip.take() {
+            pip.destroy();
+        }
+        // If the user explicitly detached this window to standalone mode, NEVER kill it when closing the tab or quitting!
+        if self.state == TabState::Detached {
+            self.pip_crop_mode = false;
+            self.tab_cpu_job = None;
+            self.child_hwnd = HWND::default();
+            self.child_pid = 0;
+            self.is_sleeping = false;
+            self.has_active_audio = false;
+            self.is_audio_muted = false;
+            self.has_saved_styles = false;
+            self.has_crop_rgn = false;
+            self.state = TabState::Idle;
+            return;
+        }
+
+        self.pip_crop_mode = false;
+        self.tab_cpu_job = None;
+
+        let was_sleeping = self.is_sleeping;
+        let exclude_wv2 = self.uses_shared_child_wv2;
+        let hwnd = self.child_hwnd;
+        let mut pid = self.child_pid;
+
+        self.child_hwnd = HWND::default();
+        self.child_pid = 0;
+        self.is_sleeping = false;
+        self.has_active_audio = false;
+        self.is_audio_muted = false;
+        self.last_crop_w = 0;
+        self.last_crop_h = 0;
+        self.last_crop_px = 0;
+        self.last_synced_x = i32::MIN;
+        self.last_synced_y = i32::MIN;
+        self.last_synced_w = 0;
+        self.last_synced_h = 0;
+
+        if immediate_kill {
+            // CRITICAL: Never invoke synchronous cross-process HWND APIs (ShowWindow/SetWindowRgn) on
+            // a kernel-suspended (`NtSuspendProcess`) or exiting child process — that permanently deadlocks!
+            if pid == 0 && !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() } {
+                pid = get_window_pid(hwnd);
+            }
+            self.has_saved_styles = false;
+            self.has_crop_rgn = false;
+            self.state = TabState::Idle;
+            if pid != 0 {
+                kill_process_tree_filtered(pid, exclude_wv2);
+                refresh_notification_area();
+            }
+            return;
+        }
+
+        if was_sleeping && pid != 0 {
+            resume_process_tree_filtered(pid, exclude_wv2);
+        }
+        unsafe {
+            if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+                if pid == 0 {
+                    pid = get_window_pid(hwnd);
+                }
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                if !IsHungAppWindow(hwnd).as_bool() {
+                    set_window_long(hwnd, GWLP_HWNDPARENT, 0);
+                    let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
+                    set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
+                    if self.has_saved_styles {
+                        set_window_long(hwnd, GWL_STYLE, self.orig_style);
+                        set_window_long(hwnd, GWL_EXSTYLE, self.orig_exstyle);
+                    }
+                }
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.has_saved_styles = false;
+        self.has_crop_rgn = false;
+        self.state = TabState::Idle;
+
+        // Only terminate the process actually owned/attached by this tab (`pid != 0`);
+        // NEVER kill unrelated standalone processes by exe name!
+        if pid == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            let exited = wait_pid_exit(pid, 1100);
+            if !exited {
+                kill_process_tree_filtered(pid, exclude_wv2);
+            }
+            refresh_notification_area();
+        });
+    }
+
+    /// Sends graceful `WM_CLOSE` to a responsive docked native app during clean Hub exit so it can flush
+    /// settings/auth/databases, returning `Some((pid, exclude_wv2))` for the parallel shutdown wait.
+    /// Kernel-suspended or hung apps are terminated immediately to prevent exit deadlocks.
+    pub fn begin_graceful_shutdown(&mut self) -> Option<(u32, bool)> {
+        self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        if self.is_web() {
+            self.close_child(true);
+            return None;
+        }
+        if let Some(pip) = self.pip.take() {
+            pip.destroy();
+        }
+        if self.state == TabState::Detached {
+            self.clear_native_runtime_state();
+            return None;
+        }
+        self.pip_crop_mode = false;
+        self.tab_cpu_job = None;
+
+        let was_sleeping = self.is_sleeping;
+        let exclude_wv2 = self.uses_shared_child_wv2;
+        let hwnd = self.child_hwnd;
+        let mut pid = self.child_pid;
+        let had_styles = self.has_saved_styles;
+        let orig_style = self.orig_style;
+        let orig_exstyle = self.orig_exstyle;
+
+        self.child_hwnd = HWND::default();
+        self.child_pid = 0;
+        self.is_sleeping = false;
+        self.has_active_audio = false;
+        self.is_audio_muted = false;
+        self.has_saved_styles = false;
+        self.has_crop_rgn = false;
+        self.last_crop_w = 0;
+        self.last_crop_h = 0;
+        self.last_crop_px = 0;
+        self.last_synced_x = i32::MIN;
+        self.last_synced_y = i32::MIN;
+        self.last_synced_w = 0;
+        self.last_synced_h = 0;
+        self.state = TabState::Idle;
+
+        let hwnd_valid = !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() };
+        if pid == 0 && hwnd_valid {
+            pid = get_window_pid(hwnd);
+        }
+        if pid == 0 {
+            return None;
+        }
+        if was_sleeping || !hwnd_valid || unsafe { IsHungAppWindow(hwnd).as_bool() } {
+            kill_process_tree_filtered(pid, exclude_wv2);
+            return None;
+        }
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            set_window_long(hwnd, GWLP_HWNDPARENT, 0);
+            let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
+            set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
+            if had_styles {
+                set_window_long(hwnd, GWL_STYLE, orig_style);
+                set_window_long(hwnd, GWL_EXSTYLE, orig_exstyle);
+            }
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        Some((pid, exclude_wv2))
+    }
+
+    fn clear_native_runtime_state(&mut self) {
+        self.eff_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(pip) = self.pip.take() {
+            pip.destroy();
+        }
+        if self.child_pid != 0 {
+            set_process_tree_background_efficiency_filtered(
+                self.child_pid,
+                false,
+                false,
+                self.uses_shared_child_wv2,
+                None,
+            );
+        }
+        // Dropping tab_cpu_job clears both the 15% CPU cap AND KILL_ON_JOB_CLOSE cleanly
+        self.tab_cpu_job = None;
+        self.child_hwnd = HWND::default();
+        self.child_pid = 0;
+        self.is_sleeping = false;
+        self.has_active_audio = false;
+        self.is_audio_muted = false;
+        self.has_saved_styles = false;
+        self.has_crop_rgn = false;
+        self.pip_crop_mode = false;
+        self.last_crop_w = 0;
+        self.last_crop_h = 0;
+        self.last_crop_px = 0;
+        self.last_synced_x = i32::MIN;
+        self.last_synced_y = i32::MIN;
+        self.last_synced_w = 0;
+        self.last_synced_h = 0;
+        self.state = TabState::Idle;
+        self.live_title = self.app.name.clone();
+    }
+
+    pub fn poll_health(
+        &mut self,
+        content_client_rect: RECT,
+        content_screen_rect: RECT,
+        hub_visible: bool,
+    ) -> bool {
+        if self.is_web() {
+            if let Some(slot) = self.web_slot.clone() {
+                let mut need_hide = false;
+                let mut changed = false;
+                {
+                    let mut b = slot.borrow_mut();
+                    let real_sleep = b.is_suspended();
+                    if real_sleep != self.is_sleeping {
+                        self.is_sleeping = real_sleep;
+                        if real_sleep {
+                            self.has_active_audio = false;
+                        }
+                        changed = true;
+                    } else if let Some(ref err) = b.error {
+                        if self.state != TabState::Error {
+                            self.state = TabState::Error;
+                            self.status_message = err.clone();
+                            b.visible = false;
+                            need_hide = true;
+                            changed = true;
+                        }
+                    } else if b.controller.is_some() && self.state == TabState::Launching {
+                        self.state = TabState::Embedded;
+                        self.status_message.clear();
+                        changed = true;
+                    }
+                }
+                if need_hide {
+                    WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+                }
+                return changed;
+            }
+            return false;
+        }
+
+        if self.state != TabState::Embedded {
+            return false;
+        }
+        if !self.is_child_alive() {
+            self.clear_native_runtime_state();
+            return true;
+        }
+
+        let expected_owner = self
+            .pip
+            .as_ref()
+            .map(|p| p.hwnd())
+            .unwrap_or(self.owner_hwnd);
+        if !expected_owner.0.is_null() {
+            let cur_owner = unsafe { GetWindow(self.child_hwnd, GW_OWNER) }.ok();
+            if cur_owner != Some(expected_owner) {
+                if self.is_in_pip() {
+                    self.exit_pip(content_client_rect, content_screen_rect, hub_visible);
+                }
+                if self.is_child_alive() {
+                    // Restore normal caption/taskbar styles cleanly instead of stranding a borderless WS_EX_TOOLWINDOW!
+                    self.detach(true);
+                } else {
+                    self.clear_native_runtime_state();
+                }
+                return true;
+            }
+        }
+
+        if (self.is_in_pip() || (self.is_active && hub_visible)) && !self.is_sleeping {
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
+                let target = self.compute_target_screen_rect(content_screen_rect);
+                let size_drifted = (cur.right - cur.left) != (target.right - target.left)
+                    || (cur.bottom - cur.top) != (target.bottom - target.top);
+                if cur.left != target.left || cur.top != target.top || size_drifted {
+                    self.sync_native_bounds(content_screen_rect, true);
+                }
+            }
+        }
+
+        if !self.is_sleeping {
+            let title = get_window_title(self.child_hwnd);
+            if !title.is_empty() && title != self.live_title {
+                self.live_title = title;
+                if let Some(ref pip) = self.pip {
+                    pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn working_set_bytes(&self) -> u64 {
+        if self.is_web() {
+            return 0; // counted once at shared engine level to avoid double counting
+        }
+        if self.state == TabState::Embedded && self.child_pid != 0 {
+            get_process_tree_working_set_bytes(self.child_pid)
+        } else {
+            0
+        }
+    }
+}
+
+fn post_launch_result(owner: HWND, msg: LaunchResultMsg) {
+    let boxed = Box::new(msg);
+    let ptr = Box::into_raw(boxed) as isize;
+    unsafe {
+        if PostMessageW(owner, WM_LAUNCH_RESULT, WPARAM(0), LPARAM(ptr)).is_err() {
+            let _ = Box::from_raw(ptr as *mut LaunchResultMsg);
+        }
+    }
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for c in s.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ' ' | '\t' if !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn enum_attachable_windows(hub_hwnd: HWND, already_docked: &[HWND]) -> Vec<RunningWindowInfo> {
+    struct Ctx<'a> {
+        hub: HWND,
+        my_pid: u32,
+        docked: &'a [HWND],
+        out: Vec<RunningWindowInfo>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if hwnd == ctx.hub || ctx.docked.contains(&hwnd) {
+            return BOOL(1);
+        }
+        if !is_candidate_top_level(hwnd, ctx.hub) {
+            return BOOL(1);
+        }
+        let pid = get_window_pid(hwnd);
+        if pid == ctx.my_pid || !can_control_process(pid) {
+            return BOOL(1);
+        }
+        let title = get_window_title(hwnd);
+        if title.trim().is_empty() {
+            return BOOL(1);
+        }
+        let Some(exe) = get_process_image_path(pid) else {
+            return BOOL(1);
+        };
+        let proc_name = Path::new(&exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if matches!(
+            proc_name.to_lowercase().as_str(),
+            "explorer"
+                | "applicationframehost"
+                | "textinputhost"
+                | "shellexperiencehost"
+                | "searchhost"
+                | "systemsettings"
+        ) {
+            return BOOL(1);
+        }
+        ctx.out.push(RunningWindowInfo {
+            hwnd,
+            pid,
+            title,
+            exe_path: exe,
+            process_name: proc_name,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        hub: hub_hwnd,
+        my_pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+        docked: already_docked,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.out
+}
+
+fn find_main_window_by_pid(target_pid: u32, ignore_owner: HWND) -> Option<HWND> {
+    struct Ctx {
+        target_pid: u32,
+        ignore_owner: HWND,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if get_window_pid(hwnd) == ctx.target_pid && is_candidate_top_level(hwnd, ctx.ignore_owner) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        target_pid,
+        ignore_owner,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+fn find_main_window_by_exe(exe_path: &str, ignore_owner: HWND) -> Option<HWND> {
+    let target = std::fs::canonicalize(exe_path)
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|_| exe_path.to_lowercase());
+    let target_clean = target.trim_start_matches(r"\\?\").to_string();
+
+    struct Ctx {
+        target: String,
+        ignore_owner: HWND,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if !is_candidate_top_level(hwnd, ctx.ignore_owner) {
+            return BOOL(1);
+        }
+        let pid = get_window_pid(hwnd);
+        if let Some(img) = get_process_image_path(pid) {
+            if img.to_lowercase() == ctx.target {
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        target: target_clean,
+        ignore_owner,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+unsafe fn is_candidate_top_level(hwnd: HWND, ignore_owner: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    if GetParent(hwnd).ok().map(|p| !p.0.is_null()).unwrap_or(false) {
+        return false;
+    }
+    if !ignore_owner.0.is_null() && GetWindow(hwnd, GW_OWNER).ok() == Some(ignore_owner) {
+        return false;
+    }
+    let ex = get_window_exstyle(hwnd) as u32;
+    if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    if !IsIconic(hwnd).as_bool() {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        if (r.right - r.left) < 200 || (r.bottom - r.top) < 120 {
+            return false;
+        }
+    } else if get_window_title(hwnd).is_empty() {
+        return false;
+    }
+    let cls = get_window_class(hwnd);
+    if cls.eq_ignore_ascii_case("IME") || cls.eq_ignore_ascii_case("MSCTFIME UI") {
+        return false;
+    }
+    true
+}
