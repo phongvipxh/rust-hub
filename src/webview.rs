@@ -30,8 +30,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
 use webview2_com::{
@@ -75,7 +75,122 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning --disk-cache-size=104857600 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=512";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --disk-cache-size=268435456 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=320";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdblockFilterMode {
+    Off,
+    FastTargeted,
+    FullAbp,
+}
+
+const FAST_TARGETED_AD_PATTERNS: &[&str] = &[
+    "*://*.doubleclick.net/*",
+    "*://doubleclick.net/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.google-analytics.com/*",
+    "*://*.googletagmanager.com/*",
+    "*://adservice.google.*/*",
+    "*://*.2mdn.net/*",
+    "*://*.youtube.com/youtubei/v1/player/ad_break*",
+    "*://*.youtube.com/api/stats/ads*",
+    "*://*.youtube.com/api/stats/atr*",
+    "*://*.youtube.com/pagead/*",
+    "*://*.youtube.com/ptracking*",
+    "*://*.youtube.com/get_midroll_info*",
+    "*://*.youtube.com/pcs/activeview*",
+    "*://*.google.com/pagead/*",
+    "*://an.facebook.com/*",
+    "*://pixel.facebook.com/*",
+    "*://*.facebook.com/tr*",
+    "*://*.facebook.com/adnw*",
+    "*://*.facebook.com/ajax/bz*",
+    "*://*.instagram.com/logging*",
+    "*://graph.instagram.com/logging*",
+];
+
+const FULL_ABP_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+];
+
+fn is_fast_targeted_host(host: &str) -> bool {
+    adblock::host_matches_domain(host, "youtube.com")
+        || adblock::host_matches_domain(host, "youtu.be")
+        || adblock::host_matches_domain(host, "facebook.com")
+        || adblock::host_matches_domain(host, "messenger.com")
+        || adblock::host_matches_domain(host, "instagram.com")
+        || adblock::host_matches_domain(host, "threads.net")
+        || adblock::host_matches_domain(host, "threads.com")
+}
+
+unsafe fn sync_web_resource_filters(
+    wv: &ICoreWebView2,
+    cur_mode: &Rc<RefCell<AdblockFilterMode>>,
+    adblock_enabled: bool,
+    host: &str,
+) {
+    let desired = if !adblock_enabled {
+        AdblockFilterMode::Off
+    } else if is_fast_targeted_host(host) {
+        AdblockFilterMode::FastTargeted
+    } else {
+        AdblockFilterMode::FullAbp
+    };
+    let prev = *cur_mode.borrow();
+    if prev == desired {
+        return;
+    }
+    *cur_mode.borrow_mut() = desired;
+
+    // Remove previous filter set cleanly
+    match prev {
+        AdblockFilterMode::Off => {}
+        AdblockFilterMode::FastTargeted => {
+            for pat in FAST_TARGETED_AD_PATTERNS {
+                let w = to_wide(pat);
+                let _ = wv.RemoveWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+        }
+        AdblockFilterMode::FullAbp => {
+            let star = to_wide("*");
+            for &ctx in FULL_ABP_CONTEXTS {
+                let _ = wv.RemoveWebResourceRequestedFilter(PCWSTR(star.as_ptr()), ctx);
+            }
+        }
+    }
+
+    // Install new filter set:
+    // - FastTargeted (YouTube/FB/Messenger/IG/Threads): ZERO Mojo IPC on googlevideo.com chunks, ytimg.com, fbcdn.net!
+    // - FullAbp (all other sites): full ABPVN+uBO+EasyList while still bypassing MEDIA/FONT/STYLESHEET!
+    match desired {
+        AdblockFilterMode::Off => {}
+        AdblockFilterMode::FastTargeted => {
+            for pat in FAST_TARGETED_AD_PATTERNS {
+                let w = to_wide(pat);
+                let _ = wv.AddWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+        }
+        AdblockFilterMode::FullAbp => {
+            let star = to_wide("*");
+            for &ctx in FULL_ABP_CONTEXTS {
+                let _ = wv.AddWebResourceRequestedFilter(PCWSTR(star.as_ptr()), ctx);
+            }
+        }
+    }
+}
 
 static AUTO_BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -115,6 +230,7 @@ pub struct WebTabSlot {
     pub webview: Option<ICoreWebView2>,
     pub doc_script_ids: Rc<RefCell<Vec<String>>>,
     pub doc_script_gen: Rc<RefCell<u32>>,
+    filter_mode: Rc<RefCell<AdblockFilterMode>>,
     pub pending_live_opts: RefCell<Option<WebOptConfig>>,
     pub is_suspended: Arc<AtomicBool>,
     pub suspend_pending: Arc<AtomicBool>,
@@ -131,6 +247,7 @@ pub struct WebTabSlot {
     pub closed: bool,
     last_applied_bounds: Option<RECT>,
     last_applied_visible: Option<bool>,
+    last_low_memory: Option<bool>,
 }
 
 impl Drop for WebTabSlot {
@@ -384,9 +501,16 @@ impl WebTabSlot {
     /// LOW trims V8 heap & decoded image caches on inactive tabs (40-120 MB saved)
     /// without pausing background audio, notifications, or WebSockets.
     pub fn set_low_memory_rc(slot: &Rc<RefCell<WebTabSlot>>, low: bool) {
-        let wv = slot.borrow().webview.clone();
-        let Some(wv) = wv else {
-            return;
+        let wv = {
+            let mut b = slot.borrow_mut();
+            if b.closed || b.last_low_memory == Some(low) {
+                return;
+            }
+            let Some(wv) = b.webview.clone() else {
+                return;
+            };
+            b.last_low_memory = Some(low);
+            wv
         };
         if let Ok(wv19) = wv.cast::<ICoreWebView2_19>() {
             let lvl = if low {
@@ -547,7 +671,7 @@ impl WebTabSlot {
     /// AND re-register the document-start script so Ctrl+R reload preserves the new settings!
     /// Drops RefCell borrow BEFORE calling COM; defers application while suspended so sleeping tabs never wake!
     pub fn apply_live_options_rc(slot: &Rc<RefCell<WebTabSlot>>, opt: &WebOptConfig) {
-        let (wv, doc_ids, doc_gen) = {
+        let (wv, doc_ids, doc_gen, filter_mode) = {
             let b = slot.borrow();
             if b.closed {
                 return;
@@ -559,12 +683,18 @@ impl WebTabSlot {
             let Some(wv) = b.webview.clone() else {
                 return;
             };
-            (wv, b.doc_script_ids.clone(), b.doc_script_gen.clone())
+            (
+                wv,
+                b.doc_script_ids.clone(),
+                b.doc_script_gen.clone(),
+                b.filter_mode.clone(),
+            )
         };
+        let host = current_webview_host(&wv);
         unsafe {
+            sync_web_resource_filters(&wv, &filter_mode, opt.adblock_enabled, &host);
             register_document_start_script(&wv, opt, doc_ids, doc_gen);
         }
-        let host = current_webview_host(&wv);
         let js = format!(
             "window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
             opt.adblock_enabled, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media
@@ -776,6 +906,7 @@ impl SharedWebEngine {
             webview: None,
             doc_script_ids: Rc::new(RefCell::new(Vec::new())),
             doc_script_gen: Rc::new(RefCell::new(0)),
+            filter_mode: Rc::new(RefCell::new(AdblockFilterMode::Off)),
             pending_live_opts: RefCell::new(None),
             is_suspended: Arc::new(AtomicBool::new(false)),
             suspend_pending: Arc::new(AtomicBool::new(false)),
@@ -792,6 +923,7 @@ impl SharedWebEngine {
             closed: false,
             last_applied_bounds: None,
             last_applied_visible: None,
+            last_low_memory: None,
         }));
 
         let existing_env = self.env.borrow().clone();
@@ -920,6 +1052,7 @@ impl SharedWebEngine {
                         b.url.clone(),
                         b.doc_script_ids.clone(),
                         b.doc_script_gen.clone(),
+                        b.filter_mode.clone(),
                     )
                 };
                 if snap.0 {
@@ -939,6 +1072,7 @@ impl SharedWebEngine {
                     let init_url = snap.2;
                     let doc_ids = snap.3;
                     let doc_gen = snap.4;
+                    let filter_mode = snap.5;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -982,7 +1116,9 @@ impl SharedWebEngine {
                             let cached_host = Rc::new(RefCell::new(init_host.clone()));
                             let top_nav_url = Rc::new(RefCell::new(init_url.clone()));
 
-                            // 1. Layer-1 Native Rust Network AdBlock (ABPVN + uBO + EasyList + ad iframes)
+                            // 1. Layer-1 Native Rust Network AdBlock (dual-mode: FastTargeted on YT/Meta = 0 IPC on video chunks; FullAbp on other sites!)
+                            let cur_opt = opts_cb.borrow().clone();
+                            sync_web_resource_filters(&wv, &filter_mode, cur_opt.adblock_enabled, &init_host);
                             attach_network_adblocker(
                                 &wv,
                                 &env_cb,
@@ -992,15 +1128,15 @@ impl SharedWebEngine {
                             );
 
                             // 2. Layer-2 Document-Start Script (re-registrable generationally so Ctrl+R never reverts!)
-                            let cur_opt = opts_cb.borrow().clone();
                             register_document_start_script(&wv, &cur_opt, doc_ids, doc_gen);
 
-                            // 3. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged
+                            // 3. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged + Dynamic Filter Mode Sync
                             attach_cosmetic_and_source_tracker(
                                 &wv,
                                 opts_cb.clone(),
                                 cached_host.clone(),
                                 top_nav_url,
+                                filter_mode,
                             );
 
                             // 4. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
@@ -1149,12 +1285,6 @@ unsafe fn attach_network_adblocker(
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
 ) {
-    let star = to_wide("*");
-    let _ = wv.AddWebResourceRequestedFilter(
-        PCWSTR(star.as_ptr()),
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    );
-
     let env_for_req = env.clone();
     let handler: ICoreWebView2WebResourceRequestedEventHandler =
         WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
@@ -1221,12 +1351,15 @@ unsafe fn attach_cosmetic_and_source_tracker(
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
+    filter_mode: Rc<RefCell<AdblockFilterMode>>,
 ) {
-    // Capture top-level document navigation URL so ad <iframe> subdocuments can be distinguished accurately
+    // Capture top-level document navigation URL & dynamically switch FastTargeted <-> FullAbp filter mode
     let nav_start_url = top_nav_url.clone();
     let nav_start_host = cached_host.clone();
+    let nav_start_opts = opts.clone();
+    let nav_start_mode = filter_mode.clone();
     let start_handler: ICoreWebView2NavigationStartingEventHandler =
-        NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+        NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             if let Some(args) = args {
                 let mut raw = PWSTR::null();
                 if args.Uri(&mut raw).is_ok() && !raw.0.is_null() {
@@ -1237,7 +1370,11 @@ unsafe fn attach_cosmetic_and_source_tracker(
                         let h = adblock::extract_host(&lower).to_string();
                         *nav_start_url.borrow_mut() = u;
                         if !h.is_empty() {
-                            *nav_start_host.borrow_mut() = h;
+                            *nav_start_host.borrow_mut() = h.clone();
+                            if let Some(wv_cb) = sender {
+                                let ab_on = nav_start_opts.borrow().adblock_enabled;
+                                sync_web_resource_filters(&wv_cb, &nav_start_mode, ab_on, &h);
+                            }
                         }
                     }
                 }
@@ -1731,9 +1868,12 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       }});
     }} catch(e) {{}}
     var origParse = JSON.parse;
-    JSON.parse = function() {{
+    JSON.parse = function(text) {{
       var res = origParse.apply(this, arguments);
-      maybeScrubPayload(res);
+      if (typeof text === 'string' && text.length >= 400
+          && (text.indexOf('adPlacements') !== -1 || text.indexOf('playerAds') !== -1 || text.indexOf('adSlots') !== -1)) {{
+        maybeScrubPayload(res);
+      }}
       return res;
     }};
     if (window.Response && Response.prototype.json) {{
@@ -1817,6 +1957,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       var ytTimer = 0;
       var savedMuteBeforeAd = null;
       var mutedAdVideo = null;
+      var observedPlayer = null;
       function checkYtAd() {{
         if (!window.__RH_OPT || !window.__RH_OPT.adblock) return;
         var player = document.querySelector('.html5-video-player.ad-showing');
@@ -1842,16 +1983,42 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         var skip = player.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button');
         if (skip) skip.click();
       }}
-      var ytObs = new MutationObserver(function() {{
+      // Targeted single-node observer strictly on #movie_player/#shorts-player (0 DOM thrashing on page scrolls/hovers/ticks!)
+      var playerObs = new MutationObserver(function() {{
         if (ytTimer) return;
         ytTimer = setTimeout(function() {{
           ytTimer = 0;
           checkYtAd();
-          if (window.__rhSbCheckDom) window.__rhSbCheckDom();
-        }}, 120);
+        }}, 80);
       }});
-      var root = document.body || document.documentElement;
-      if (root) ytObs.observe(root, {{ subtree: true, childList: true, attributes: true, attributeFilter: ['class'] }});
+      function attachPlayerObserver() {{
+        var target = document.getElementById('movie_player') || document.getElementById('shorts-player');
+        if (target && target !== observedPlayer) {{
+          playerObs.disconnect();
+          observedPlayer = target;
+          playerObs.observe(target, {{ attributes: true, attributeFilter: ['class'] }});
+          checkYtAd();
+        }}
+      }}
+      attachPlayerObserver();
+      var bootPolls = 0;
+      var bootInt = setInterval(function() {{
+        attachPlayerObserver();
+        bootPolls++;
+        if (observedPlayer || bootPolls >= 16) {{
+          clearInterval(bootInt);
+        }}
+      }}, 250);
+      var onYtNav = function() {{
+        setTimeout(function() {{
+          attachPlayerObserver();
+          if (window.__rhSbCheckDom) window.__rhSbCheckDom();
+        }}, 160);
+      }};
+      window.addEventListener('yt-navigate-finish', onYtNav);
+      window.addEventListener('yt-page-data-updated', onYtNav);
+      window.addEventListener('yt-player-updated', attachPlayerObserver);
+      window.addEventListener('popstate', onYtNav);
 
       // SponsorBlock for YouTube (top-level document only: k-anonymity Rust IPC proxy + timeline markers + Undo toast)
       if (isTop) (function initSponsorBlock() {{

@@ -186,19 +186,19 @@ const YT_CODEC_MODES: [&str; 4] = ["Auto", "BlockAv1", "H264Only", "H264_30fps"]
 
 fn yt_codec_label(mode: &str) -> &'static str {
     match mode {
-        "Auto" => "Tự động",
+        "Auto" => "Tự động ★",
         "H264Only" => "Chỉ H.264",
         "H264_30fps" => "H.264 · 30fps",
-        _ => "Chặn AV1 ★",
+        _ => "Chặn AV1",
     }
 }
 
 fn yt_codec_desc(mode: &str) -> &'static str {
     match mode {
-        "Auto" => "Dùng mọi codec (NVDEC RTX 3070 hỗ trợ cứng H.264 / VP9 / AV1).",
-        "H264Only" => "Nhẹ & mát máy tối đa (giới hạn 1080p, chặn AV1 + VP9).",
-        "H264_30fps" => "Tiết kiệm CPU/GPU nhất (1080p 30fps, chặn 60fps + AV1 + VP9).",
-        _ => "Ép VP9/H.264 — giữ full 4K, tránh rớt sang giải mã CPU dav1d.",
+        "Auto" => "Nhanh nhất trên GPU hiện đại (RTX 30/40, Intel Xe) — giải mã cứng AV1/VP9/H.264.",
+        "H264Only" => "Dành cho máy/GPU cũ không hỗ trợ VP9/AV1 (tối đa 1080p, có thể tải chậm hơn trên GPU mới).",
+        "H264_30fps" => "Dành cho máy yếu/pin (1080p 30fps, chặn 60fps + AV1 + VP9).",
+        _ => "Giữ VP9/H.264 4K — chỉ bật nếu GPU cũ không có giải mã cứng AV1 (tránh CPU dav1d).",
     }
 }
 
@@ -972,7 +972,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
         let yt_codec_idx = YT_CODEC_MODES
             .iter()
             .position(|&m| m.eq_ignore_ascii_case(&cfg.yt_codec_mode))
-            .unwrap_or(1); // default BlockAv1
+            .unwrap_or(0); // default Auto
 
         let st = Box::new(RefCell::new(SettingsD2dState {
             hwnd: dlg,

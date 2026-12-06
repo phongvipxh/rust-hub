@@ -249,7 +249,8 @@ impl TabInstance {
         }
 
         let gen = self.launch_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.uses_shared_child_wv2 = share_child_wv2;
+        let use_shared_child = share_child_wv2 && exe_can_share_child_webview2(&exe);
+        self.uses_shared_child_wv2 = use_shared_child;
         self.state = TabState::Launching;
         self.status_message = format!("Đang khởi động {}...", self.app.name);
 
@@ -286,10 +287,10 @@ impl TabInstance {
                 if std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_err() {
                     cmd.env(
                         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate --renderer-process-limit=2 --disk-cache-size=104857600",
+                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,SpareRendererForSitePerProcess,BackForwardCache --renderer-process-limit=2 --disk-cache-size=104857600",
                     );
                 }
-                if share_child_wv2 {
+                if use_shared_child {
                     // Use dedicated ChildSharedWebView2 folder so child Tauri/Pake apps NEVER collide with RustHub's SharedWebView2!
                     let shared = HubConfig::child_shared_webview_data_dir();
                     let _ = std::fs::create_dir_all(&shared);
@@ -317,7 +318,7 @@ impl TabInstance {
                         }
                         if gen_arc.load(Ordering::SeqCst) != gen {
                             // User cancelled/closed the tab mid-launch -> clean up the spawned process cleanly!
-                            kill_process_tree_filtered(launched_pid, share_child_wv2);
+                            kill_process_tree_filtered(launched_pid, use_shared_child);
                             return;
                         }
                     }
@@ -337,7 +338,7 @@ impl TabInstance {
             }
             if gen_arc.load(Ordering::SeqCst) != gen {
                 if let Some(lpid) = spawned_pid {
-                    kill_process_tree_filtered(lpid, share_child_wv2);
+                    kill_process_tree_filtered(lpid, use_shared_child);
                 }
                 return;
             }
@@ -346,7 +347,7 @@ impl TabInstance {
             }
             if gen_arc.load(Ordering::SeqCst) != gen {
                 if let Some(lpid) = spawned_pid {
-                    kill_process_tree_filtered(lpid, share_child_wv2);
+                    kill_process_tree_filtered(lpid, use_shared_child);
                 }
                 return;
             }
@@ -811,6 +812,10 @@ impl TabInstance {
                 WebTabSlot::apply_bounds_and_visibility_rc(&slot);
                 if had_error {
                     return;
+                }
+                // Trim V8 heap & decoded image caches when tab is hidden OR Hub is minimized/hidden to tray (idempotent, 0 IPC when unchanged!)
+                if !self.is_sleeping {
+                    WebTabSlot::set_low_memory_rc(&slot, !(self.is_active && hub_visible));
                 }
                 WebTabSlot::notify_parent_moved_rc(&slot);
             }
@@ -1342,6 +1347,14 @@ impl TabInstance {
         }
 
         if !self.is_sleeping {
+            // Re-assert WS_EX_TOOLWINDOW (and strip WS_EX_APPWINDOW) if a child framework (winit/egui) ever resets its ex-style
+            let cur_ex = get_window_exstyle(self.child_hwnd);
+            if (cur_ex & (WS_EX_TOOLWINDOW.0 as isize)) == 0
+                || (cur_ex & (WS_EX_APPWINDOW.0 as isize)) != 0
+            {
+                let fixed_ex = (cur_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize);
+                set_window_long(self.child_hwnd, GWL_EXSTYLE, fixed_ex);
+            }
             let title = get_window_title(self.child_hwnd);
             if !title.is_empty() && title != self.live_title {
                 self.live_title = title;
@@ -1548,4 +1561,21 @@ unsafe fn is_candidate_top_level(hwnd: HWND, ignore_owner: HWND) -> bool {
         return false;
     }
     true
+}
+
+/// Pure native GUI apps (e.g. `ytm-rs.exe`, `spotifast.exe`) never use `ChildSharedWebView2`;
+/// keeping `uses_shared_child_wv2 = false` ensures they keep their per-tab `TabCpuCapJob` (15% bg CPU cap)!
+fn exe_can_share_child_webview2(exe_path: &str) -> bool {
+    let p = Path::new(exe_path);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if stem == "ytm-rs" || stem == "spotifast" {
+        return false;
+    }
+    p.parent()
+        .map(|d| d.join("WebView2Loader.dll").is_file())
+        .unwrap_or(false)
 }

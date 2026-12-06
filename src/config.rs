@@ -182,7 +182,7 @@ fn default_true() -> bool {
     true
 }
 fn default_yt_codec() -> String {
-    "BlockAv1".to_string()
+    "Auto".to_string()
 }
 fn default_neg_one() -> i32 {
     i32::MIN
