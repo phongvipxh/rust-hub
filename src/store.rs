@@ -11,8 +11,9 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
@@ -80,7 +81,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
         CatalogAppItem {
             id: "web-facebook".into(),
             name: "Facebook".into(),
-            description: "Lướt Facebook gọn sạch trong cùng 1 nhân WebView2, tự ngủ đông sau 5 phút.".into(),
+            description: "Lướt Facebook gọn sạch trong cùng 1 nhân WebView2, tự ngủ đông khi im lặng 5 phút.".into(),
             category: "Social".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),
@@ -89,14 +90,14 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             preferred_exe: String::new(),
             web_url: "https://www.facebook.com".into(),
             wake_arguments: String::new(),
-            sleep_policy: "AfterIdle".into(),
+            sleep_policy: "WhenSilent".into(),
             sleep_after_minutes: 5,
             default_env: vec![],
         },
         CatalogAppItem {
             id: "web-messenger".into(),
             name: "Messenger".into(),
-            description: "Nhắn tin Messenger tách riêng, dùng chung nhân WebView2 không tốn thêm tiến trình.".into(),
+            description: "Nhắn tin Messenger tách riêng, dùng chung nhân WebView2 — giữ nền nhận tin & cuộc gọi, tự nén RAM khi ẩn.".into(),
             category: "Social".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),
@@ -105,8 +106,8 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             preferred_exe: String::new(),
             web_url: "https://www.messenger.com".into(),
             wake_arguments: String::new(),
-            sleep_policy: "AfterIdle".into(),
-            sleep_after_minutes: 5,
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
             default_env: vec![],
         },
         CatalogAppItem {
@@ -121,7 +122,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             preferred_exe: String::new(),
             web_url: "https://www.instagram.com".into(),
             wake_arguments: String::new(),
-            sleep_policy: "AfterIdle".into(),
+            sleep_policy: "WhenSilent".into(),
             sleep_after_minutes: 5,
             default_env: vec![],
         },
@@ -135,9 +136,9 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             asset_pattern: String::new(),
             install_folder: String::new(),
             preferred_exe: String::new(),
-            web_url: "https://www.threads.net".into(),
+            web_url: "https://www.threads.com".into(),
             wake_arguments: String::new(),
-            sleep_policy: "AfterIdle".into(),
+            sleep_policy: "WhenSilent".into(),
             sleep_after_minutes: 5,
             default_env: vec![],
         },
@@ -292,15 +293,13 @@ fn pick_best_asset(assets: &[serde_json::Value], pattern: &str, info: &mut GitHu
         {
             continue;
         }
-        if !pattern.is_empty() {
-            if wildcard_match(name, pattern) {
-                info.asset_name = name.to_string();
-                info.download_url = dl.to_string();
-                info.asset_size_bytes = size;
-                return;
-            }
-            continue;
+        if !pattern.is_empty() && wildcard_match(name, pattern) {
+            info.asset_name = name.to_string();
+            info.download_url = dl.to_string();
+            info.asset_size_bytes = size;
+            return;
         }
+        // Keep scoring heuristic Windows assets as automatic fallback if an upstream release renames its archive!
         let mut score = 0;
         if lower.ends_with(".zip") {
             score = 60;
@@ -750,11 +749,19 @@ fn winhttp_stream<F: FnMut(&[u8], u64, u64) -> Result<(), String>>(
             return Err("WinHttpOpen thất bại.".into());
         }
         let _ = WinHttpSetTimeouts(h_session, 10_000, 15_000, 15_000, 60_000);
-        let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        // Never silently downgrade HTTPS -> plaintext HTTP redirects (especially for installer/filter downloads!)
+        let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = WinHttpSetOption(
             Some(h_session),
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(std::slice::from_raw_parts(&redir as *const u32 as *const u8, 4)),
+        );
+        // Enable transparent gzip/deflate decompression -> 4-5x faster AdBlock filter & GitHub API fetches!
+        let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let _ = WinHttpSetOption(
+            Some(h_session),
+            WINHTTP_OPTION_DECOMPRESSION,
+            Some(std::slice::from_raw_parts(&decomp as *const u32 as *const u8, 4)),
         );
 
         let whost = to_wide(&host);

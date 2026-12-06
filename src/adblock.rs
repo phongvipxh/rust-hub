@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,6 +63,7 @@ const BUILTIN_CORE_RULES: &str = r#"
 ||youtube.com/api/stats/ads
 ||youtube.com/ptracking
 ||youtube.com/get_midroll_info
+||youtube.com/youtubei/v1/player/ad_break
 ||pixel.facebook.com^
 ||an.facebook.com^
 ||facebook.com/tr/
@@ -185,6 +186,30 @@ pub struct AdblockEngine {
 }
 
 impl AdblockEngine {
+    /// Ultra-fast (<0.5 ms) core-only AdBlock engine covering YouTube, Meta, DoubleClick, AdSense & core VN rules.
+    /// Seeded immediately on first Web tab launch while the 6 full disk filter lists compile off the UI thread.
+    pub fn from_core_only() -> Self {
+        let mut engine = Self {
+            blocked_domains: HashSet::with_capacity(256),
+            allowed_domains: HashSet::with_capacity(64),
+            host_url_rules: HashMap::with_capacity(64),
+            host_allow_rules: HashMap::with_capacity(32),
+            doc_scoped_rules: HashMap::with_capacity(32),
+            generic_path_rules: Vec::with_capacity(64),
+            cosmetic_by_domain: HashMap::with_capacity(32),
+            cosmetic_exceptions: HashMap::with_capacity(16),
+            global_cosmetic_exceptions: Vec::new(),
+            network_rule_count: 0,
+            cosmetic_rule_count: 0,
+            cached_sources_loaded: 0,
+        };
+        let mut badfilters: HashSet<String> = HashSet::new();
+        collect_badfilters(BUILTIN_CORE_RULES, &mut badfilters);
+        let mut seen_generic: HashSet<String> = HashSet::new();
+        engine.parse_filter_text(BUILTIN_CORE_RULES, &badfilters, &mut seen_generic);
+        engine
+    }
+
     pub fn load_from_disk_or_core() -> Self {
         let mut engine = Self {
             blocked_domains: HashSet::with_capacity(16384),
@@ -436,9 +461,9 @@ impl AdblockEngine {
                 if o == "important" || o == "all" || o == "match-case" || o == "empty" || o == "mp4" {
                     continue;
                 }
-                if o == "third-party" || o == "3p" {
+                if o == "third-party" || o == "3p" || o == "~first-party" || o == "~1p" {
                     third_party_only = true;
-                } else if o == "~third-party" || o == "1p" || o == "~3p" {
+                } else if o == "~third-party" || o == "1p" || o == "~3p" || o == "first-party" {
                     first_party_only = true;
                 } else if let Some(doms) = o.strip_prefix("domain=").or_else(|| o.strip_prefix("from=")) {
                     for d in doms.split('|') {
@@ -765,6 +790,7 @@ impl AdblockEngine {
 static GLOBAL_ENGINE: OnceLock<RwLock<Option<Arc<AdblockEngine>>>> = OnceLock::new();
 static UPDATE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 static BLOCKED_COUNTER: AtomicU64 = AtomicU64::new(0);
+static DISK_LOAD_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn atomic_write_file(target: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     let tid = std::thread::current().id();
@@ -781,12 +807,43 @@ fn global_slot() -> &'static RwLock<Option<Arc<AdblockEngine>>> {
     GLOBAL_ENGINE.get_or_init(|| RwLock::new(None))
 }
 
+/// Non-blocking UI-thread warmup: seeds core AdBlock rules in <0.5 ms so first WebView2 tab creation NEVER stalls,
+/// and compiles the 6 full cached filter lists (~3 MB / 100k lines) asynchronously in parallel with `msedgewebview2.exe` startup!
+pub fn warm_engine_async() {
+    let already_loaded = global_slot()
+        .read()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    if !already_loaded {
+        let core = Arc::new(AdblockEngine::from_core_only());
+        if let Ok(mut guard) = global_slot().write() {
+            if guard.is_none() {
+                *guard = Some(core);
+            }
+        }
+    }
+    if has_cached_lists_on_disk() && !DISK_LOAD_STARTED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            let full = Arc::new(AdblockEngine::load_from_disk_or_core());
+            if let Ok(mut guard) = global_slot().write() {
+                // Never overwrite a newer full engine already loaded by manual update_all_filter_lists()
+                let cur_sources = guard.as_ref().map(|e| e.cached_sources_loaded).unwrap_or(0);
+                if cur_sources == 0 {
+                    *guard = Some(full);
+                }
+            }
+        });
+    }
+}
+
 pub fn get_or_load_engine() -> Arc<AdblockEngine> {
     if let Ok(guard) = global_slot().read() {
         if let Some(ref eng) = *guard {
             return eng.clone();
         }
     }
+    DISK_LOAD_STARTED.store(true, Ordering::SeqCst);
     let loaded = Arc::new(AdblockEngine::load_from_disk_or_core());
     if let Ok(mut guard) = global_slot().write() {
         *guard = Some(loaded.clone());
@@ -795,6 +852,7 @@ pub fn get_or_load_engine() -> Arc<AdblockEngine> {
 }
 
 pub fn reload_engine_from_disk() -> Arc<AdblockEngine> {
+    DISK_LOAD_STARTED.store(true, Ordering::SeqCst);
     let loaded = Arc::new(AdblockEngine::load_from_disk_or_core());
     if let Ok(mut guard) = global_slot().write() {
         *guard = Some(loaded.clone());
@@ -923,7 +981,7 @@ pub fn extract_host(url_lower: &str) -> &str {
     &rest[..end]
 }
 
-fn same_registrable_site(a: &str, b: &str) -> bool {
+pub fn same_registrable_site(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -933,24 +991,30 @@ fn same_registrable_site(a: &str, b: &str) -> bool {
 }
 
 fn base_domain(host: &str) -> &str {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
+    // Zero-allocation registrable base domain extraction via rsplit('.') (runs on WebResourceRequested hot path!)
+    let mut it = host.rsplit('.');
+    let Some(last) = it.next() else {
+        return host;
+    };
+    let Some(prev) = it.next() else {
+        return host;
+    };
+    let Some(third) = it.next() else {
+        return host;
+    };
+    // Handle `.com.vn`, `.co.uk`, `.org.vn`, `.net.vn`, `.edu.vn`, `.gov.vn`
+    if last.len() == 2 && matches!(prev, "com" | "co" | "org" | "net" | "gov" | "edu") {
+        let len = third.len() + 1 + prev.len() + 1 + last.len();
+        if len <= host.len() {
+            return &host[host.len() - len..];
+        }
         return host;
     }
-    let last = parts[parts.len() - 1];
-    let prev = parts[parts.len() - 2];
-    // Handle `.com.vn`, `.co.uk`, `.org.vn`, `.net.vn`, `.edu.vn`
-    if last.len() == 2 && matches!(prev, "com" | "co" | "org" | "net" | "gov" | "edu") && parts.len() >= 3 {
-        let idx = host.len()
-            - parts[parts.len() - 3].len()
-            - 1
-            - prev.len()
-            - 1
-            - last.len();
-        &host[idx..]
+    let len = prev.len() + 1 + last.len();
+    if len <= host.len() {
+        &host[host.len() - len..]
     } else {
-        let idx = host.len() - prev.len() - 1 - last.len();
-        &host[idx..]
+        host
     }
 }
 
@@ -1288,18 +1352,28 @@ fn is_known_abp_option(tok: &str) -> bool {
 }
 
 fn split_network_rule_options(body: &str) -> (&str, Option<&str>) {
-    // Regex pattern `/.../$options`
-    if body.starts_with('/') {
-        if let Some(close) = body[1..].rfind('/') {
-            let after = 1 + close + 1;
-            if body.as_bytes().get(after) == Some(&b'$') {
-                return (&body[..after], Some(&body[after + 1..]));
+    let bytes = body.as_bytes();
+    // 1. Regex rules `/.../` or `/.../$options` (handles `/` inside option values like `$uritransform=/a/b/` or `$csp=... https://...`)
+    if bytes.first() == Some(&b'/') {
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'$' && idx > 1 && bytes[idx - 1] == b'/' {
+                let rest = &body[idx + 1..];
+                if !rest.is_empty() {
+                    let first_end = rest.find(|c| c == ',' || c == '=').unwrap_or(rest.len());
+                    if is_known_abp_option(&rest[..first_end]) {
+                        return (&body[..idx], Some(rest));
+                    }
+                }
             }
         }
-        return (body, None);
+        // Bare regex `/.../` with no options -> do not split `$` regex anchors inside pattern
+        if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'/' {
+            return (body, None);
+        }
+        // Otherwise slash-prefixed URL path rule (e.g. `/cms/Arfcc.min.js$script,domain=cafef.vn`) -> fall through to `$` option scan!
     }
-    for (idx, b) in body.bytes().enumerate() {
-        if b == b'$' {
+    for (idx, b) in bytes.iter().enumerate() {
+        if *b == b'$' {
             let rest = &body[idx + 1..];
             if rest.is_empty() {
                 continue;
@@ -1384,14 +1458,27 @@ mod tests {
         assert!(eng.should_block("https://googleads.g.doubleclick.net/pagead/html/r2026/frame.html", "www.youtube.com", RES_SUBDOCUMENT, false));
         assert!(eng.should_block("https://www.youtube.com/youtubei/v1/player/ad_break?prettyPrint=false", "www.youtube.com", RES_XHR, false));
 
-        // Verify zero malformed unsplit `$options` rules leaked into hot-path host_url_rules
-        let leaked_dollar_rules: usize = eng
+        // Verify zero malformed unsplit `$options` rules leaked into ANY rule bucket (host/allow/doc-scoped/generic)
+        let leaked_host: usize = eng
             .host_url_rules
             .values()
+            .chain(eng.host_allow_rules.values())
+            .chain(eng.doc_scoped_rules.values())
             .flat_map(|v| v.iter())
             .filter(|r| r.needle.contains('$'))
             .count();
-        assert_eq!(leaked_dollar_rules, 0, "unsplit $options rules leaked into host_url_rules");
+        let leaked_generic: usize = eng
+            .generic_path_rules
+            .iter()
+            .filter(|r| r.needle.contains('$'))
+            .count();
+        assert_eq!(leaked_host, 0, "unsplit $options rules leaked into host/doc rule maps");
+        assert_eq!(leaked_generic, 0, "unsplit $options rules leaked into generic_path_rules");
+        // Verify slash-prefixed Vietnamese ABPVN `$options` rule parses & blocks cleanly (e.g. cafef.vn)
+        assert!(
+            eng.should_block("https://cdn.example.com/cms/Arfcc.min.js", "cafef.vn", RES_SCRIPT, false),
+            "EXPECTED BLOCK: ABPVN slash-prefixed $options rule on cafef.vn"
+        );
 
         // Must ALLOW (Zero breakage for YouTube playback, Messenger, FB, IG, Threads)
         let must_allow = [

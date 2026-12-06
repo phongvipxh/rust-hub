@@ -12,11 +12,14 @@ use crate::store::{
     self, CatalogAppItem, GitHubReleaseInfo, UpdateCheckResult,
 };
 use crate::sys::{
-    apply_dwm_dark_chrome, ensure_hub_job_object, format_ram_mb, kill_process_tree_filtered,
-    monitor_dpi_scale_for_point, monitor_full_rect_for_window, monitor_work_area_for_point,
-    monitor_work_area_for_window, rect_visible_on_any_monitor, refresh_notification_area,
-    resolve_shortcut_or_exe, send_media_next, send_media_play_pause, send_media_prev, to_wide,
-    trim_self_memory, wait_pid_exit, window_dpi_scale, ProcessTreeMap, DWMWCP_ROUND,
+    adjust_maximized_rect_for_autohide_taskbar, apply_dwm_dark_chrome,
+    clamp_window_rect_to_work_area, ensure_hub_job_object, format_ram_mb,
+    kill_process_tree_filtered, monitor_dpi_scale_for_point, monitor_full_rect_for_window,
+    monitor_work_area_for_point, monitor_work_area_for_rect, monitor_work_area_for_window,
+    rect_visible_on_any_monitor, refresh_notification_area, resolve_shortcut_or_exe,
+    send_media_next, send_media_play_pause, send_media_prev, set_dwm_corner_pref, to_wide,
+    trim_self_memory, wait_pid_exit, window_dpi_scale, ProcessTreeMap, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND,
 };
 use crate::tray::{
     load_hub_icons, show_tray_context_menu, TrayHost, CMD_TRAY_EXIT, CMD_TRAY_MEDIA_NEXT,
@@ -25,13 +28,16 @@ use crate::tray::{
 };
 use crate::webview::{
     SharedWebEngine, WebTabSlot, WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_ENV_READY,
-    WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_SUSPEND_DONE,
+    WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_PREV_EXITED, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY,
+    WM_WEBVIEW_TAB_STATE, WM_WEBVIEW_TAB_SUSPEND_DONE, WM_WEBVIEW_TAB_SUSPEND_RETRY,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -46,26 +52,28 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
-    GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE,
-    SC_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_USER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
+    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, IsChild, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA,
+    GWL_STYLE, GW_OWNER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    WINDOWPLACEMENT, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
@@ -77,9 +85,121 @@ const MIN_WIN_H: i32 = 560;
 const TIMER_HEALTH: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_PREVIEW: usize = 3;
+const TIMER_WEB_ENV_IDLE: usize = 4;
 const WM_STORE_EVENT: u32 = WM_USER + 230;
 const WM_FG_CHANGED: u32 = WM_USER + 231;
 const WM_RUN_MODAL: u32 = WM_USER + 232;
+const WM_AUDIO_SNAPSHOT: u32 = WM_USER + 233;
+
+struct AudioScanResult {
+    sessions: HashMap<u32, audio::AudioState>,
+    proc_map: Option<ProcessTreeMap>,
+}
+
+/// Single persistent parked WASAPI + Toolhelp32 worker thread (zero per-tick thread creation / DLL_THREAD_ATTACH churn!).
+struct PersistentAudioWorker {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>, // (scan_requested, stop)
+    in_flight: Arc<AtomicBool>,
+}
+
+impl PersistentAudioWorker {
+    fn spawn(hub_hwnd: HWND) -> Self {
+        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let st_bg = state.clone();
+        let fl_bg = in_flight.clone();
+        let hub_raw = hub_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            let mut enumerator = audio::create_device_enumerator();
+            loop {
+                {
+                    let (lock, cv) = &*st_bg;
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    while !guard.0 && !guard.1 {
+                        guard = match cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.1 {
+                        break;
+                    }
+                    guard.0 = false;
+                }
+                if enumerator.is_none() {
+                    enumerator = audio::create_device_enumerator();
+                }
+                let sessions = enumerator
+                    .as_ref()
+                    .map(audio::scan_sessions_with_enumerator)
+                    .unwrap_or_default();
+                let proc_map = if !sessions.is_empty() {
+                    Some(ProcessTreeMap::capture())
+                } else {
+                    None
+                };
+                let payload = Box::into_raw(Box::new(AudioScanResult { sessions, proc_map }));
+                fl_bg.store(false, Ordering::SeqCst);
+                unsafe {
+                    if PostMessageW(
+                        HWND(hub_raw as *mut _),
+                        WM_AUDIO_SNAPSHOT,
+                        WPARAM(0),
+                        LPARAM(payload as isize),
+                    )
+                    .is_err()
+                    {
+                        let _ = Box::from_raw(payload);
+                    }
+                }
+            }
+            drop(enumerator);
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        });
+        Self { state, in_flight }
+    }
+
+    fn request_scan(&self) {
+        if self.in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (lock, cv) = &*self.state;
+        if let Ok(mut g) = lock.lock() {
+            if g.1 {
+                self.in_flight.store(false, Ordering::SeqCst);
+                return;
+            }
+            g.0 = true;
+            cv.notify_one();
+        } else {
+            self.in_flight.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut g) = lock.lock() {
+            g.1 = true;
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for PersistentAudioWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -166,6 +286,8 @@ pub struct HubApp {
     pub page_index: usize, // 0 = My Apps, 1 = Discover
     pub discover_filter: String,
     pub scroll_y: i32,
+    pub tab_scroll_offset: usize,
+    pub tab_scroll_follow_active: bool,
     pub banner_notice: String,
     pub is_checking_updates: bool,
     pub catalog_all: Vec<CatalogAppItem>,
@@ -197,6 +319,7 @@ pub struct HubApp {
     pub cached_ram_text: String,
     pub last_ram_refresh: Option<Instant>,
     pub version_cache: RefCell<HashMap<String, String>>,
+    pub exists_cache: RefCell<HashMap<String, bool>>,
     pub health_tick_count: u32,
 
     // Worker events
@@ -209,7 +332,10 @@ pub struct HubApp {
     web_hotkeys_active: bool,
     force_exit: bool,
     torn_down: bool,
-    health_timer_on: bool,
+    health_timer_ms: u32,
+    audio_worker: Option<PersistentAudioWorker>,
+    cached_audio_snap: HashMap<u32, audio::AudioState>,
+    cached_proc_map: Option<ProcessTreeMap>,
 }
 
 impl HubApp {
@@ -239,27 +365,39 @@ impl HubApp {
             };
             let _ = RegisterClassExW(&wc);
 
+            let is_first_launch = config.window_x == i32::MIN
+                || config.window_y == i32::MIN
+                || (config.window_x == -1 && config.window_y == -1);
             let mut w = config.window_width.max(MIN_WIN_W);
             let mut h = config.window_height.max(MIN_WIN_H);
-            let saved_valid = config.window_x != i32::MIN
-                && config.window_y != i32::MIN
-                && !(config.window_x == -1 && config.window_y == -1)
-                && rect_visible_on_any_monitor(RECT {
-                    left: config.window_x,
-                    top: config.window_y,
-                    right: config.window_x + w,
-                    bottom: config.window_y + h,
-                });
-            let (x, y) = if saved_valid {
-                (config.window_x, config.window_y)
+            let saved_rect = RECT {
+                left: config.window_x,
+                top: config.window_y,
+                right: config.window_x.saturating_add(w),
+                bottom: config.window_y.saturating_add(h),
+            };
+            let saved_visible = !is_first_launch && rect_visible_on_any_monitor(saved_rect);
+            let (x, y) = if saved_visible {
+                let clamped = clamp_window_rect_to_work_area(saved_rect, MIN_WIN_W, MIN_WIN_H);
+                w = clamped.right - clamped.left;
+                h = clamped.bottom - clamped.top;
+                (clamped.left, clamped.top)
             } else {
-                // Scale first-launch DIP size to monitor DPI and clamp to primary work area (clean on both 4K@200% and 1366x768!)
                 let scale = monitor_dpi_scale_for_point(0, 0);
                 let wa = monitor_work_area_for_point(0, 0);
                 let wa_w = (wa.right - wa.left).max(640);
                 let wa_h = (wa.bottom - wa.top).max(480);
-                w = ((w as f32 * scale).round() as i32).min(wa_w);
-                h = ((h as f32 * scale).round() as i32).min(wa_h);
+                let min_w = ((MIN_WIN_W as f32 * scale).round() as i32).min(wa_w);
+                let min_h = ((MIN_WIN_H as f32 * scale).round() as i32).min(wa_h);
+                if is_first_launch {
+                    // True first launch: scale default DIP dimensions to primary monitor DPI
+                    w = ((w as f32 * scale).round() as i32).clamp(min_w, wa_w);
+                    h = ((h as f32 * scale).round() as i32).clamp(min_h, wa_h);
+                } else {
+                    // Disconnected monitor recovery: saved w/h are ALREADY physical pixels -> clamp without double-scaling DPI!
+                    w = w.clamp(min_w, wa_w);
+                    h = h.clamp(min_h, wa_h);
+                }
                 (
                     wa.left + ((wa_w - w) / 2).max(0),
                     wa.top + ((wa_h - h) / 2).max(0),
@@ -337,6 +475,8 @@ impl HubApp {
                 page_index: 0,
                 discover_filter: "All".into(),
                 scroll_y: 0,
+                tab_scroll_offset: 0,
+                tab_scroll_follow_active: true,
                 banner_notice: String::new(),
                 is_checking_updates: false,
                 catalog_all: store::get_curated_catalog(),
@@ -366,6 +506,7 @@ impl HubApp {
                 cached_ram_text: String::new(),
                 last_ram_refresh: None,
                 version_cache: RefCell::new(HashMap::new()),
+                exists_cache: RefCell::new(HashMap::new()),
                 health_tick_count: 0,
                 tx,
                 rx,
@@ -374,7 +515,10 @@ impl HubApp {
                 web_hotkeys_active: false,
                 force_exit: false,
                 torn_down: false,
-                health_timer_on: false,
+                health_timer_ms: 0,
+                audio_worker: None,
+                cached_audio_snap: HashMap::new(),
+                cached_proc_map: None,
             }));
 
             let raw = Rc::into_raw(app.clone()) as isize;
@@ -478,6 +622,15 @@ impl HubApp {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
+    fn content_border_pad(&self) -> i32 {
+        if self.is_maximized() || self.is_web_fullscreen {
+            0
+        } else {
+            // DPI-scaled 4 DIP frame keeps left/right/bottom/corner frameless resize grips comfortable at 100-200% DPI
+            ((4.0 * self.dpi_scale()).round() as i32).max(4)
+        }
+    }
+
     fn content_client_rect(&self) -> RECT {
         let (w, h) = self.client_size();
         if self.is_web_fullscreen {
@@ -489,7 +642,7 @@ impl HubApp {
             };
         }
         let bar_h = self.tab_bar_phys_h();
-        let pad = if self.is_maximized() { 0 } else { 2 };
+        let pad = self.content_border_pad();
         RECT {
             left: pad,
             top: bar_h,
@@ -533,6 +686,7 @@ impl HubApp {
                 let mon = monitor_full_rect_for_window(self.hwnd);
                 self.is_web_fullscreen = true;
                 self.fs_slot_id = slot_id.or(active_sid);
+                set_dwm_corner_pref(self.hwnd, DWMWCP_DONOTROUND);
                 // Keep WS_VISIBLE so SetWindowLongPtrW never triggers a DWM hide/show flash!
                 let fs_style =
                     (WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize;
@@ -570,9 +724,11 @@ impl HubApp {
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore_style);
                 if self.pre_fs_wp.length == std::mem::size_of::<WINDOWPLACEMENT>() as u32 {
                     let mut wp = self.pre_fs_wp;
-                    // Never un-hide a tray-hidden window if Chromium fires ContainsFullScreenElementChanged(false) while hidden!
+                    // Never un-hide a tray-hidden or minimized window if Chromium exits fullscreen in background!
                     if !IsWindowVisible(self.hwnd).as_bool() {
                         wp.showCmd = SW_HIDE.0 as u32;
+                    } else if IsIconic(self.hwnd).as_bool() {
+                        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
                     }
                     let _ = SetWindowPlacement(self.hwnd, &wp);
                 }
@@ -585,6 +741,7 @@ impl HubApp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
+                set_dwm_corner_pref(self.hwnd, DWMWCP_ROUND);
             }
             if notify_dom {
                 if let Some(sid) = prev_sid {
@@ -657,20 +814,65 @@ impl HubApp {
         }
     }
 
-    fn update_health_timer(&mut self) {
-        let need = !self.tabs.is_empty();
-        if need && !self.health_timer_on {
-            unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_HEALTH, 1600, None);
-            }
-            self.health_timer_on = true;
-        } else if !need && self.health_timer_on {
-            unsafe {
-                self.hide_tab_preview();
-        let _ = KillTimer(self.hwnd, TIMER_HEALTH);
-            }
-            self.health_timer_on = false;
+    fn schedule_web_env_idle_release(&self) {
+        unsafe {
+            // 12s idle grace period lets quick close-and-reopen reuse the warm WebView2 environment in 0ms
+            // while still releasing msedgewebview2.exe cleanly to ~0 MB RAM once idle!
+            let _ = SetTimer(self.hwnd, TIMER_WEB_ENV_IDLE, 12_000, None);
         }
+    }
+
+    fn cancel_web_env_idle_release(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
+        }
+    }
+
+    fn update_health_timer(&mut self) {
+        let want_ms = if self.tabs.is_empty() {
+            0u32
+        } else if self.is_hub_visible_and_unminimized() {
+            1600u32
+        } else {
+            // Adaptive tray/minimized cadence cuts idle wakeups ~65% while keeping auto-sleep & audio tracking responsive!
+            4500u32
+        };
+        if want_ms == self.health_timer_ms {
+            return;
+        }
+        unsafe {
+            if want_ms == 0 {
+                self.hide_tab_preview();
+                let _ = KillTimer(self.hwnd, TIMER_HEALTH);
+            } else {
+                let _ = SetTimer(self.hwnd, TIMER_HEALTH, want_ms, None);
+            }
+        }
+        self.health_timer_ms = want_ms;
+    }
+
+    fn invalidate_app_file_caches(&mut self) {
+        self.version_cache.borrow_mut().clear();
+        self.exists_cache.borrow_mut().clear();
+        if let Some(ref mut r) = self.renderer {
+            r.clear_exe_icon_cache();
+        }
+    }
+
+    fn cached_app_exists(&self, app: &HubAppEntry) -> bool {
+        if app.is_web_app() {
+            return true;
+        }
+        let key = app.resolved_executable_path().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(&ok) = self.exists_cache.borrow().get(&key) {
+            return ok;
+        }
+        let ok = app.exists_or_web();
+        self.exists_cache.borrow_mut().insert(key, ok);
+        ok
     }
 
     fn cached_installed_version(&self, app: &HubAppEntry) -> String {
@@ -763,11 +965,11 @@ impl HubApp {
                         && (item.asset_pattern.is_empty()
                             || a.asset_pattern.eq_ignore_ascii_case(&item.asset_pattern)))
                     || (!item.web_url.is_empty()
-                        && a.web_url.eq_ignore_ascii_case(&item.web_url))
+                        && same_catalog_web_url(&a.web_url, &item.web_url))
             });
             let (is_inst, inst_exe, inst_ver, upd_ver, busy) = if let Some(a) = installed {
-                let installed_ok = a.exists_or_web();
-                let u = if installed_ok {
+                let installed_ok = self.cached_app_exists(a);
+                let u = if installed_ok && !a.is_web_app() && !a.git_hub_repo.is_empty() {
                     self.update_results
                         .get(&a.id)
                         .filter(|r| r.has_update)
@@ -809,7 +1011,7 @@ impl HubApp {
         let mut out = Vec::new();
         for app in &self.config.apps {
             let tab = self.tabs.iter().find(|t| t.app.id == app.id);
-            let exists = app.exists_or_web();
+            let exists = self.cached_app_exists(app);
             let (status_label, is_live, is_sleeping) = if let Some(t) = tab {
                 match t.state {
                     TabState::Embedded if t.is_sleeping => ("Đang ngủ · 0% CPU".into(), false, true),
@@ -829,7 +1031,7 @@ impl HubApp {
                 (format!("Sẵn sàng · Ngủ {}p", app.sleep_after_minutes), false, false)
             };
 
-            let upd_ver = if exists {
+            let upd_ver = if exists && !app.is_web_app() && !app.git_hub_repo.is_empty() {
                 self.update_results
                     .get(&app.id)
                     .filter(|r| r.has_update)
@@ -920,6 +1122,8 @@ impl HubApp {
             height: h,
             is_maximized: self.is_maximized(),
             active_tab_idx: self.active_tab,
+            tab_scroll_offset: self.tab_scroll_offset,
+            tab_scroll_follow_active: self.tab_scroll_follow_active,
             tabs: &tab_vis,
             hover_home: self.hover_home,
             hover_new_tab: self.hover_new_tab,
@@ -961,6 +1165,8 @@ impl HubApp {
                 lo = Renderer::compute_layout(&state);
             }
         }
+        self.tab_scroll_offset = lo.tab_start_idx;
+        self.tab_scroll_follow_active = false;
         self.layout = lo.clone();
 
         if self.renderer.is_none() {
@@ -991,6 +1197,9 @@ impl HubApp {
         if self.busy_status.contains_key(&entry.id) {
             return;
         }
+        if entry.is_web_app() {
+            self.cancel_web_env_idle_release();
+        }
         if let Some(idx) = self.tabs.iter().position(|t| t.app.id == entry.id) {
             self.select_tab(Some(idx));
             if self.tabs[idx].state != TabState::Embedded && self.tabs[idx].state != TabState::Launching {
@@ -1014,6 +1223,9 @@ impl HubApp {
         let vis = self.is_hub_visible_and_unminimized();
         let share = self.config.share_child_webview2_data;
         self.tabs[idx].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
+        if self.tabs[idx].state == TabState::Error {
+            self.invalidate_app_file_caches();
+        }
         self.update_health_timer();
         self.invalidate();
     }
@@ -1032,6 +1244,9 @@ impl HubApp {
             }
         }
         self.active_tab = index;
+        if index.is_some() {
+            self.tab_scroll_follow_active = true;
+        }
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
@@ -1087,7 +1302,14 @@ impl HubApp {
             self.set_web_fullscreen(None, false, true);
         }
         let mut tab = self.tabs.remove(idx);
+        let was_web = tab.is_web();
         tab.close_child(immediate_kill);
+
+        // Keep shared ICoreWebView2Environment warm for 12s grace period before releasing so fast close+reopen
+        // never hits WebView2's async UDF shutdown lock race (0x8007139F), while idle still drops to ~0 MB RAM!
+        if was_web && !self.tabs.iter().any(|t| t.is_web()) {
+            self.schedule_web_env_idle_release();
+        }
 
         let next = if self.tabs.is_empty() {
             None
@@ -1174,7 +1396,7 @@ impl HubApp {
             outer
         };
         let bar_h = self.tab_bar_phys_h();
-        let pad = if self.is_maximized() || self.is_web_fullscreen { 0 } else { 2 };
+        let pad = self.content_border_pad();
         let cs = RECT {
             left: eff.left + pad,
             top: eff.top + bar_h,
@@ -1249,6 +1471,7 @@ impl HubApp {
             }
         }
         if let Some(entry) = last_entry {
+            self.invalidate_app_file_caches();
             self.open_or_focus_app(&entry);
         }
         self.invalidate();
@@ -1260,6 +1483,7 @@ impl HubApp {
         if self.is_checking_updates {
             return;
         }
+        self.invalidate_app_file_caches();
         let targets: Vec<HubAppEntry> = self
             .config
             .apps
@@ -1411,7 +1635,7 @@ impl HubApp {
             .iter()
             .find(|a| {
                 a.id.eq_ignore_ascii_case(&item.id)
-                    || (!item.web_url.is_empty() && a.web_url.eq_ignore_ascii_case(&item.web_url))
+                    || (!item.web_url.is_empty() && same_catalog_web_url(&a.web_url, &item.web_url))
                     || (!item.git_hub_repo.is_empty()
                         && a.git_hub_repo.eq_ignore_ascii_case(&item.git_hub_repo)
                         && (item.asset_pattern.is_empty()
@@ -1597,7 +1821,7 @@ impl HubApp {
                     version,
                     installed_exe,
                 } => {
-                    self.version_cache.borrow_mut().clear();
+                    self.invalidate_app_file_caches();
                     self.busy_status.remove(&key);
                     match installed_exe {
                         Ok(exe) => {
@@ -1661,24 +1885,25 @@ impl HubApp {
 
     fn on_health_tick(&mut self) {
         self.health_tick_count = self.health_tick_count.wrapping_add(1);
+        self.update_health_timer();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
 
-        // Only scan WASAPI & capture OS process tree if at least one non-sleeping native tab exists!
+        // Offload WASAPI audio enumeration & Toolhelp32 snapshot to ONE persistent parked worker thread
+        // (zero per-tick OS thread creation / DLL_THREAD_ATTACH churn and zero UI-thread audio endpoint stalls!)
         let has_live_native = self
             .tabs
             .iter()
             .any(|t| !t.is_web() && t.state == TabState::Embedded && !t.is_sleeping && t.child_pid != 0);
-        let audio_snap = if has_live_native {
-            audio::scan_sessions_by_pid()
+        if has_live_native {
+            let worker = self
+                .audio_worker
+                .get_or_insert_with(|| PersistentAudioWorker::spawn(self.hwnd));
+            worker.request_scan();
         } else {
-            HashMap::new()
-        };
-        let proc_map = if has_live_native && !audio_snap.is_empty() {
-            Some(ProcessTreeMap::capture())
-        } else {
-            None
-        };
+            self.cached_audio_snap.clear();
+            self.cached_proc_map = None;
+        }
 
         let mut changed = false;
         let mut newly_audio_idx: Option<usize> = None;
@@ -1688,7 +1913,12 @@ impl HubApp {
             if t.poll_health(cs, vis) {
                 changed = true;
             }
-            let (ac, started) = t.update_audio_and_sleep(&audio_snap, proc_map.as_ref(), allow_auto_sleep);
+            let (ac, started) = t.update_audio_and_sleep(
+                &self.cached_audio_snap,
+                self.cached_proc_map.as_ref(),
+                allow_auto_sleep,
+                vis,
+            );
             if ac {
                 changed = true;
             }
@@ -1699,12 +1929,8 @@ impl HubApp {
 
         if self.config.auto_mute_other_audio {
             if let Some(winner) = newly_audio_idx {
-                for (i, t) in self.tabs.iter_mut().enumerate() {
-                    if i != winner && t.has_active_audio && !t.is_audio_muted {
-                        t.set_muted(true);
-                        changed = true;
-                    }
-                }
+                self.mute_other_audio_tabs(winner);
+                changed = true;
             }
         }
 
@@ -1719,23 +1945,46 @@ impl HubApp {
         }
     }
 
+    fn mute_other_audio_tabs(&mut self, winner: usize) {
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != winner && t.has_active_audio && !t.is_audio_muted {
+                t.set_muted(true);
+            }
+        }
+    }
+
+    fn on_web_tab_state_event(&mut self, slot_id: u32) {
+        let Some(idx) = self.tabs.iter().position(|t| t.web_slot_id() == Some(slot_id)) else {
+            return;
+        };
+        let vis = self.is_hub_visible_and_unminimized();
+        let (changed, started) = self.tabs[idx].update_audio_and_sleep(
+            &self.cached_audio_snap,
+            self.cached_proc_map.as_ref(),
+            false,
+            vis,
+        );
+        if started && self.config.auto_mute_other_audio {
+            self.mute_other_audio_tabs(idx);
+        }
+        if changed || started {
+            self.invalidate();
+        }
+    }
+
     fn is_hub_or_child_foreground(&self) -> bool {
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
             return false;
         }
-        if fg == self.hwnd {
+        if is_window_owned_by_or_descendant_of(fg, self.hwnd) {
             return true;
         }
-        let fg_pid = crate::sys::get_window_pid(fg);
         for t in &self.tabs {
             if t.state == TabState::Detached {
                 continue;
             }
-            if !t.child_hwnd.0.is_null() && t.child_hwnd == fg {
-                return true;
-            }
-            if t.child_pid != 0 && fg_pid == t.child_pid {
+            if !t.child_hwnd.0.is_null() && is_window_owned_by_or_descendant_of(fg, t.child_hwnd) {
                 return true;
             }
         }
@@ -1755,8 +2004,11 @@ impl HubApp {
             self.hotkeys_active = want;
             unsafe {
                 if want {
-                    let _ = RegisterHotKey(self.hwnd, HK_NEW_TAB, MOD_CONTROL, 'T' as u32);
-                    let _ = RegisterHotKey(self.hwnd, HK_CLOSE_TAB, MOD_CONTROL, 'W' as u32);
+                    let ctrl_nr = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0);
+                    let ctrl_shift_nr =
+                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
+                    let _ = RegisterHotKey(self.hwnd, HK_NEW_TAB, ctrl_nr, 'T' as u32);
+                    let _ = RegisterHotKey(self.hwnd, HK_CLOSE_TAB, ctrl_nr, 'W' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_NEXT_TAB, MOD_CONTROL, 0x09); // VK_TAB
                     let _ = RegisterHotKey(
                         self.hwnd,
@@ -1764,14 +2016,9 @@ impl HubApp {
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
                         0x09,
                     );
-                    let _ = RegisterHotKey(
-                        self.hwnd,
-                        HK_DETACH,
-                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
-                        'D' as u32,
-                    );
+                    let _ = RegisterHotKey(self.hwnd, HK_DETACH, ctrl_shift_nr, 'D' as u32);
                     for n in 1..=9 {
-                        let _ = RegisterHotKey(self.hwnd, HK_TAB_BASE + n, MOD_CONTROL, ('0' as u32) + (n as u32));
+                        let _ = RegisterHotKey(self.hwnd, HK_TAB_BASE + n, ctrl_nr, ('0' as u32) + (n as u32));
                     }
                 } else {
                     for id in [
@@ -1795,9 +2042,11 @@ impl HubApp {
             self.web_hotkeys_active = want_web;
             unsafe {
                 if want_web {
-                    let _ = RegisterHotKey(self.hwnd, HK_WEB_BACK, MOD_ALT, 0x25); // VK_LEFT
-                    let _ = RegisterHotKey(self.hwnd, HK_WEB_FWD, MOD_ALT, 0x27); // VK_RIGHT
-                    let _ = RegisterHotKey(self.hwnd, HK_WEB_RELOAD, MOD_CONTROL, 'R' as u32);
+                    let alt_nr = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
+                    let ctrl_nr = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0);
+                    let _ = RegisterHotKey(self.hwnd, HK_WEB_BACK, alt_nr, 0x25); // VK_LEFT
+                    let _ = RegisterHotKey(self.hwnd, HK_WEB_FWD, alt_nr, 0x27); // VK_RIGHT
+                    let _ = RegisterHotKey(self.hwnd, HK_WEB_RELOAD, ctrl_nr, 'R' as u32);
                 } else {
                     for id in [HK_WEB_BACK, HK_WEB_FWD, HK_WEB_RELOAD] {
                         let _ = UnregisterHotKey(self.hwnd, id);
@@ -1877,8 +2126,15 @@ impl HubApp {
 
     fn restore_from_tray(&mut self) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, if self.is_maximized() { SW_SHOWMAXIMIZED } else { SW_RESTORE });
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            // Only invoke SW_RESTORE when minimized (IsIconic) so Windows Aero Snap (Win+Left/Right) is preserved!
+            let show_cmd = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else if self.is_maximized() {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, show_cmd);
             if self.modal_open {
                 // Bring the active modal dialog to front without stealing its focus or re-arming global hotkeys!
                 let popup = GetLastActivePopup(self.hwnd);
@@ -1904,6 +2160,7 @@ impl HubApp {
             }
         }
         self.sync_hotkeys_for_foreground();
+        self.update_health_timer();
         self.invalidate();
     }
 
@@ -1922,6 +2179,7 @@ impl HubApp {
         }
         self.sync_all_tabs_visibility_and_bounds();
         self.sync_hotkeys_for_foreground();
+        self.update_health_timer();
         self.schedule_trim();
     }
 
@@ -1964,55 +2222,88 @@ impl HubApp {
         } else {
             tab.live_title.clone()
         };
-        let (sub, src_hwnd) = if tab.is_sleeping {
-            ("Đang ngủ đông · 0% CPU".to_string(), None)
-        } else if tab.is_web() {
-            (
-                if tab.has_active_audio {
-                    "WebView2 gộp · Đang phát âm thanh".into()
-                } else {
-                    "WebView2 gộp · Đang chạy nền".into()
-                },
-                None,
-            )
+        let sub = if tab.is_sleeping {
+            "Đang ngủ đông · 0% CPU".to_string()
+        } else if tab.is_web() && tab.state == TabState::Embedded {
+            if tab.has_active_audio {
+                "WebView2 gộp · Đang phát âm thanh".into()
+            } else {
+                "WebView2 gộp · Đang chạy nền".into()
+            }
         } else if tab.state == TabState::Embedded && tab.is_child_alive() {
             let ram = format_ram_mb(tab.working_set_bytes());
-            (format!("Đang chạy · {ram}"), Some(tab.child_hwnd))
+            format!("Đang chạy · {ram}")
         } else {
-            (tab.status_message.clone(), None)
+            tab.status_message.clone()
         };
-        self.preview
-            .show_for_tab(idx, pt.x, pt.y, &title, &sub, src_hwnd);
+        self.preview.show_for_tab(idx, pt.x, pt.y, &title, &sub);
     }
 
     fn save_window_placement(&mut self) {
         if self.is_web_fullscreen {
             let r = self.pre_fs_wp.rcNormalPosition;
             if (r.right - r.left) >= MIN_WIN_W && (r.bottom - r.top) >= MIN_WIN_H {
+                let mon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let (ox, oy) = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+                    (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top)
+                } else {
+                    (0, 0)
+                };
                 self.config.window_maximized = self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
-                self.config.window_x = r.left;
-                self.config.window_y = r.top;
+                self.config.window_x = r.left + ox;
+                self.config.window_y = r.top + oy;
                 self.config.window_width = r.right - r.left;
                 self.config.window_height = r.bottom - r.top;
-                self.config.save();
+                self.config.save_passive();
             }
             return;
         }
         unsafe {
+            let is_max = self.is_maximized();
+            let is_min = IsIconic(self.hwnd).as_bool();
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
             if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
-                self.config.window_maximized = self.is_maximized();
-                let r = wp.rcNormalPosition;
-                if (r.right - r.left) >= MIN_WIN_W && (r.bottom - r.top) >= MIN_WIN_H {
+                // Preserve prior maximized state when exiting while minimized (Win32 clears WS_MAXIMIZE & sets WPF_RESTORETOMAXIMIZED!)
+                self.config.window_maximized =
+                    is_max || (is_min && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+                // Use real screen coords (`GetWindowRect`) when normal to avoid top/left taskbar workspace-coord drift!
+                let mut r = RECT::default();
+                let have_rect = if !is_max && !is_min && GetWindowRect(self.hwnd, &mut r).is_ok() {
+                    true
+                } else {
+                    let nr = wp.rcNormalPosition;
+                    let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let (ox, oy) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top)
+                    } else {
+                        (0, 0)
+                    };
+                    r = RECT {
+                        left: nr.left + ox,
+                        top: nr.top + oy,
+                        right: nr.right + ox,
+                        bottom: nr.bottom + oy,
+                    };
+                    true
+                };
+                if have_rect && (r.right - r.left) >= MIN_WIN_W && (r.bottom - r.top) >= MIN_WIN_H {
                     self.config.window_x = r.left;
                     self.config.window_y = r.top;
                     self.config.window_width = r.right - r.left;
                     self.config.window_height = r.bottom - r.top;
                 }
-                self.config.save();
+                self.config.save_passive();
             }
         }
     }
@@ -2028,8 +2319,9 @@ impl HubApp {
                 self.fg_hook = HWINEVENTHOOK::default();
             }
             self.hide_tab_preview();
-        let _ = KillTimer(self.hwnd, TIMER_HEALTH);
+            let _ = KillTimer(self.hwnd, TIMER_HEALTH);
             let _ = KillTimer(self.hwnd, TIMER_TRIM);
+            let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
         }
         if self.hotkeys_active || self.web_hotkeys_active {
             self.hotkeys_active = false;
@@ -2054,6 +2346,7 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.audio_worker = None;
         let web_bpid = self.web_engine.browser_pid();
         let close_kids = self.config.close_children_on_quit;
         let mut graceful_pids: Vec<(u32, bool)> = Vec::new();
@@ -2244,6 +2537,7 @@ impl HubApp {
             }
         }
 
+        let has_active_tab = self.active_tab.is_some();
         let active_is_web = self
             .active_tab
             .and_then(|i| self.tabs.get(i))
@@ -2253,7 +2547,7 @@ impl HubApp {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 self.hover_right_btn = Some(i);
                 tip = match i {
-                    0 => Some(
+                    0 if has_active_tab => Some(
                         if active_is_web {
                             "Quay lại trang trước (Alt+←)"
                         } else {
@@ -2261,7 +2555,7 @@ impl HubApp {
                         }
                         .into(),
                     ),
-                    1 => Some(
+                    1 if has_active_tab => Some(
                         if active_is_web {
                             "Tải lại trang (Ctrl+R)"
                         } else {
@@ -2659,6 +2953,13 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             let saved = dialogs::show_settings_dialog(hub_hwnd, &mut cfg_copy);
             if saved {
                 let mut app = cell.borrow_mut();
+                let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
+                let close_kids_changed =
+                    app.config.close_children_on_quit != cfg_copy.close_children_on_quit;
+                let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
+                    || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
+                    || app.config.web_optimize_media != cfg_copy.web_optimize_media
+                    || app.config.yt_codec_mode != cfg_copy.yt_codec_mode;
                 app.config.close_to_tray = cfg_copy.close_to_tray;
                 app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
                 app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
@@ -2669,15 +2970,23 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 app.config.web_optimize_media = cfg_copy.web_optimize_media;
                 app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
                 app.config.save();
-                app.web_engine.update_options(&app.config);
+                if web_changed {
+                    app.web_engine.update_options(&app.config);
+                }
                 let web_opt = app.web_engine.current_options();
                 let cap = app.config.cap_background_cpu;
                 let close_kids = app.config.close_children_on_quit;
                 for t in &mut app.tabs {
-                    t.set_cap_bg_cpu_enabled(cap);
-                    t.set_close_children_on_quit(close_kids);
-                    if let Some(ref slot) = t.web_slot {
-                        WebTabSlot::apply_live_options_rc(slot, &web_opt);
+                    if cap_changed {
+                        t.set_cap_bg_cpu_enabled(cap);
+                    }
+                    if close_kids_changed {
+                        t.set_close_children_on_quit(close_kids);
+                    }
+                    if web_changed {
+                        if let Some(ref slot) = t.web_slot {
+                            WebTabSlot::apply_live_options_rc(slot, &web_opt);
+                        }
                     }
                 }
                 app.invalidate();
@@ -2686,7 +2995,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         PendingModal::AddApp => {
             if let Some(new_app) = dialogs::show_app_editor_dialog(hub_hwnd, None) {
                 let mut app = cell.borrow_mut();
-                app.version_cache.borrow_mut().clear();
+                app.invalidate_app_file_caches();
                 app.config.apps.push(new_app);
                 app.config.save();
                 app.invalidate();
@@ -2703,7 +3012,8 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             if let Some(orig) = existing {
                 if let Some(updated) = dialogs::show_app_editor_dialog(hub_hwnd, Some(&orig)) {
                     let mut app = cell.borrow_mut();
-                    app.version_cache.borrow_mut().clear();
+                    app.invalidate_app_file_caches();
+                    app.update_results.remove(&app_id);
                     if let Some(slot) = app.config.apps.iter_mut().find(|a| a.id == app_id) {
                         *slot = updated.clone();
                     }
@@ -2721,25 +3031,46 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             || app.tabs[ti].state == TabState::Launching;
                         if mode_changed || exe_changed {
                             // Tear down previous runtime BEFORE switching mode/exe so zero HWND or WebView2 leaks!
+                            let was_web = app.tabs[ti].is_web();
                             app.tabs[ti].close_child(false);
                             app.tabs[ti].app = updated;
+                            if was_web && !app.tabs.iter().any(|t| t.is_web()) {
+                                app.schedule_web_env_idle_release();
+                            }
                             if was_running {
                                 relaunch_idx = Some(ti);
                             }
                         } else {
+                            let is_bg = !app.tabs[ti].is_active;
+                            let slot_broken = app.tabs[ti].state == TabState::Error
+                                || app.tabs[ti]
+                                    .web_slot
+                                    .as_ref()
+                                    .map(|s| s.borrow().error.is_some() || s.borrow().closed)
+                                    .unwrap_or(false);
                             app.tabs[ti].app = updated;
                             if url_changed {
-                                // Wake suspended WebView2 BEFORE calling Navigate so is_sleeping/is_suspended never desync!
-                                app.tabs[ti].wake_now();
-                                let new_url = app.tabs[ti].app.web_url.clone();
-                                if let Some(ref slot) = app.tabs[ti].web_slot {
-                                    WebTabSlot::navigate_rc(slot, &new_url);
+                                if slot_broken {
+                                    // Recreate broken/errored WebView2 slot cleanly instead of calling Navigate on a dead slot!
+                                    relaunch_idx = Some(ti);
+                                } else {
+                                    app.tabs[ti].wake_now();
+                                    let new_url = app.tabs[ti].app.web_url.clone();
+                                    if let Some(ref slot) = app.tabs[ti].web_slot {
+                                        WebTabSlot::navigate_rc(slot, &new_url);
+                                    }
                                 }
+                            } else if !app.tabs[ti].is_web() {
+                                // Re-evaluate EcoQoS / 15% CPU cap immediately (e.g. if category switched to/from "Music"!)
+                                app.tabs[ti].apply_efficiency_for_state(is_bg);
                             }
                         }
                     }
                     app.config.save();
                     if let Some(ti) = relaunch_idx {
+                        if app.tabs[ti].is_web() {
+                            app.cancel_web_env_idle_release();
+                        }
                         let cc = app.content_client_rect();
                         let cs = app.content_screen_rect();
                         let vis = app.is_hub_visible_and_unminimized();
@@ -2780,6 +3111,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
                 let vis = app.is_hub_visible_and_unminimized();
+                let share = app.config.share_child_webview2_data;
                 // Select target tab active BEFORE attaching so attach_native_window skips background throttle/trim/hide flicker!
                 let idx = if let Some(existing_i) = app.tabs.iter().position(|t| t.app.id == entry.id) {
                     app.tabs[existing_i].detach(true);
@@ -2792,7 +3124,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.tabs.len() - 1
                 };
                 app.select_tab(Some(idx));
-                app.tabs[idx].attach_existing_window(info.hwnd, hub_hwnd, cc, cs, vis);
+                app.tabs[idx].attach_existing_window(info.hwnd, hub_hwnd, cc, cs, vis, share);
                 app.focus_active_child();
                 app.sync_hotkeys_for_foreground();
                 app.update_health_timer();
@@ -2840,14 +3172,14 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 app.tabs
                     .iter()
                     .find(|t| t.uid == tab_uid)
-                    .map(|t| (t.is_audio_muted, t.is_sleeping, t.is_web()))
+                    .map(|t| (t.is_audio_muted, t.is_sleeping, t.is_web(), t.state == TabState::Embedded))
             };
-            if let Some((muted, sleeping, is_web)) = snap {
+            if let Some((muted, sleeping, is_web, is_embedded)) = snap {
                 let items = [
-                    (1, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, true),
-                    (2, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, true),
+                    (1, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, is_embedded),
+                    (2, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, is_embedded),
                     (0, "", false),
-                    (3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, true),
+                    (3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded),
                     (4, "Đóng tab & tiến trình", true),
                 ];
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
@@ -2914,7 +3246,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         let before = app.config.apps.len();
                         app.config.apps.retain(|a| a.id != entry.id);
                         if app.config.apps.len() != before {
-                            app.version_cache.borrow_mut().clear();
+                            app.invalidate_app_file_caches();
                             app.config.save();
                             app.invalidate();
                         }
@@ -2975,13 +3307,19 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.schedule_modal(PendingModal::OpenSettings);
                 }
                 CMD_TRAY_EXIT => {
-                    let mut app = cell.borrow_mut();
-                    app.force_exit = true;
-                    app.save_window_placement();
-                    app.teardown();
+                    let target_hwnd = {
+                        let mut app = cell.borrow_mut();
+                        app.force_exit = true;
+                        app.save_window_placement();
+                        app.teardown();
+                        app.hwnd
+                    };
+                    // Drop RefMut<HubApp> BEFORE DestroyWindow so WM_DESTROY never hits an active borrow,
+                    // and return immediately without calling post-destruction sync_hotkeys_for_foreground()!
                     unsafe {
-                        let _ = DestroyWindow(app.hwnd);
+                        let _ = DestroyWindow(target_hwnd);
                     }
+                    return;
                 }
                 _ => {}
             }
@@ -3012,6 +3350,15 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     }
     if let Ok(mut app) = cell.try_borrow_mut() {
         app.modal_open = false;
+        // Restore keyboard focus to the active WebView2 / native tab after closing Settings or popup menus
+        // so media shortcuts (Space, arrows, F) and typing work immediately without clicking inside the pane!
+        if app.pending_modal.is_none()
+            && app.active_tab.is_some()
+            && app.is_hub_visible_and_unminimized()
+            && app.is_hub_or_child_foreground()
+        {
+            app.focus_active_child();
+        }
         app.sync_hotkeys_for_foreground();
     }
 }
@@ -3026,13 +3373,15 @@ unsafe extern "system" fn hub_wnd_proc(
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
         if IsZoomed(hwnd).as_bool() {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            // Inspect proposed destination rect params.rgrc[0] (NOT MonitorFromWindow!) so Win+Shift+Left/Right
+            // across multi-monitor setups always resolves the destination monitor's rcWork!
+            let mon = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                params.rgrc[0] = mi.rcWork;
+                params.rgrc[0] = adjust_maximized_rect_for_autohide_taskbar(mi.rcMonitor, mi.rcWork);
             }
         }
         return LRESULT(0);
@@ -3069,21 +3418,57 @@ unsafe extern "system" fn hub_wnd_proc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
-            let scale = window_dpi_scale(hwnd);
-            let wa = monitor_work_area_for_window(hwnd);
-            let wa_w = (wa.right - wa.left).max(480);
-            let wa_h = (wa.bottom - wa.top).max(360);
-            let min_w = ((MIN_WIN_W as f32 * scale).round() as i32).min(wa_w);
-            let min_h = ((MIN_WIN_H as f32 * scale).round() as i32).min(wa_h);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                suggested.left,
-                suggested.top,
-                (suggested.right - suggested.left).max(min_w).min(wa_w),
-                (suggested.bottom - suggested.top).max(min_h).min(wa_h),
-                SWP_NOZORDER,
-            );
+            let is_fs = cell.try_borrow().map(|a| a.is_web_fullscreen).unwrap_or(false);
+            if is_fs {
+                // Keep HTML5 fullscreen spanning the target monitor's full rcMonitor across DPI changes
+                let mon = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let r = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    mi.rcMonitor
+                } else {
+                    *suggested
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(1),
+                    (r.bottom - r.top).max(1),
+                    SWP_NOZORDER,
+                );
+            } else if IsZoomed(hwnd).as_bool() {
+                // Maximized `suggested` carries invisible WS_THICKFRAME border overhang; do NOT clamp to wa_w/wa_h
+                // so DWM never clips 8-16px off the right/bottom edges (WM_NCCALCSIZE sets exact rcWork client rect!)
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    (suggested.right - suggested.left).max(1),
+                    (suggested.bottom - suggested.top).max(1),
+                    SWP_NOZORDER,
+                );
+            } else {
+                let scale = window_dpi_scale(hwnd);
+                let wa = monitor_work_area_for_rect(*suggested);
+                let wa_w = (wa.right - wa.left).max(480);
+                let wa_h = (wa.bottom - wa.top).max(360);
+                let min_w = ((MIN_WIN_W as f32 * scale).round() as i32).min(wa_w);
+                let min_h = ((MIN_WIN_H as f32 * scale).round() as i32).min(wa_h);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    (suggested.right - suggested.left).max(min_w).min(wa_w),
+                    (suggested.bottom - suggested.top).max(min_h).min(wa_h),
+                    SWP_NOZORDER,
+                );
+            }
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.sync_all_tabs_visibility_and_bounds();
                 app.invalidate();
@@ -3182,8 +3567,19 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.hide_tab_preview();
                 app.tooltip.hide();
+                let minimized = IsIconic(hwnd).as_bool();
+                if minimized {
+                    if let Some(ref mut r) = app.renderer {
+                        r.release_backbuffer();
+                    }
+                }
                 app.sync_all_tabs_visibility_and_bounds();
-                app.invalidate();
+                app.update_health_timer();
+                if minimized {
+                    app.schedule_trim();
+                } else {
+                    app.invalidate();
+                }
             }
             return res;
         }
@@ -3339,16 +3735,45 @@ unsafe extern "system" fn hub_wnd_proc(
             return LRESULT(0);
         }
         WM_RUN_MODAL => {
-            let next = cell.try_borrow_mut().ok().and_then(|mut a| a.pending_modal.take());
-            if let Some(action) = next {
-                execute_modal_unborrowed(cell, action);
+            match cell.try_borrow_mut() {
+                Ok(mut a) => {
+                    let next = a.pending_modal.take();
+                    drop(a);
+                    if let Some(action) = next {
+                        execute_modal_unborrowed(cell, action);
+                    }
+                }
+                Err(_) => {
+                    // Re-post if HubApp is momentarily borrowed during a COM STA pump so dialogs/menus never drop!
+                    let _ = PostMessageW(hwnd, WM_RUN_MODAL, WPARAM(0), LPARAM(0));
+                }
             }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut cpt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut cpt);
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if app.active_tab.is_none() {
+                let (_, dy) = app.phys_to_dip(cpt.x, cpt.y);
+                let n = app.tabs.len();
+                let max_vis = app.layout.max_visible_tabs;
+                if dy >= 0 && dy < D2dTheme::TAB_BAR_H && max_vis > 0 && n > max_vis {
+                    let max_start = n - max_vis;
+                    let next = if delta > 0 {
+                        app.tab_scroll_offset.saturating_sub(1)
+                    } else {
+                        (app.tab_scroll_offset + 1).min(max_start)
+                    };
+                    if next != app.tab_scroll_offset {
+                        app.tab_scroll_offset = next;
+                        app.tab_scroll_follow_active = false;
+                        app.hide_tab_preview();
+                        app.invalidate();
+                    }
+                } else if app.active_tab.is_none() {
                     let (_, h) = app.client_size_dip();
                     let max_scroll = (app.layout.total_content_height - h).max(0);
                     app.scroll_y = (app.scroll_y - delta / 3).clamp(0, max_scroll);
@@ -3404,6 +3829,12 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 } else if tid == TIMER_PREVIEW {
                     app.show_pending_tab_preview();
+                } else if tid == TIMER_WEB_ENV_IDLE {
+                    let _ = KillTimer(hwnd, TIMER_WEB_ENV_IDLE);
+                    if !app.tabs.iter().any(|t| t.is_web()) {
+                        app.web_engine.shutdown_release_env();
+                        app.schedule_trim();
+                    }
                 }
             }
             return LRESULT(0);
@@ -3435,6 +3866,9 @@ unsafe extern "system" fn hub_wnd_proc(
                     if t.is_active && vis && !modal_open && hub_fg {
                         t.focus_child(true);
                     }
+                } else if let Some(spid) = msg_box.spawned_pid {
+                    // Tab was closed right as launch completed -> terminate orphaned process we spawned!
+                    kill_process_tree_filtered(spid, msg_box.exclude_wv2);
                 }
                 app.invalidate();
             } else {
@@ -3482,18 +3916,47 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_WEBVIEW_TAB_SUSPEND_RETRY => {
+            let sid = wparam.0 as u32;
+            let expected_gen = ((lparam.0 as usize) >> 8) as u32;
+            let retries_left = (lparam.0 & 0xFF) as u8;
+            if let Ok(app) = cell.try_borrow() {
+                if let Some(slot) = app
+                    .tabs
+                    .iter()
+                    .find(|t| t.web_slot_id() == Some(sid))
+                    .and_then(|t| t.web_slot.clone())
+                {
+                    drop(app);
+                    WebTabSlot::continue_suspend_retry_rc(&slot, expected_gen, retries_left);
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_SUSPEND_RETRY, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
         WM_WEBVIEW_TAB_SUSPEND_DONE => {
             let sid = wparam.0 as u32;
-            let ok = lparam.0 != 0;
+            let code = lparam.0;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 if let Some(t) = app.tabs.iter_mut().find(|t| t.web_slot_id() == Some(sid)) {
-                    let prev = t.is_sleeping;
-                    t.is_sleeping = ok && t.web_slot.as_ref().map(|s| s.borrow().is_suspended()).unwrap_or(false);
-                    if t.is_sleeping {
-                        t.has_active_audio = false;
-                    }
-                    if t.is_sleeping != prev {
-                        app.invalidate();
+                    if code == 2 {
+                        // Deferred due to active Picture-in-Picture -> reset idle timer so PiP stays smooth without polling spam!
+                        t.defer_auto_sleep_for_pip();
+                    } else {
+                        let ok = code != 0;
+                        let prev = t.is_sleeping;
+                        t.is_sleeping = ok
+                            && t.web_slot
+                                .as_ref()
+                                .map(|s| s.borrow().is_suspended())
+                                .unwrap_or(false);
+                        if t.is_sleeping {
+                            t.has_active_audio = false;
+                        }
+                        if t.is_sleeping != prev {
+                            app.invalidate();
+                        }
                     }
                 }
             } else {
@@ -3516,7 +3979,15 @@ unsafe extern "system" fn hub_wnd_proc(
                                     );
                                 }
                                 b.visible = false;
+                                b.is_playing_audio = false;
+                                b.is_muted = false;
+                                b.suspend_gen.fetch_add(1, Ordering::SeqCst);
+                                b.is_suspended.store(false, Ordering::SeqCst);
+                                b.suspend_pending.store(false, Ordering::SeqCst);
                             }
+                            t.is_sleeping = false;
+                            t.has_active_audio = false;
+                            t.is_audio_muted = false;
                             WebTabSlot::apply_bounds_and_visibility_rc(&slot);
                         }
                     }
@@ -3568,6 +4039,65 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_WEBVIEW_TAB_STATE => {
+            let sid = wparam.0 as u32;
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.on_web_tab_state_event(sid);
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_STATE, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_WEBVIEW_PREV_EXITED => {
+            let pid = wparam.0 as u32;
+            if let Ok(app) = cell.try_borrow() {
+                app.web_engine.on_prev_browser_exited(pid);
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_PREV_EXITED, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_AUDIO_SNAPSHOT => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let snap = Box::from_raw(lparam.0 as *mut AudioScanResult);
+                let vis = app.is_hub_visible_and_unminimized();
+                let a = &mut *app;
+                a.cached_audio_snap = snap.sessions;
+                a.cached_proc_map = snap.proc_map;
+                let mut changed = false;
+                let mut newly_audio_idx: Option<usize> = None;
+                for (i, t) in a.tabs.iter_mut().enumerate() {
+                    if !t.is_web() {
+                        let (ac, started) = t.update_audio_and_sleep(
+                            &a.cached_audio_snap,
+                            a.cached_proc_map.as_ref(),
+                            false,
+                            vis,
+                        );
+                        if ac {
+                            changed = true;
+                        }
+                        if started {
+                            newly_audio_idx = Some(i);
+                        }
+                    }
+                }
+                if a.config.auto_mute_other_audio {
+                    if let Some(winner) = newly_audio_idx {
+                        a.mute_other_audio_tabs(winner);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    a.invalidate();
+                }
+            } else {
+                if PostMessageW(hwnd, WM_AUDIO_SNAPSHOT, wparam, lparam).is_err() {
+                    let _ = Box::from_raw(lparam.0 as *mut AudioScanResult);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_COPYDATA => {
             let cds = &*(lparam.0 as *const COPYDATASTRUCT);
             if let Ok(mut app) = cell.try_borrow_mut() {
@@ -3588,18 +4118,38 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             return LRESULT(1);
         }
-        WM_CLOSE => {
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                app.save_window_placement();
-                if !app.force_exit && app.config.close_to_tray {
-                    app.hide_to_tray();
-                    return LRESULT(0);
+        WM_QUERYENDSESSION => {
+            // Allow Windows shutdown/reboot to proceed cleanly and handle graceful teardown in WM_ENDSESSION
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.save_window_placement();
+                    app.teardown();
                 }
-                app.teardown();
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            let should_destroy = match cell.try_borrow_mut() {
+                Ok(mut app) => {
+                    app.save_window_placement();
+                    if !app.force_exit && app.config.close_to_tray {
+                        app.hide_to_tray();
+                        return LRESULT(0);
+                    }
+                    app.teardown();
+                    true
+                }
+                Err(_) => {
+                    // Re-post WM_CLOSE if HubApp is momentarily borrowed so teardown & close_to_tray are NEVER skipped!
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    false
+                }
+            };
+            if should_destroy {
                 let _ = DestroyWindow(hwnd);
-            } else {
-                // Re-post WM_CLOSE if HubApp is momentarily borrowed so teardown & close_to_tray are NEVER skipped!
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
@@ -3613,4 +4163,56 @@ unsafe extern "system" fn hub_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Returns true iff `fg` is `target`, a child/descendant of `target`, or owned by `target` (walking up to 8 owner hops).
+/// Keeps RustHub hotkeys active on docked apps and their modal dialogs while NEVER hijacking unrelated standalone
+/// windows of the same PID (e.g., a second Notepad / VS Code / Terminal window).
+fn is_window_owned_by_or_descendant_of(fg: HWND, target: HWND) -> bool {
+    if fg.0.is_null() || target.0.is_null() {
+        return false;
+    }
+    if fg == target {
+        return true;
+    }
+    unsafe {
+        if IsChild(target, fg).as_bool() {
+            return true;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        if root == target {
+            return true;
+        }
+        let root_owner = GetAncestor(fg, GA_ROOTOWNER);
+        if root_owner == target {
+            return true;
+        }
+        let mut cur = if !root.0.is_null() { root } else { fg };
+        for _ in 0..8 {
+            let Ok(owner) = GetWindow(cur, GW_OWNER) else {
+                break;
+            };
+            if owner.0.is_null() || owner == cur {
+                break;
+            }
+            if owner == target {
+                return true;
+            }
+            cur = owner;
+        }
+    }
+    false
+}
+
+fn same_catalog_web_url(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .replace("://www.threads.net", "://www.threads.com")
+            .replace("://threads.net", "://www.threads.com")
+            .replace("://threads.com", "://www.threads.com")
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
 }

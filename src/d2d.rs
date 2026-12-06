@@ -7,6 +7,7 @@ use crate::store::CatalogAppItem;
 use crate::sys::{to_wide, window_dpi};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GENERIC_READ, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -149,6 +150,8 @@ pub struct HubLayoutRects {
     pub cat_btn_rects: Vec<RECT>,
     pub retry_btn_rect: RECT,
     pub total_content_height: i32,
+    pub tab_start_idx: usize,
+    pub max_visible_tabs: usize,
 }
 
 pub struct HubRenderState<'a> {
@@ -156,6 +159,8 @@ pub struct HubRenderState<'a> {
     pub height: i32,
     pub is_maximized: bool,
     pub active_tab_idx: Option<usize>,
+    pub tab_scroll_offset: usize,
+    pub tab_scroll_follow_active: bool,
     pub tabs: &'a [TabVisualItem],
     pub hover_home: bool,
     pub hover_new_tab: bool,
@@ -217,6 +222,7 @@ pub struct Renderer {
     fmt_overlay_sub: IDWriteTextFormat,
 
     icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    favicon_miss_at: HashMap<String, Instant>,
     favicon_gen: u32,
     mem_dc: HDC,
     mem_bmp: HBITMAP,
@@ -317,6 +323,7 @@ impl Renderer {
                 fmt_overlay_title,
                 fmt_overlay_sub,
                 icon_cache: HashMap::new(),
+                favicon_miss_at: HashMap::new(),
                 favicon_gen: 0,
                 mem_dc: HDC::default(),
                 mem_bmp: HBITMAP::default(),
@@ -464,15 +471,24 @@ impl Renderer {
         }
     }
 
+    pub fn clear_exe_icon_cache(&mut self) {
+        self.icon_cache.retain(|k, _| !k.starts_with("exe:"));
+    }
+
     fn get_or_load_icon(&mut self, exe_path: &str) -> Option<ID2D1Bitmap> {
-        if exe_path.is_empty() || !Path::new(exe_path).is_file() {
+        if exe_path.is_empty() {
             return None;
         }
         let key = format!("exe:{}", exe_path.to_lowercase());
+        // Check cache FIRST -> zero GetFileAttributesW disk syscalls on every WM_PAINT/hover!
         if let Some(cached) = self.icon_cache.get(&key) {
             return cached.clone();
         }
-        let bmp = self.extract_exe_icon_bitmap(exe_path);
+        let bmp = if Path::new(exe_path).is_file() {
+            self.extract_exe_icon_bitmap(exe_path)
+        } else {
+            None
+        };
         self.icon_cache.insert(key, bmp.clone());
         bmp
     }
@@ -483,16 +499,28 @@ impl Renderer {
             return None;
         }
         let key = format!("web:{host}");
-        if let Some(cached) = self.icon_cache.get(&key) {
-            return cached.clone();
+        if let Some(Some(bmp)) = self.icon_cache.get(&key) {
+            return Some(bmp.clone());
+        }
+        // Short negative-cache cooldown (cleared immediately when FAVICON_GEN bumps) -> 0 disk syscalls / 0 mutex locks on hover!
+        if let Some(missed_at) = self.favicon_miss_at.get(&host) {
+            if missed_at.elapsed() < Duration::from_secs(5) {
+                return None;
+            }
         }
         if let Some(path) = favicon::cached_icon_path_for_host(&host) {
             let bmp = self.load_image_file_bitmap(&path);
-            self.icon_cache.insert(key, bmp.clone());
-            return bmp;
+            if bmp.is_some() {
+                self.favicon_miss_at.remove(&host);
+                self.icon_cache.insert(key, bmp.clone());
+                return bmp;
+            }
+            // Corrupt/truncated cached file failed WIC decode -> delete immediately to self-heal (zero infinite decode loop!)
+            let _ = std::fs::remove_file(&path);
         }
-        favicon::ensure_favicon_async(web_url, self.hwnd);
-        self.icon_cache.insert(key, None);
+        self.favicon_miss_at.insert(host.clone(), Instant::now());
+        // Never cache `None` permanently so offline boot or >8-item bursts retry cleanly after backoff!
+        let _ = favicon::ensure_favicon_async_uncached(web_url, &host, self.hwnd);
         None
     }
 
@@ -674,10 +702,27 @@ impl Renderer {
         let avail = (max_tab_right - x).max(0);
         let n = state.tabs.len();
         if n > 0 && avail > 44 {
-            let tab_w = ((avail - (n as i32 - 1) * 2) / (n as i32)).clamp(44, 210);
-            for tab in state.tabs {
-                if x + 36 > max_tab_right {
-                    // Never spill over right-side toolbar / caption buttons!
+            // Sliding visible window with manual mouse-wheel scroll support + active-tab follow
+            let max_vis = (((avail + 2) / 46).max(1) as usize).min(n);
+            let max_start = n.saturating_sub(max_vis);
+            let mut start_idx = state.tab_scroll_offset.min(max_start);
+            if state.tab_scroll_follow_active {
+                if let Some(act) = state.active_tab_idx {
+                    if act < start_idx {
+                        start_idx = act;
+                    } else if act >= start_idx + max_vis {
+                        start_idx = (act + 1 - max_vis).min(max_start);
+                    }
+                }
+            }
+            lo.tab_start_idx = start_idx;
+            lo.max_visible_tabs = max_vis;
+            let end_idx = (start_idx + max_vis).min(n);
+            let vis_count = (end_idx - start_idx).max(1) as i32;
+            let tab_w = ((avail - (vis_count - 1) * 2) / vis_count).clamp(44, 210);
+            for (i, tab) in state.tabs.iter().enumerate() {
+                if i < start_idx || i >= end_idx || x + 36 > max_tab_right {
+                    // Outside active visible window or right-edge guard -> never spill over toolbar/caption buttons!
                     lo.tab_rects.push(RECT::default());
                     lo.tab_close_rects.push(RECT::default());
                     lo.tab_audio_rects.push(RECT::default());
@@ -827,6 +872,7 @@ impl Renderer {
         if fgen != self.favicon_gen {
             self.favicon_gen = fgen;
             self.icon_cache.retain(|k, _| !k.starts_with("web:"));
+            self.favicon_miss_at.clear();
         }
         let dpi = self.update_dpi();
         let scale = dpi / 96.0;
@@ -891,6 +937,23 @@ impl Renderer {
             },
             home_active || state.hover_home,
         );
+
+        // Subtle overflow indicators when more tabs exist left/right (mouse-wheel over tab bar scrolls smoothly)
+        if lo.tab_start_idx > 0 {
+            self.fill_rrect(
+                frect(lo.home_rect.right as f32 + 1.5, 11.0, lo.home_rect.right as f32 + 4.0, (D2dTheme::TAB_BAR_H - 9) as f32),
+                1.2,
+                D2dTheme::PRIMARY_BG,
+            );
+        }
+        if lo.max_visible_tabs > 0 && lo.tab_start_idx + lo.max_visible_tabs < state.tabs.len() {
+            let rx_ind = lo.new_tab_rect.left as f32 - 3.5;
+            self.fill_rrect(
+                frect(rx_ind, 11.0, rx_ind + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
+                1.2,
+                D2dTheme::PRIMARY_BG,
+            );
+        }
 
         // Tabs
         for (i, tab) in state.tabs.iter().enumerate() {
@@ -1357,15 +1420,20 @@ impl Renderer {
                 } else {
                     card.status_label.clone()
                 };
+                // Update pill if GitHub update found (use full card width for status when no pill is present!)
+                let ur = lo.app_update_rects[i];
+                let status_right = if ur.right > ur.left {
+                    ur.left as f32 - 6.0
+                } else {
+                    rf.right - 14.0
+                };
                 self.draw_text(
                     &status_str,
                     &self.fmt_small,
-                    frect(rf.left + 30.0, rf.bottom - 28.0, rf.right - 112.0, rf.bottom - 8.0),
+                    frect(rf.left + 30.0, rf.bottom - 28.0, status_right, rf.bottom - 8.0),
                     D2dTheme::TEXT_MUTED,
                 );
 
-                // Update pill if GitHub update found
-                let ur = lo.app_update_rects[i];
                 if ur.right > ur.left {
                     let uh = state.hover_card_update == Some(i);
                     self.fill_rrect(

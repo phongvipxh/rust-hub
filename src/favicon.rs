@@ -1,10 +1,11 @@
 use crate::sys::to_wide;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
@@ -12,14 +13,17 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 
 pub const WM_FAVICON_READY: u32 = WM_USER + 226;
 
 static FAVICON_GEN: AtomicU32 = AtomicU32::new(1);
-static REQUESTED_HOSTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// `None` = fetch currently in flight; `Some(failed_at)` = failed, retryable after 60s backoff.
+static FETCH_STATE: OnceLock<Mutex<HashMap<String, Option<Instant>>>> = OnceLock::new();
 static ACTIVE_FETCHES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn cache_generation() -> u32 {
@@ -109,8 +113,20 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
     }
     let dir = cache_dir();
     let _ = fs::create_dir_all(&dir);
-    let final_path = dir.join(format!("{}.icon", sanitize_host_filename(&clean_host)));
-    let tmp_path = dir.join(format!("{}.icon.tmp", sanitize_host_filename(&clean_host)));
+    let safe = sanitize_host_filename(&clean_host);
+    let final_path = dir.join(format!("{safe}.icon"));
+    // Skip redundant disk writes, FAVICON_GEN bumps, and D2D cache evictions when Chromium sends identical favicon bytes!
+    if fs::read(&final_path).ok().as_deref() == Some(bytes) {
+        if let Some(map) = FETCH_STATE.get() {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&clean_host);
+            }
+        }
+        return true;
+    }
+    // Unique temp filename per write prevents concurrent background-fetch vs WebView2-callback rename collisions!
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{safe}.{seq}.icon.tmp"));
     if fs::write(&tmp_path, bytes).is_err() {
         return false;
     }
@@ -119,6 +135,11 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
         if fs::rename(&tmp_path, &final_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return false;
+        }
+    }
+    if let Some(map) = FETCH_STATE.get() {
+        if let Ok(mut g) = map.lock() {
+            g.remove(&clean_host);
         }
     }
     FAVICON_GEN.fetch_add(1, Ordering::SeqCst);
@@ -131,42 +152,71 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
 }
 
 /// Triggers a deduplicated background WinHTTP fetch for `url`'s crisp 64x64 favicon if not yet cached on disk.
-pub fn ensure_favicon_async(url: &str, hub_hwnd: HWND) {
+/// Returns `true` when the request is active or backed off (caller may wait), `false` if deferred by concurrency cap.
+#[allow(dead_code)]
+pub fn ensure_favicon_async(url: &str, hub_hwnd: HWND) -> bool {
     let host = host_from_url(url);
     if host.is_empty() || cached_icon_path_for_host(&host).is_some() {
-        return;
+        return true;
     }
-    let set = REQUESTED_HOSTS.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut guard) = set.lock() {
-        if guard.contains(&host) {
-            return;
+    ensure_favicon_async_uncached(url, &host, hub_hwnd)
+}
+
+/// Variant for callers that already verified `cached_icon_path_for_host(host)` missed (saves redundant fs::metadata syscall).
+pub fn ensure_favicon_async_uncached(url: &str, host: &str, hub_hwnd: HWND) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let host = host.to_string();
+    let map = FETCH_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if let Some(entry) = guard.get(&host) {
+            match entry {
+                None => return true, // already in flight
+                Some(failed_at) if failed_at.elapsed() < Duration::from_secs(60) => return true,
+                Some(_) => {} // backoff expired -> retry!
+            }
         }
         if ACTIVE_FETCHES.load(Ordering::Relaxed) >= 8 {
-            return;
+            return false;
         }
-        guard.insert(host.clone());
+        guard.insert(host.clone(), None);
     } else {
-        return;
+        return false;
     }
 
+    let _ = url;
     ACTIVE_FETCHES.fetch_add(1, Ordering::Relaxed);
     let hub_raw = hub_hwnd.0 as isize;
     std::thread::spawn(move || {
         let _guard = FetchCounterGuard;
         let hub = HWND(hub_raw as *mut _);
+        let mut ok = false;
         // 1. Primary: Google high-res 64px PNG favicon service (crisp official logos for YT/FB/Messenger/IG/Threads/etc.)
         let primary = format!("https://www.google.com/s2/favicons?domain={host}&sz=64");
         if let Some(bytes) = fetch_url_bytes(&primary) {
             if save_favicon_bytes(&host, &bytes, hub) {
-                return;
+                ok = true;
             }
         }
         // 2. Fallback: direct site `/favicon.ico` (decoded natively by Windows WIC)
-        let fallback = format!("https://{host}/favicon.ico");
-        if let Some(bytes) = fetch_url_bytes(&fallback) {
-            let _ = save_favicon_bytes(&host, &bytes, hub);
+        if !ok {
+            let fallback = format!("https://{host}/favicon.ico");
+            if let Some(bytes) = fetch_url_bytes(&fallback) {
+                if save_favicon_bytes(&host, &bytes, hub) {
+                    ok = true;
+                }
+            }
+        }
+        if !ok {
+            if let Some(m) = FETCH_STATE.get() {
+                if let Ok(mut g) = m.lock() {
+                    g.insert(host, Some(Instant::now()));
+                }
+            }
         }
     });
+    true
 }
 
 struct FetchCounterGuard;
@@ -209,7 +259,7 @@ fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
             return None;
         }
         let _ = WinHttpSetTimeouts(h_session, 4000, 4000, 5000, 6000);
-        let redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = WinHttpSetOption(
             Some(h_session),
             WINHTTP_OPTION_REDIRECT_POLICY,

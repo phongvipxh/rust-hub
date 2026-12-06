@@ -5,17 +5,18 @@ use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ICoreWebView2ContainsFullScreenElementChangedEventHandler, ICoreWebView2Controller,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment,
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+    ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions, ICoreWebView2FaviconChangedEventHandler,
+    ICoreWebView2IsDocumentPlayingAudioChangedEventHandler, ICoreWebView2IsMutedChangedEventHandler,
     ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2ProcessFailedEventHandler,
     ICoreWebView2Profile3, ICoreWebView2Settings3, ICoreWebView2Settings5, ICoreWebView2Settings6,
@@ -38,10 +39,11 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -61,6 +63,9 @@ pub const WM_WEBVIEW_SB_RESULT: u32 = WM_USER + 222;
 pub const WM_WEBVIEW_FULLSCREEN: u32 = WM_USER + 223;
 pub const WM_WEBVIEW_TAB_SUSPEND_DONE: u32 = WM_USER + 224;
 pub const WM_WEBVIEW_BROWSER_EXITED: u32 = WM_USER + 225;
+pub const WM_WEBVIEW_TAB_STATE: u32 = WM_USER + 227;
+pub const WM_WEBVIEW_PREV_EXITED: u32 = WM_USER + 228;
+pub const WM_WEBVIEW_TAB_SUSPEND_RETRY: u32 = WM_USER + 229;
 
 static NEXT_SLOT_ID: AtomicU32 = AtomicU32::new(1);
 static WEB_HOST_CLS_ONCE: std::sync::Once = std::sync::Once::new();
@@ -75,7 +80,7 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --disk-cache-size=268435456 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=320";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --disk-cache-size=268435456 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=512";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
@@ -193,6 +198,19 @@ unsafe fn sync_web_resource_filters(
 }
 
 static AUTO_BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_adblock_warmed_if_enabled(adblock_enabled: bool) {
+    if adblock_enabled {
+        adblock::warm_engine_async();
+        if !adblock::has_cached_lists_on_disk()
+            && !AUTO_BOOTSTRAP_STARTED.swap(true, Ordering::SeqCst)
+        {
+            std::thread::spawn(|| {
+                let _ = adblock::update_all_filter_lists(|_, _, _| {});
+            });
+        }
+    }
+}
 
 type CreateEnvWithOptionsFn = unsafe extern "system" fn(
     browser_executable_folder: PCWSTR,
@@ -373,15 +391,20 @@ impl WebTabSlot {
         }
     }
 
-    pub fn try_suspend_rc(slot: &Rc<RefCell<WebTabSlot>>) {
-        let (wv, susp_flag, pend_flag, gen_arc, vis_flag, fail_at, hub, sid) = {
+    pub fn try_suspend_rc(slot: &Rc<RefCell<WebTabSlot>>, force_manual: bool) {
+        let (wv, susp_flag, pend_flag, gen_arc, vis_flag, fail_at, hub, sid, was_playing) = {
             let mut b = slot.borrow_mut();
             if b.closed
                 || b.is_suspended.load(Ordering::Relaxed)
                 || b.suspend_pending.load(Ordering::Relaxed)
-                || b.is_in_suspend_backoff()
+                || (!force_manual && b.is_in_suspend_backoff())
             {
                 return;
+            }
+            if force_manual {
+                if let Ok(mut g) = b.suspend_failed_at.lock() {
+                    *g = None;
+                }
             }
             let Some(wv) = b.webview.clone() else {
                 return;
@@ -396,76 +419,130 @@ impl WebTabSlot {
                 b.suspend_failed_at.clone(),
                 b.hub_hwnd,
                 b.slot_id,
+                b.is_playing_audio,
             )
         };
-        // Pause hidden feed videos right before suspension so GPU/VRAM decoders release cleanly (RefCell unborrowed!)
-        let flush = to_wide("try{if(window.__rhFlushHiddenVideos)window.__rhFlushHiddenVideos();}catch(e){}");
-        unsafe {
-            let _ = wv.ExecuteScript(PCWSTR(flush.as_ptr()), None);
-        }
+        // 1. Hide controller FIRST (so document.hidden becomes true before flushing media & calling TrySuspend)
         Self::apply_bounds_and_visibility_rc(slot);
-        if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-            let my_gen = gen_arc.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-            pend_flag.store(true, Ordering::SeqCst);
-            let wv3_cb = wv3.clone();
-            let pend_cb = pend_flag.clone();
-            let fail_cb = fail_at.clone();
-            let gen_cb = gen_arc.clone();
-            let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_ok| {
-                if gen_cb.load(Ordering::SeqCst) == my_gen {
-                    pend_cb.store(false, Ordering::SeqCst);
+        let Ok(wv3) = wv.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        let my_gen = gen_arc.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        pend_flag.store(true, Ordering::SeqCst);
+
+        // 2. Await ExecuteScript completion BEFORE invoking TrySuspend():
+        // - Auto-sleep (`force_manual == false`): abort cleanly with code 2 if Picture-in-Picture is active (never freeze muted PiP!).
+        // - Manual sleep (`force_manual == true`): exits PiP & pauses active media cleanly.
+        // - If active media/PiP was just paused/exited, give Chromium's AudioStreamMonitor a short async settle window
+        //   via WM_WEBVIEW_TAB_SUSPEND_RETRY instead of immediately hitting a false 60s backoff!
+        let wv3_outer = wv3.clone();
+        let susp_outer = susp_flag.clone();
+        let pend_outer = pend_flag.clone();
+        let gen_outer = gen_arc.clone();
+        let vis_outer = vis_flag.clone();
+        let fail_outer = fail_at.clone();
+
+        let script_done = ExecuteScriptCompletedHandler::create(Box::new(move |_hr, json| {
+            if gen_outer.load(Ordering::SeqCst) != my_gen || vis_outer.load(Ordering::SeqCst) {
+                if gen_outer.load(Ordering::SeqCst) == my_gen {
+                    pend_outer.store(false, Ordering::SeqCst);
                 }
-                let ok = hr.is_ok() && is_ok;
-                if ok {
-                    // Generation + visibility race guard: if resume()/wake_now()/reload/navigate ran OR tab became visible
-                    // while TrySuspend was in flight, immediately Resume right here on the STA thread!
-                    if gen_cb.load(Ordering::SeqCst) != my_gen || vis_flag.load(Ordering::SeqCst) {
-                        unsafe {
-                            let _ = wv3_cb.Resume();
-                        }
-                        susp_flag.store(false, Ordering::SeqCst);
-                        return Ok(());
-                    }
-                    susp_flag.store(true, Ordering::SeqCst);
-                    if let Ok(mut g) = fail_cb.lock() {
-                        *g = None;
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            hub,
-                            WM_WEBVIEW_TAB_SUSPEND_DONE,
-                            WPARAM(sid as usize),
-                            LPARAM(1),
-                        );
-                    }
-                } else if gen_cb.load(Ordering::SeqCst) == my_gen {
-                    susp_flag.store(false, Ordering::SeqCst);
-                    // Back off 60s when Chromium declines suspension (WebRTC / ServiceWorker / lock)
-                    if let Ok(mut g) = fail_cb.lock() {
-                        *g = Some(Instant::now());
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            hub,
-                            WM_WEBVIEW_TAB_SUSPEND_DONE,
-                            WPARAM(sid as usize),
-                            LPARAM(0),
-                        );
-                    }
+                return Ok(());
+            }
+            let trimmed = json.trim();
+            if !force_manual && trimmed == "\"pip\"" {
+                pend_outer.store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(
+                        hub,
+                        WM_WEBVIEW_TAB_SUSPEND_DONE,
+                        WPARAM(sid as usize),
+                        LPARAM(2),
+                    );
                 }
-                Ok(())
-            }));
-            unsafe {
-                if wv3.TrySuspend(&handler).is_err() {
-                    if gen_arc.load(Ordering::SeqCst) == my_gen {
-                        pend_flag.store(false, Ordering::SeqCst);
-                    }
-                    if let Ok(mut g) = fail_at.lock() {
-                        *g = Some(Instant::now());
-                    }
+                return Ok(());
+            }
+            let need_audio_settle = was_playing || trimmed == "\"paused\"";
+            if need_audio_settle {
+                schedule_suspend_retry_msg(hub, sid, my_gen, 2, 450);
+                return Ok(());
+            }
+            invoke_try_suspend_attempt(
+                wv3_outer.clone(),
+                susp_outer.clone(),
+                pend_outer.clone(),
+                gen_outer.clone(),
+                vis_outer.clone(),
+                fail_outer.clone(),
+                hub,
+                sid,
+                my_gen,
+                1,
+            );
+            Ok(())
+        }));
+
+        let flush = to_wide(if force_manual {
+            "(function(){try{if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(true);}catch(e){}return 'ok';})()"
+        } else {
+            "(function(){try{if(document.pictureInPictureElement)return 'pip';if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(false);}catch(e){}return 'ok';})()"
+        });
+        unsafe {
+            if wv.ExecuteScript(PCWSTR(flush.as_ptr()), &script_done).is_err() {
+                if gen_arc.load(Ordering::SeqCst) == my_gen {
+                    pend_flag.store(false, Ordering::SeqCst);
                 }
             }
         }
+    }
+
+    /// Completes a deferred `TrySuspend` attempt after Chromium's audio/PiP teardown settles.
+    pub fn continue_suspend_retry_rc(slot: &Rc<RefCell<WebTabSlot>>, expected_gen: u32, retries_left: u8) {
+        let (wv, susp_flag, pend_flag, gen_arc, vis_flag, fail_at, hub, sid) = {
+            let b = slot.borrow();
+            if b.closed
+                || b.is_suspended.load(Ordering::Relaxed)
+                || b.visible_atomic.load(Ordering::SeqCst)
+                || b.suspend_gen.load(Ordering::SeqCst) != expected_gen
+            {
+                if b.suspend_gen.load(Ordering::SeqCst) == expected_gen {
+                    b.suspend_pending.store(false, Ordering::SeqCst);
+                }
+                return;
+            }
+            let Some(wv) = b.webview.clone() else {
+                b.suspend_pending.store(false, Ordering::SeqCst);
+                return;
+            };
+            (
+                wv,
+                b.is_suspended.clone(),
+                b.suspend_pending.clone(),
+                b.suspend_gen.clone(),
+                b.visible_atomic.clone(),
+                b.suspend_failed_at.clone(),
+                b.hub_hwnd,
+                b.slot_id,
+            )
+        };
+        let Ok(wv3) = wv.cast::<ICoreWebView2_3>() else {
+            if gen_arc.load(Ordering::SeqCst) == expected_gen {
+                pend_flag.store(false, Ordering::SeqCst);
+            }
+            return;
+        };
+        invoke_try_suspend_attempt(
+            wv3,
+            susp_flag,
+            pend_flag,
+            gen_arc,
+            vis_flag,
+            fail_at,
+            hub,
+            sid,
+            expected_gen,
+            retries_left,
+        );
     }
 
     pub fn resume_rc(slot: &Rc<RefCell<WebTabSlot>>) {
@@ -537,48 +614,6 @@ impl WebTabSlot {
             }
         }
         false
-    }
-
-    pub fn poll_state_rc(slot: &Rc<RefCell<WebTabSlot>>) -> bool {
-        let wv = slot.borrow().webview.clone();
-        let Some(wv) = wv else {
-            return false;
-        };
-        let mut new_title: Option<String> = None;
-        let mut audio_state: Option<(bool, bool)> = None;
-        unsafe {
-            let mut raw = PWSTR::null();
-            if wv.DocumentTitle(&mut raw).is_ok() && !raw.0.is_null() {
-                let title = raw.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(raw.0 as *const _));
-                if !title.is_empty() {
-                    new_title = Some(title);
-                }
-            }
-            if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
-                let mut playing = BOOL(0);
-                let mut muted = BOOL(0);
-                let _ = wv8.IsDocumentPlayingAudio(&mut playing);
-                let _ = wv8.IsMuted(&mut muted);
-                audio_state = Some((playing.as_bool(), muted.as_bool()));
-            }
-        }
-        let mut changed = false;
-        let mut b = slot.borrow_mut();
-        if let Some(title) = new_title {
-            if title != b.last_title {
-                b.last_title = title;
-                changed = true;
-            }
-        }
-        if let Some((p, m)) = audio_state {
-            if p != b.is_playing_audio || m != b.is_muted {
-                b.is_playing_audio = p;
-                b.is_muted = m;
-                changed = true;
-            }
-        }
-        changed
     }
 
     pub fn browser_pid_rc(slot: &Rc<RefCell<WebTabSlot>>) -> u32 {
@@ -693,7 +728,7 @@ impl WebTabSlot {
         let host = current_webview_host(&wv);
         unsafe {
             sync_web_resource_filters(&wv, &filter_mode, opt.adblock_enabled, &host);
-            register_document_start_script(&wv, opt, doc_ids, doc_gen);
+            register_document_start_script(&wv, opt, doc_ids, doc_gen, None);
         }
         let js = format!(
             "window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
@@ -767,7 +802,10 @@ impl WebTabSlot {
 pub struct SharedWebEngine {
     hub_hwnd: HWND,
     env: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    env_gen: Rc<RefCell<u32>>,
     browser_pid: Rc<RefCell<u32>>,
+    last_released_pid: Rc<RefCell<u32>>,
+    waiting_pid: Rc<RefCell<u32>>,
     initializing: Rc<RefCell<bool>>,
     last_error: Rc<RefCell<Option<String>>>,
     pending_slots: Rc<RefCell<Vec<Rc<RefCell<WebTabSlot>>>>>,
@@ -780,7 +818,10 @@ impl SharedWebEngine {
         Self {
             hub_hwnd,
             env: Rc::new(RefCell::new(None)),
+            env_gen: Rc::new(RefCell::new(0)),
             browser_pid: Rc::new(RefCell::new(0)),
+            last_released_pid: Rc::new(RefCell::new(0)),
+            waiting_pid: Rc::new(RefCell::new(0)),
             initializing: Rc::new(RefCell::new(false)),
             last_error: Rc::new(RefCell::new(None)),
             pending_slots: Rc::new(RefCell::new(Vec::new())),
@@ -793,12 +834,37 @@ impl SharedWebEngine {
         *self.browser_pid.borrow()
     }
 
-    /// Drops the shared ICoreWebView2Environment COM reference on clean app exit so msedgewebview2.exe
-    /// can flush SQLite cookies/LocalStorage/Preferences cleanly without being hard-killed mid-commit.
+    /// Drops the shared ICoreWebView2Environment COM reference on clean app exit or idle grace expiry
+    /// so msedgewebview2.exe flushes cleanly and any in-flight environment creation callback is invalidated.
+    /// Records `last_released_pid` so any rapid reopen waits asynchronously for UDF unlock before recreating.
     pub fn shutdown_release_env(&self) {
+        {
+            let mut g = self.env_gen.borrow_mut();
+            *g = g.wrapping_add(1);
+        }
+        let prev = *self.browser_pid.borrow();
+        if prev != 0 {
+            *self.last_released_pid.borrow_mut() = prev;
+        }
         self.pending_slots.borrow_mut().clear();
         *self.env.borrow_mut() = None;
+        *self.browser_pid.borrow_mut() = 0;
         *self.initializing.borrow_mut() = false;
+        *self.last_error.borrow_mut() = None;
+    }
+
+    /// Called on UI thread once the previously released `msedgewebview2.exe` browser process exits.
+    pub fn on_prev_browser_exited(&self, pid: u32) {
+        if *self.waiting_pid.borrow() == pid {
+            *self.waiting_pid.borrow_mut() = 0;
+        }
+        if *self.last_released_pid.borrow() == pid {
+            *self.last_released_pid.borrow_mut() = 0;
+        }
+        self.pending_slots.borrow_mut().retain(|s| !s.borrow().closed);
+        if !self.pending_slots.borrow().is_empty() {
+            self.ensure_env_started();
+        }
     }
 
     pub fn take_pending_sb_messages(&self) -> Vec<(String, String)> {
@@ -813,6 +879,7 @@ impl SharedWebEngine {
 
     pub fn update_options(&self, cfg: &HubConfig) {
         *self.opts.borrow_mut() = WebOptConfig::from_hub_config(cfg);
+        ensure_adblock_warmed_if_enabled(cfg.web_adblock_enabled);
     }
 
     pub fn current_options(&self) -> WebOptConfig {
@@ -836,6 +903,14 @@ impl SharedWebEngine {
     }
 
     pub fn reset_dead_environment(&self) {
+        {
+            let mut g = self.env_gen.borrow_mut();
+            *g = g.wrapping_add(1);
+        }
+        let prev = *self.browser_pid.borrow();
+        if prev != 0 {
+            *self.last_released_pid.borrow_mut() = prev;
+        }
         *self.env.borrow_mut() = None;
         *self.browser_pid.borrow_mut() = 0;
         *self.initializing.borrow_mut() = false;
@@ -850,17 +925,6 @@ impl SharedWebEngine {
         bounds: RECT,
         visible: bool,
     ) -> Rc<RefCell<WebTabSlot>> {
-        if self.opts.borrow().adblock_enabled {
-            let _ = adblock::get_or_load_engine();
-            if !adblock::has_cached_lists_on_disk()
-                && !AUTO_BOOTSTRAP_STARTED.swap(true, Ordering::SeqCst)
-            {
-                std::thread::spawn(|| {
-                    let _ = adblock::update_all_filter_lists(|_, _, _| {});
-                });
-            }
-        }
-
         // Create dark child host HIDDEN initially so hub_hwnd's Direct2D "Đang mở..." loading & Error/Retry UI
         // is never obscured by a blank child window before WebView2 finishes initializing!
         let host_hwnd = unsafe {
@@ -933,6 +997,10 @@ impl SharedWebEngine {
             self.pending_slots.borrow_mut().push(slot.clone());
             self.ensure_env_started();
         }
+
+        // Kick off non-blocking AdBlock warmup AFTER ensure_env_started() so msedgewebview2.exe boot
+        // overlaps the off-thread 6-list parse with 0 ms UI stall!
+        ensure_adblock_warmed_if_enabled(self.opts.borrow().adblock_enabled);
         slot
     }
 
@@ -958,8 +1026,37 @@ impl SharedWebEngine {
         if already {
             return;
         }
+        // If a recently released msedgewebview2.exe is still flushing/exiting on the same UDF,
+        // wait asynchronously off-thread until it terminates so CreateCoreWebView2Environment never fails with 0x8007139F!
+        let prev_pid = *self.last_released_pid.borrow();
+        if prev_pid != 0 {
+            if !crate::sys::wait_pid_exit(prev_pid, 0) {
+                if *self.waiting_pid.borrow() != prev_pid {
+                    *self.waiting_pid.borrow_mut() = prev_pid;
+                    let hub_raw = self.hub_hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let _ = crate::sys::wait_pid_exit(prev_pid, 5000);
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hub_raw as *mut _),
+                                WM_WEBVIEW_PREV_EXITED,
+                                WPARAM(prev_pid as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                }
+                return;
+            }
+            *self.last_released_pid.borrow_mut() = 0;
+        }
         *self.initializing.borrow_mut() = true;
         *self.last_error.borrow_mut() = None;
+        let my_gen = {
+            let mut g = self.env_gen.borrow_mut();
+            *g = g.wrapping_add(1);
+            *g
+        };
 
         let Some(create_fn) = load_webview2_loader_fn() else {
             *self.initializing.borrow_mut() = false;
@@ -976,12 +1073,18 @@ impl SharedWebEngine {
         let udf_w = to_wide(&user_data.to_string_lossy());
 
         let env_cell = self.env.clone();
+        let gen_cell = self.env_gen.clone();
         let init_cell = self.initializing.clone();
         let err_cell = self.last_error.clone();
         let hub = self.hub_hwnd;
 
         let handler: ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler =
             CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env_opt| {
+                // Guard against stale async env creation after shutdown_release_env() or reset_dead_environment()!
+                if *gen_cell.borrow() != my_gen {
+                    drop(env_opt);
+                    return Ok(());
+                }
                 *init_cell.borrow_mut() = false;
                 if let Err(e) = hr {
                     *err_cell.borrow_mut() = Some(format!("WebView2 lỗi khởi tạo: {e}"));
@@ -1067,6 +1170,13 @@ impl SharedWebEngine {
                 if let Err(e) = hr {
                     slot_cb.borrow_mut().error = Some(format!("Lỗi tạo WebView2 tab: {e}"));
                     WebTabSlot::apply_bounds_and_visibility_rc(&slot_cb);
+                    // Clear dead SharedWebEngine.env if the shared msedgewebview2.exe process has exited
+                    let bpid = *bpid_cb.borrow();
+                    if bpid == 0 || crate::sys::wait_pid_exit(bpid, 0) {
+                        unsafe {
+                            let _ = PostMessageW(hub, WM_WEBVIEW_BROWSER_EXITED, WPARAM(0), LPARAM(0));
+                        }
+                    }
                 } else if let Some(ctl) = ctl_opt {
                     let bounds = snap.1;
                     let init_url = snap.2;
@@ -1127,10 +1237,7 @@ impl SharedWebEngine {
                                 top_nav_url.clone(),
                             );
 
-                            // 2. Layer-2 Document-Start Script (re-registrable generationally so Ctrl+R never reverts!)
-                            register_document_start_script(&wv, &cur_opt, doc_ids, doc_gen);
-
-                            // 3. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged + Dynamic Filter Mode Sync
+                            // 2. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged + Dynamic Filter Mode Sync
                             attach_cosmetic_and_source_tracker(
                                 &wv,
                                 opts_cb.clone(),
@@ -1139,10 +1246,10 @@ impl SharedWebEngine {
                                 filter_mode,
                             );
 
-                            // 4. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
+                            // 3. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
                             attach_new_window_handler(&wv, opts_cb.clone(), cached_host.clone());
 
-                            // 5. Privacy-preserving Rust SponsorBlock IPC bridge for YouTube
+                            // 4. Privacy-preserving Rust SponsorBlock IPC bridge for YouTube
                             attach_sponsorblock_bridge(
                                 &wv,
                                 tab_id_cb.clone(),
@@ -1151,17 +1258,28 @@ impl SharedWebEngine {
                                 sb_queue_cb.clone(),
                             );
 
-                            // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
+                            // 5. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
 
-                            // 7. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
+                            // 6. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
                             attach_favicon_handler(&wv, init_host, cached_host, hub);
 
-                            // 7. Renderer & BrowserProcessExited crash recovery -> clean error + working Retry button
+                            // 7. Push-based DocumentTitle / PlayingAudio / Muted events (ZERO 1.6s polling COM IPC!)
+                            attach_tab_state_handlers(&wv, slot_cb.clone(), slot_id, hub);
+
+                            // 8. Renderer & BrowserProcessExited crash recovery -> clean error + working Retry button
                             attach_process_failed_handler(&wv, slot_cb.clone(), slot_id, hub);
 
-                            let url_w = to_wide(&init_url);
-                            let _ = wv.Navigate(PCWSTR(url_w.as_ptr()));
+                            // 9. Register Layer-2 Document-Start Script and invoke initial Navigate() strictly INSIDE
+                            // its completion handler so codec hooks, ad JSON scrubber, and SponsorBlock ALWAYS execute
+                            // before the first document byte parses!
+                            register_document_start_script(
+                                &wv,
+                                &cur_opt,
+                                doc_ids,
+                                doc_gen,
+                                Some(slot_cb.clone()),
+                            );
                             let mut pid = 0u32;
                             if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
                                 *bpid_cb.borrow_mut() = pid;
@@ -1198,6 +1316,12 @@ impl SharedWebEngine {
                 } else {
                     slot_cb.borrow_mut().error = Some("Không khởi tạo được WebView2 controller.".into());
                     WebTabSlot::apply_bounds_and_visibility_rc(&slot_cb);
+                    let bpid = *bpid_cb.borrow();
+                    if bpid == 0 || crate::sys::wait_pid_exit(bpid, 0) {
+                        unsafe {
+                            let _ = PostMessageW(hub, WM_WEBVIEW_BROWSER_EXITED, WPARAM(0), LPARAM(0));
+                        }
+                    }
                 }
                 unsafe {
                     let _ = PostMessageW(hub, WM_WEBVIEW_TAB_READY, WPARAM(slot_id as usize), LPARAM(0));
@@ -1222,6 +1346,7 @@ unsafe fn register_document_start_script(
     opt: &WebOptConfig,
     script_ids_cell: Rc<RefCell<Vec<String>>>,
     gen_cell: Rc<RefCell<u32>>,
+    navigate_after: Option<Rc<RefCell<WebTabSlot>>>,
 ) {
     let my_gen = {
         let mut g = gen_cell.borrow_mut();
@@ -1238,6 +1363,7 @@ unsafe fn register_document_start_script(
     let ids_cb = script_ids_cell;
     let gen_cb = gen_cell;
     let wv_cb = wv.clone();
+    let nav_cb = navigate_after.clone();
     let handler: ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler =
         AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id_str| {
             if hr.is_ok() && !id_str.is_empty() {
@@ -1249,9 +1375,41 @@ unsafe fn register_document_start_script(
                     ids_cb.borrow_mut().push(id_str);
                 }
             }
+            if let Some(ref slot_rc) = nav_cb {
+                let target_url = {
+                    let b = slot_rc.borrow();
+                    if b.closed || b.url.is_empty() {
+                        None
+                    } else {
+                        Some(b.url.clone())
+                    }
+                };
+                if let Some(u) = target_url {
+                    let w = to_wide(&u);
+                    let _ = wv_cb.Navigate(PCWSTR(w.as_ptr()));
+                }
+            }
             Ok(())
         }));
-    let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(boot_w.as_ptr()), &handler);
+    if wv
+        .AddScriptToExecuteOnDocumentCreated(PCWSTR(boot_w.as_ptr()), &handler)
+        .is_err()
+    {
+        if let Some(slot_rc) = navigate_after {
+            let target_url = {
+                let b = slot_rc.borrow();
+                if b.closed || b.url.is_empty() {
+                    None
+                } else {
+                    Some(b.url.clone())
+                }
+            };
+            if let Some(u) = target_url {
+                let w = to_wide(&u);
+                let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
 }
 
 fn map_resource_context_bit(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> u16 {
@@ -1387,6 +1545,7 @@ unsafe fn attach_cosmetic_and_source_tracker(
     // Track SPA URL/host changes without polling or per-request COM IPC
     let opts_src = opts.clone();
     let host_src = cached_host.clone();
+    let mode_src = filter_mode.clone();
     let src_handler: ICoreWebView2SourceChangedEventHandler =
         SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
@@ -1405,6 +1564,7 @@ unsafe fn attach_cosmetic_and_source_tracker(
                 };
                 if changed {
                     let ab_enabled = opts_src.borrow().adblock_enabled;
+                    sync_web_resource_filters(&wv, &mode_src, ab_enabled, &new_host);
                     inject_cosmetic_css(&wv, &new_host, ab_enabled);
                 }
             }
@@ -1413,7 +1573,8 @@ unsafe fn attach_cosmetic_and_source_tracker(
     let mut tok1 = EventRegistrationToken::default();
     let _ = wv.add_SourceChanged(&src_handler, &mut tok1);
 
-    // Apply per-host ABPVN + uBO + EasyList cosmetic stylesheet on document load completion
+    // Apply per-host ABPVN + uBO + EasyList cosmetic stylesheet AND re-sync filter mode (heals canceled/download navigations!)
+    let mode_nav = filter_mode;
     let nav_handler: ICoreWebView2NavigationCompletedEventHandler =
         NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
@@ -1423,6 +1584,7 @@ unsafe fn attach_cosmetic_and_source_tracker(
             let host = current_webview_host(&wv);
             if !host.is_empty() {
                 *cached_host.borrow_mut() = host.clone();
+                sync_web_resource_filters(&wv, &mode_nav, enabled, &host);
             }
             inject_cosmetic_css(&wv, &host, enabled);
             Ok(())
@@ -1480,11 +1642,12 @@ unsafe fn attach_favicon_handler(
                     if !cur_host.is_empty() {
                         favicon::save_favicon_bytes(&cur_host, &bytes, hub_hwnd);
                     }
-                    // Only mirror favicon to initial host when navigating within the same site (e.g. m.youtube.com -> www.youtube.com),
-                    // NEVER overwrite a site's logo with accounts.google.com during OAuth login!
+                    // Only mirror favicon onto apex/www./m./web. aliases of the EXACT same host so multi-service
+                    // subdomains (mail.google.com vs accounts.google.com, music.youtube.com vs www.youtube.com) NEVER overwrite each other!
                     if !orig_host.is_empty()
                         && orig_host != cur_host
-                        && same_site_root(&orig_host, &cur_host)
+                        && canonical_favicon_alias_host(&orig_host)
+                            .eq_ignore_ascii_case(canonical_favicon_alias_host(&cur_host))
                     {
                         favicon::save_favicon_bytes(&orig_host, &bytes, hub_hwnd);
                     }
@@ -1498,19 +1661,102 @@ unsafe fn attach_favicon_handler(
     let _ = wv15.add_FaviconChanged(&handler, &mut tok);
 }
 
-fn same_site_root(a: &str, b: &str) -> bool {
-    fn root2(h: &str) -> &str {
-        let mut dots = h.rmatch_indices('.');
-        let _ = dots.next();
-        if let Some((idx, _)) = dots.next() {
-            &h[idx + 1..]
-        } else {
-            h
-        }
+/// Push-based WebView2 state events (DocumentTitle, IsDocumentPlayingAudio, IsMuted) -> ZERO polling COM IPC!
+unsafe fn attach_tab_state_handlers(
+    wv: &ICoreWebView2,
+    slot: Rc<RefCell<WebTabSlot>>,
+    slot_id: u32,
+    hub_hwnd: HWND,
+) {
+    let slot_t = slot.clone();
+    let title_handler: ICoreWebView2DocumentTitleChangedEventHandler =
+        DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv_cb) = sender else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if wv_cb.DocumentTitle(&mut raw).is_ok() && !raw.0.is_null() {
+                let title = raw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(raw.0 as *const _));
+                if !title.is_empty() {
+                    let changed = {
+                        let mut b = slot_t.borrow_mut();
+                        if !b.closed && b.last_title != title {
+                            b.last_title = title;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = PostMessageW(hub_hwnd, WM_WEBVIEW_TAB_STATE, WPARAM(slot_id as usize), LPARAM(0));
+                    }
+                }
+            }
+            Ok(())
+        }));
+    let mut tok_t = EventRegistrationToken::default();
+    let _ = wv.add_DocumentTitleChanged(&title_handler, &mut tok_t);
+
+    if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
+        let slot_a = slot.clone();
+        let audio_handler: ICoreWebView2IsDocumentPlayingAudioChangedEventHandler =
+            IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv_cb) = sender else {
+                    return Ok(());
+                };
+                if let Ok(w8) = wv_cb.cast::<ICoreWebView2_8>() {
+                    let mut playing = BOOL(0);
+                    if w8.IsDocumentPlayingAudio(&mut playing).is_ok() {
+                        let p = playing.as_bool();
+                        let changed = {
+                            let mut b = slot_a.borrow_mut();
+                            if !b.closed && b.is_playing_audio != p {
+                                b.is_playing_audio = p;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let _ = PostMessageW(hub_hwnd, WM_WEBVIEW_TAB_STATE, WPARAM(slot_id as usize), LPARAM(1));
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        let mut tok_a = EventRegistrationToken::default();
+        let _ = wv8.add_IsDocumentPlayingAudioChanged(&audio_handler, &mut tok_a);
+
+        let slot_m = slot;
+        let mute_handler: ICoreWebView2IsMutedChangedEventHandler =
+            IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv_cb) = sender else {
+                    return Ok(());
+                };
+                if let Ok(w8) = wv_cb.cast::<ICoreWebView2_8>() {
+                    let mut muted = BOOL(0);
+                    if w8.IsMuted(&mut muted).is_ok() {
+                        let m = muted.as_bool();
+                        let changed = {
+                            let mut b = slot_m.borrow_mut();
+                            if !b.closed && b.is_muted != m {
+                                b.is_muted = m;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let _ = PostMessageW(hub_hwnd, WM_WEBVIEW_TAB_STATE, WPARAM(slot_id as usize), LPARAM(2));
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        let mut tok_m = EventRegistrationToken::default();
+        let _ = wv8.add_IsMutedChanged(&mute_handler, &mut tok_m);
     }
-    let ra = root2(a);
-    let rb = root2(b);
-    !ra.is_empty() && ra.eq_ignore_ascii_case(rb)
 }
 
 unsafe fn attach_fullscreen_handler(
@@ -1566,6 +1812,11 @@ unsafe fn attach_process_failed_handler(
                 } else {
                     let prev_fs = b.is_fullscreen;
                     b.is_fullscreen = false;
+                    b.is_playing_audio = false;
+                    b.is_muted = false;
+                    b.suspend_gen.fetch_add(1, Ordering::SeqCst);
+                    b.is_suspended.store(false, Ordering::SeqCst);
+                    b.suspend_pending.store(false, Ordering::SeqCst);
                     b.error = Some(if browser_exited {
                         "Tiến trình WebView2 đã thoát đột ngột — bấm Thử lại để khởi động lại.".into()
                     } else {
@@ -1620,53 +1871,86 @@ unsafe fn attach_new_window_handler(
             let uri = raw.to_string().unwrap_or_default();
             CoTaskMemFree(Some(raw.0 as *const _));
 
-            let lower = uri.to_ascii_lowercase();
-            let allow_native_popup = lower.is_empty()
-                || lower.starts_with("about:blank")
-                || lower.contains("accounts.google.")
-                || lower.contains("accounts.youtube.com")
-                || lower.contains("oauth2.googleapis.com")
-                || lower.contains("myaccount.google.com")
-                || lower.contains("/o/oauth2")
-                || lower.contains("/gsi/")
-                || lower.contains("appleid.apple.com")
-                || lower.contains("login.live.com")
-                || lower.contains("login.microsoftonline.com")
-                || lower.contains("github.com/login")
-                || lower.contains("facebook.com/login")
-                || lower.contains("messenger.com/login")
-                || lower.contains("instagram.com/accounts/login")
-                || lower.contains("/dialog/oauth")
-                || lower.contains("/oauth/")
-                || lower.contains("/groupcall")
-                || lower.contains("messenger.com/call")
-                || lower.contains("facebook.com/call")
-                || lower.contains("instagram.com/call");
+            let mut is_user = BOOL(0);
+            let _ = args.IsUserInitiated(&mut is_user);
+            let user_initiated = is_user.as_bool();
 
-            if !allow_native_popup && (lower.starts_with("http://") || lower.starts_with("https://")) {
-                let _ = args.SetHandled(true);
-                let block_popup = if opts.borrow().adblock_enabled {
-                    let doc_host = cached_host.borrow().clone();
-                    adblock::get_or_load_engine().should_block(
-                        &uri,
-                        &doc_host,
-                        adblock::RES_SUBDOCUMENT,
-                        false,
-                    )
-                } else {
-                    false
-                };
-                if block_popup {
+            let lower = uri.to_ascii_lowercase();
+            // Gate blank/empty popups strictly on user interaction so script-triggered about:blank popunders are dropped!
+            let allow_native_popup =
+                ((lower.is_empty() || lower.starts_with("about:blank")) && user_initiated)
+                    || lower.contains("accounts.google.")
+                    || lower.contains("accounts.youtube.com")
+                    || lower.contains("oauth2.googleapis.com")
+                    || lower.contains("myaccount.google.com")
+                    || lower.contains("/oauth")
+                    || lower.contains("oauth.")
+                    || lower.contains("/gsi/")
+                    || lower.contains("appleid.apple.com")
+                    || lower.contains("login.live.com")
+                    || lower.contains("login.microsoftonline.com")
+                    || lower.contains("github.com/login")
+                    || lower.contains("facebook.com/login")
+                    || lower.contains("messenger.com/login")
+                    || lower.contains("instagram.com/accounts/login")
+                    || lower.contains("id.zalo.me")
+                    || lower.contains("accounts.spotify.com")
+                    || lower.contains("/groupcall")
+                    || lower.contains("messenger.com/call")
+                    || lower.contains("facebook.com/call")
+                    || lower.contains("instagram.com/call");
+
+            if !allow_native_popup {
+                // Silently drop unsolicited script-triggered popups/popunders without hijacking the active tab!
+                if !user_initiated {
+                    let _ = args.SetHandled(true);
                     adblock::record_blocked_hit();
-                } else {
-                    let wuri = to_wide(&uri);
-                    let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
+                    return Ok(());
+                }
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let block_popup = if opts.borrow().adblock_enabled {
+                        let doc_host = cached_host.borrow().clone();
+                        adblock::get_or_load_engine().should_block(
+                            &uri,
+                            &doc_host,
+                            adblock::RES_SUBDOCUMENT,
+                            false,
+                        )
+                    } else {
+                        false
+                    };
+                    if block_popup {
+                        let _ = args.SetHandled(true);
+                        adblock::record_blocked_hit();
+                    } else {
+                        // Preserve window.opener for explicit user-initiated sized dialogs (e.g. window.open(..., "width=500,height=700")),
+                        // while keeping regular target="_blank" link clicks inside the Hub tab!
+                        let mut has_size = BOOL(0);
+                        if let Ok(wf) = args.WindowFeatures() {
+                            let _ = wf.HasSize(&mut has_size);
+                        }
+                        if !has_size.as_bool() {
+                            let _ = args.SetHandled(true);
+                            let wuri = to_wide(&uri);
+                            let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
+                        }
+                    }
                 }
             }
             Ok(())
         }));
     let mut token = EventRegistrationToken::default();
     let _ = wv.add_NewWindowRequested(&handler, &mut token);
+}
+
+static SB_ACTIVE_FETCHES: AtomicUsize = AtomicUsize::new(0);
+const SB_MAX_CONCURRENT_FETCHES: usize = 4;
+
+struct SbFetchSlotGuard;
+impl Drop for SbFetchSlotGuard {
+    fn drop(&mut self) {
+        SB_ACTIVE_FETCHES.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 unsafe fn attach_sponsorblock_bridge(
@@ -1704,11 +1988,28 @@ unsafe fn attach_sponsorblock_bridge(
             if !sponsorblock::is_valid_youtube_video_id(vid) {
                 return Ok(());
             }
+            // Bound concurrent SponsorBlock HTTP threads (cap 4) so rapid Shorts scrolling never spawns unbounded threads!
+            let mut cur = SB_ACTIVE_FETCHES.load(Ordering::Acquire);
+            loop {
+                if cur >= SB_MAX_CONCURRENT_FETCHES {
+                    return Ok(());
+                }
+                match SB_ACTIVE_FETCHES.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
 
             let vid_owned = vid.to_string();
             let tid = tab_id.clone();
             let q = sb_queue.clone();
             std::thread::spawn(move || {
+                let _guard = SbFetchSlotGuard;
                 let json = sponsorblock::fetch_segments_json(&vid_owned);
                 if let Ok(mut guard) = q.lock() {
                     if guard.len() < 32 {
@@ -1849,9 +2150,11 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       if (!res || typeof res !== 'object') return;
       if (Array.isArray(res)) {{
         if (res.length > 0 && res.length <= 24) {{
-          var first = res[0];
-          if (first && typeof first === 'object' && ('playerResponse' in first || 'adPlacements' in first || 'playerAds' in first || 'adSlots' in first || 'response' in first)) {{
-            scrubAds(res);
+          for (var i = 0; i < res.length; i++) {{
+            var el = res[i];
+            if (el && typeof el === 'object' && ('playerResponse' in el || 'adPlacements' in el || 'playerAds' in el || 'adSlots' in el)) {{
+              scrubAds(el);
+            }}
           }}
         }}
       }} else if ('adPlacements' in res || 'playerAds' in res || 'adSlots' in res || 'playerResponse' in res) {{
@@ -1896,8 +2199,8 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       rules.push('#cinematics, #cinematics-container, ytd-watch-flexy #cinematics, .ytd-watch-flexy #cinematics {{ display: none !important; }}');
     }}
     if (isYT && opt.adblock) {{
-      // Note: intentionally omits #player-ads to respect uBlock Origin Quick Fixes' `youtube.com#@##player-ads` exception!
-      rules.push('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-action-companion-ad-renderer, ytd-companion-slot-renderer, ytd-merch-shelf-renderer, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-module {{ display: none !important; }}');
+      // Keep .ytp-ad-module visible so .ytp-skip-ad-button remains clickable if an SSAI ad ever slips through!
+      rules.push('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-action-companion-ad-renderer, ytd-companion-slot-renderer, ytd-merch-shelf-renderer, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytp-ad-image-overlay {{ display: none !important; }}');
     }}
     if (isMeta && opt.adblock) {{
       rules.push('.__rh_meta_ad_hidden {{ display: none !important; }}');
@@ -1912,19 +2215,30 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
     }} else if (st) {{
       st.remove();
     }}
+    if (window.__rhRestoreAdMute && !opt.adblock) window.__rhRestoreAdMute();
     if (window.__rhSbRefresh) window.__rhSbRefresh();
+    if (window.__rhMetaRefresh) window.__rhMetaRefresh();
   }};
 
-  window.__rhFlushHiddenVideos = function() {{
+  window.__rhFlushHiddenVideos = function(forceAll) {{
+    var pausedAny = false;
     try {{
-      var vids = document.querySelectorAll('video');
-      for (var i = 0; i < vids.length; i++) {{
-        var v = vids[i];
-        if (!v.paused && !v.srcObject && (document.hidden || v.muted)) {{
-          v.pause();
+      var pipEl = document.pictureInPictureElement || null;
+      if (forceAll && pipEl && document.exitPictureInPicture) {{
+        pausedAny = true;
+        try {{ document.exitPictureInPicture().catch(function(){{}}); }} catch(e) {{}}
+      }}
+      var media = document.querySelectorAll('video, audio');
+      for (var i = 0; i < media.length; i++) {{
+        var m = media[i];
+        if (!forceAll && pipEl && m === pipEl) continue;
+        if (!m.paused && !m.srcObject && (forceAll || document.hidden || m.muted)) {{
+          m.pause();
+          pausedAny = true;
         }}
       }}
     }} catch(e) {{}}
+    return pausedAny ? 'paused' : 'ok';
   }};
 
   document.addEventListener('DOMContentLoaded', function() {{
@@ -1955,19 +2269,32 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         return document.querySelector('video.html5-main-video') || document.querySelector('video');
       }}
       var ytTimer = 0;
+      var adPoll = 0;
       var savedMuteBeforeAd = null;
       var mutedAdVideo = null;
       var observedPlayer = null;
+      function stopAdPoll() {{
+        if (adPoll) {{ clearInterval(adPoll); adPoll = 0; }}
+      }}
+      function restoreAdMute(fallbackVideo) {{
+        stopAdPoll();
+        var v = mutedAdVideo || fallbackVideo;
+        if (savedMuteBeforeAd !== null && v) {{
+          try {{ v.muted = savedMuteBeforeAd; }} catch(e) {{}}
+        }}
+        savedMuteBeforeAd = null;
+        mutedAdVideo = null;
+      }}
+      window.__rhRestoreAdMute = function() {{ restoreAdMute(getActiveYtVideo()); }};
       function checkYtAd() {{
-        if (!window.__RH_OPT || !window.__RH_OPT.adblock) return;
+        if (!window.__RH_OPT || !window.__RH_OPT.adblock) {{
+          restoreAdMute(getActiveYtVideo());
+          return;
+        }}
         var player = document.querySelector('.html5-video-player.ad-showing');
         var v = player ? (player.querySelector('video.html5-main-video') || getActiveYtVideo()) : (mutedAdVideo || getActiveYtVideo());
         if (!player) {{
-          if (savedMuteBeforeAd !== null && v) {{
-            try {{ v.muted = savedMuteBeforeAd; }} catch(e) {{}}
-            savedMuteBeforeAd = null;
-            mutedAdVideo = null;
-          }}
+          restoreAdMute(v);
           return;
         }}
         if (v) {{
@@ -1982,8 +2309,12 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         }}
         var skip = player.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button');
         if (skip) skip.click();
+        // Self-terminating 250ms retry ONLY while .ad-showing is active (catches delayed duration & 5s Skip button!)
+        if (!adPoll) {{
+          adPoll = setInterval(checkYtAd, 250);
+        }}
       }}
-      // Targeted single-node observer strictly on #movie_player/#shorts-player (0 DOM thrashing on page scrolls/hovers/ticks!)
+      // Targeted single-node observer strictly on the active player (#shorts-player on /shorts/, #movie_player otherwise)
       var playerObs = new MutationObserver(function() {{
         if (ytTimer) return;
         ytTimer = setTimeout(function() {{
@@ -1992,7 +2323,10 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         }}, 80);
       }});
       function attachPlayerObserver() {{
-        var target = document.getElementById('movie_player') || document.getElementById('shorts-player');
+        var isShorts = location.pathname.indexOf('/shorts/') === 0;
+        var target = isShorts
+          ? (document.getElementById('shorts-player') || document.getElementById('movie_player'))
+          : (document.getElementById('movie_player') || document.getElementById('shorts-player'));
         if (target && target !== observedPlayer) {{
           playerObs.disconnect();
           observedPlayer = target;
@@ -2035,6 +2369,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         var skipped = Object.create(null);
         var toastTimer = 0;
         var boundVideo = null;
+        var sbWasEnabled = !!(window.__RH_OPT && window.__RH_OPT.sponsorblock);
 
         function extractVideoId() {{
           try {{
@@ -2108,8 +2443,23 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           btn.style.cssText = 'margin-left:4px;padding:3px 9px;border-radius:5px;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.1);color:#fff;cursor:pointer;font:600 11.5px "Segoe UI",sans-serif;';
           btn.onclick = function(ev) {{
             if (ev) {{ ev.preventDefault(); ev.stopPropagation(); }}
+            // Mark all overlapping segments skipped so Undo never immediately re-skips on sibling categories
+            for (var j = 0; j < segments.length; j++) {{
+              var os = segments[j];
+              if (os.start < seg.end && os.end > seg.start) {{
+                var okey = os.uuid || (os.start + '-' + os.end);
+                skipped[okey] = true;
+              }}
+            }}
             if (videoEl) {{
-              try {{ videoEl.currentTime = seg.start; }} catch(e) {{}}
+              try {{
+                var wasEndedOrPaused = videoEl.ended || videoEl.paused;
+                videoEl.currentTime = seg.start;
+                if (wasEndedOrPaused) {{
+                  var p = videoEl.play();
+                  if (p && p.catch) p.catch(function(){{}});
+                }}
+              }} catch(e) {{}}
             }}
             clearToast();
           }};
@@ -2122,6 +2472,11 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
 
         function onTimeUpdate(ev) {{
           if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock || !segments.length) return;
+          var liveVid = extractVideoId();
+          if (!liveVid || liveVid !== curVid) {{
+            requestForCurrentVideo(false);
+            return;
+          }}
           var v = ev.target;
           if (!v || v.paused || !isFinite(v.currentTime)) return;
           var player = document.querySelector('.html5-video-player.ad-showing');
@@ -2192,13 +2547,19 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         }};
 
         window.__rhSbRefresh = function() {{
-          if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock) {{
+          var nowOn = !!(window.__RH_OPT && window.__RH_OPT.sponsorblock);
+          if (!nowOn) {{
+            sbWasEnabled = false;
             curVid = '';
             segments = [];
             clearBarMarkers();
             clearToast();
-          }} else {{
+          }} else if (!sbWasEnabled || !curVid) {{
+            sbWasEnabled = true;
             requestForCurrentVideo(true);
+          }} else {{
+            // SponsorBlock was already active on this video -> preserve Undo/skipped state & existing segments!
+            bindVideo();
           }}
         }};
 
@@ -2213,6 +2574,13 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           }});
         }}
 
+        window.addEventListener('yt-navigate-start', function() {{
+          curVid = '';
+          segments = [];
+          skipped = Object.create(null);
+          clearBarMarkers();
+          clearToast();
+        }});
         window.addEventListener('yt-navigate-finish', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
         window.addEventListener('yt-page-data-updated', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
         window.addEventListener('popstate', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
@@ -2225,17 +2593,25 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
         for (var i = 0; i < entries.length; i++) {{
           var e = entries[i];
-          // Never pause live WebRTC camera/call/screen MediaStreams (`srcObject != null`)!
-          if (!e.isIntersecting && e.target && !e.target.paused && !e.target.srcObject) {{
+          // Never pause live WebRTC camera/call/screen MediaStreams (`srcObject != null`) or active Picture-in-Picture!
+          if (!e.isIntersecting && e.target && !e.target.paused && !e.target.srcObject && e.target !== document.pictureInPictureElement) {{
             try {{ e.target.pause(); }} catch(err) {{}}
           }}
         }}
       }}, {{ threshold: 0.05 }}) : null;
 
       var observedVids = new WeakSet();
-      function scanMeta() {{
-        if (io && window.__RH_OPT && window.__RH_OPT.optMedia) {{
-          var vids = document.querySelectorAll('video');
+      var AD_LINK_SEL = 'a[href*="/ads/about"], a[aria-label="Được tài trợ"], a[aria-label="Sponsored"], span[aria-label="Được tài trợ"], span[aria-label="Sponsored"]';
+      function scanMetaNode(root) {{
+        if (!root || !root.querySelectorAll) return;
+        var o = window.__RH_OPT;
+        if (!o) return;
+        if (io && o.optMedia) {{
+          if (root.tagName === 'VIDEO' && !observedVids.has(root)) {{
+            observedVids.add(root);
+            io.observe(root);
+          }}
+          var vids = root.querySelectorAll('video');
           for (var i = 0; i < vids.length; i++) {{
             if (!observedVids.has(vids[i])) {{
               observedVids.add(vids[i]);
@@ -2243,8 +2619,14 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
             }}
           }}
         }}
-        if (window.__RH_OPT && window.__RH_OPT.adblock) {{
-          var adLinks = document.querySelectorAll('a[href*="/ads/about"], a[aria-label="Được tài trợ"], a[aria-label="Sponsored"], span[aria-label="Được tài trợ"], span[aria-label="Sponsored"]');
+        if (o.adblock) {{
+          if (root.matches && root.matches(AD_LINK_SEL)) {{
+            var selfCard = root.closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
+            if (selfCard && !selfCard.classList.contains('__rh_meta_ad_hidden')) {{
+              selfCard.classList.add('__rh_meta_ad_hidden');
+            }}
+          }}
+          var adLinks = root.querySelectorAll(AD_LINK_SEL);
           for (var j = 0; j < adLinks.length; j++) {{
             var card = adLinks[j].closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
             if (card && !card.classList.contains('__rh_meta_ad_hidden')) {{
@@ -2253,11 +2635,46 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           }}
         }}
       }}
+      function scanMeta() {{
+        if (document.hidden) return;
+        var o = window.__RH_OPT;
+        if (!o || (!o.optMedia && !o.adblock)) return;
+        scanMetaNode(document);
+      }}
+      window.__rhMetaRefresh = scanMeta;
       scanMeta();
+      document.addEventListener('visibilitychange', function() {{
+        if (!document.hidden) scanMeta();
+      }});
       var metaTimer = 0;
-      var metaObs = new MutationObserver(function() {{
-        if (metaTimer) return;
-        metaTimer = setTimeout(function() {{ metaTimer = 0; scanMeta(); }}, 320);
+      var pendingRoots = new Set();
+      var metaObs = new MutationObserver(function(mutations) {{
+        if (document.hidden) return;
+        var o = window.__RH_OPT;
+        if (!o || (!o.optMedia && !o.adblock)) return;
+        for (var m = 0; m < mutations.length; m++) {{
+          var nodes = mutations[m].addedNodes;
+          for (var k = 0; k < nodes.length; k++) {{
+            if (nodes[k] && nodes[k].nodeType === 1) pendingRoots.add(nodes[k]);
+          }}
+        }}
+        if (!pendingRoots.size || metaTimer) return;
+        metaTimer = setTimeout(function() {{
+          metaTimer = 0;
+          if (document.hidden) {{ pendingRoots.clear(); return; }}
+          var o2 = window.__RH_OPT;
+          if (!o2 || (!o2.optMedia && !o2.adblock)) {{ pendingRoots.clear(); return; }}
+          if (pendingRoots.size > 24) {{
+            pendingRoots.clear();
+            scanMetaNode(document);
+          }} else {{
+            var roots = Array.from(pendingRoots);
+            pendingRoots.clear();
+            for (var r = 0; r < roots.length; r++) {{
+              if (roots[r].isConnected) scanMetaNode(roots[r]);
+            }}
+          }}
+        }}, 650);
       }});
       var mroot = document.body || document.documentElement;
       if (mroot) metaObs.observe(mroot, {{ subtree: true, childList: true }});
@@ -2271,27 +2688,127 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
     )
 }
 
-fn load_webview2_loader_fn() -> Option<CreateEnvWithOptionsFn> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("WebView2Loader.dll"));
-        }
-    }
-    candidates.push(PathBuf::from("WebView2Loader.dll"));
+static WEBVIEW2_CREATE_FN: OnceLock<Option<CreateEnvWithOptionsFn>> = OnceLock::new();
 
-    for p in candidates {
-        let w = to_wide(&p.to_string_lossy());
+fn canonical_favicon_alias_host(host: &str) -> &str {
+    let h = host.trim();
+    h.strip_prefix("www.")
+        .or_else(|| h.strip_prefix("m."))
+        .or_else(|| h.strip_prefix("web."))
+        .unwrap_or(h)
+}
+
+fn schedule_suspend_retry_msg(hub: HWND, sid: u32, gen: u32, retries_left: u8, delay_ms: u64) {
+    let hub_raw = hub.0 as isize;
+    let packed = ((gen as isize) << 8) | (retries_left as isize);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
         unsafe {
-            if let Ok(hmod) = LoadLibraryW(PCWSTR(w.as_ptr())) {
-                if let Some(proc) = GetProcAddress(
-                    hmod,
-                    windows::core::PCSTR(b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr()),
-                ) {
-                    return Some(std::mem::transmute(proc));
+            let _ = PostMessageW(
+                HWND(hub_raw as *mut _),
+                WM_WEBVIEW_TAB_SUSPEND_RETRY,
+                WPARAM(sid as usize),
+                LPARAM(packed),
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_try_suspend_attempt(
+    wv3: ICoreWebView2_3,
+    susp_flag: Arc<AtomicBool>,
+    pend_flag: Arc<AtomicBool>,
+    gen_arc: Arc<AtomicU32>,
+    vis_flag: Arc<AtomicBool>,
+    fail_at: Arc<Mutex<Option<Instant>>>,
+    hub: HWND,
+    sid: u32,
+    my_gen: u32,
+    retries_left: u8,
+) {
+    let wv3_cb = wv3.clone();
+    let susp_cb = susp_flag.clone();
+    let pend_cb = pend_flag.clone();
+    let fail_cb = fail_at.clone();
+    let gen_cb = gen_arc.clone();
+    let vis_cb = vis_flag.clone();
+    let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_ok| {
+        let still_current = gen_cb.load(Ordering::SeqCst) == my_gen;
+        let ok = hr.is_ok() && is_ok;
+        if ok {
+            if still_current {
+                pend_cb.store(false, Ordering::SeqCst);
+            }
+            if !still_current || vis_cb.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = wv3_cb.Resume();
                 }
+                susp_cb.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+            susp_cb.store(true, Ordering::SeqCst);
+            if let Ok(mut g) = fail_cb.lock() {
+                *g = None;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    hub,
+                    WM_WEBVIEW_TAB_SUSPEND_DONE,
+                    WPARAM(sid as usize),
+                    LPARAM(1),
+                );
+            }
+        } else if still_current {
+            if !vis_cb.load(Ordering::SeqCst) && retries_left > 0 {
+                // Keep suspend_pending = true and retry after Chromium finishes async audio/PiP teardown!
+                schedule_suspend_retry_msg(hub, sid, my_gen, retries_left - 1, 600);
+                return Ok(());
+            }
+            pend_cb.store(false, Ordering::SeqCst);
+            susp_cb.store(false, Ordering::SeqCst);
+            if let Ok(mut g) = fail_cb.lock() {
+                *g = Some(Instant::now());
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    hub,
+                    WM_WEBVIEW_TAB_SUSPEND_DONE,
+                    WPARAM(sid as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        if wv3.TrySuspend(&handler).is_err() {
+            if gen_arc.load(Ordering::SeqCst) == my_gen {
+                pend_flag.store(false, Ordering::SeqCst);
+            }
+            if let Ok(mut g) = fail_at.lock() {
+                *g = Some(Instant::now());
             }
         }
     }
-    None
+}
+
+fn load_webview2_loader_fn() -> Option<CreateEnvWithOptionsFn> {
+    *WEBVIEW2_CREATE_FN.get_or_init(|| {
+        // Strictly load WebView2Loader.dll from the executable's own directory (cached once -> zero handle leak, zero CWD hijack!)
+        let exe = std::env::current_exe().ok()?;
+        let dll = exe.parent()?.join("WebView2Loader.dll");
+        if !dll.is_file() {
+            return None;
+        }
+        let w = to_wide(&dll.to_string_lossy());
+        unsafe {
+            let hmod = LoadLibraryW(PCWSTR(w.as_ptr())).ok()?;
+            let proc = GetProcAddress(
+                hmod,
+                windows::core::PCSTR(b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr()),
+            )?;
+            Some(std::mem::transmute(proc))
+        }
+    })
 }

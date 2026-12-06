@@ -176,6 +176,10 @@ pub struct HubConfig {
     pub window_maximized: bool,
     #[serde(default)]
     pub apps: Vec<HubAppEntry>,
+    /// Set when `config.json` existed on disk but transiently failed to read (e.g. AV lock);
+    /// blocks passive saves (`save_window_placement`) from wiping the user's real config!
+    #[serde(skip)]
+    pub preserve_disk_on_passive_save: bool,
 }
 
 fn default_true() -> bool {
@@ -212,6 +216,7 @@ impl Default for HubConfig {
             window_height: 820,
             window_maximized: false,
             apps: Vec::new(),
+            preserve_disk_on_passive_save: false,
         }
     }
 }
@@ -245,15 +250,17 @@ impl HubConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if !path.exists() {
-            let defaults = Self::create_default();
+            let mut defaults = Self::create_default();
             defaults.save();
             return defaults;
         }
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(_) => {
-                // Transient I/O lock or permission error -> do NOT overwrite user's config.json on disk!
-                return Self::create_default();
+                // Transient I/O lock or permission error -> NEVER allow passive close/resize saves to wipe disk!
+                let mut fallback = Self::create_default();
+                fallback.preserve_disk_on_passive_save = true;
+                return fallback;
             }
         };
         let clean = raw.trim_start_matches('\u{feff}');
@@ -270,7 +277,7 @@ impl HubConfig {
             .unwrap_or(0);
         let backup = path.with_file_name(format!("config.json.bak.{ts}"));
         let _ = fs::copy(&path, &backup);
-        let defaults = Self::create_default();
+        let mut defaults = Self::create_default();
         defaults.save();
         defaults
     }
@@ -308,12 +315,44 @@ impl HubConfig {
                     a.sleep_after_minutes = 0;
                     changed = true;
                 }
+            } else if a.id.eq_ignore_ascii_case("web-threads")
+                && (a.web_url.eq_ignore_ascii_case("https://www.threads.net")
+                    || a.web_url.eq_ignore_ascii_case("https://threads.net"))
+            {
+                // Migrate legacy threads.net URL to threads.com to avoid 301 redirect & favicon host mismatch
+                a.web_url = "https://www.threads.com".into();
+                changed = true;
             }
         }
         changed
     }
 
-    pub fn save(&self) {
+    /// Passive save (e.g. window placement on close): refuses to overwrite disk if initial load hit a transient I/O lock!
+    pub fn save_passive(&self) {
+        if self.preserve_disk_on_passive_save {
+            return;
+        }
+        self.write_atomic();
+    }
+
+    /// Explicit save after user edit: backs up any unreadable prior config first before writing.
+    pub fn save(&mut self) {
+        if self.preserve_disk_on_passive_save {
+            let path = Self::config_path();
+            if path.exists() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_file_name(format!("config.json.locked.{ts}.bak"));
+                let _ = fs::copy(&path, &backup);
+            }
+            self.preserve_disk_on_passive_save = false;
+        }
+        self.write_atomic();
+    }
+
+    fn write_atomic(&self) {
         let dir = Self::config_dir();
         let _ = fs::create_dir_all(&dir);
         let path = Self::config_path();

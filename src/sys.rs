@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{GUID, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
+    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR,
@@ -40,7 +40,7 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, ProcessMemoryPriority,
+    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, ProcessMemoryPriority,
     ProcessPowerThrottling, QueryFullProcessImageNameW, SetPriorityClass, SetProcessInformation,
     SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
     MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL,
@@ -57,7 +57,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink, SLGP_UNCPRIORITY,
+    IShellLinkW, SHAppBarMessage, SetCurrentProcessExplicitAppUserModelID, ShellLink, ABE_BOTTOM,
+    ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA,
+    SLGP_UNCPRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetWindowLongPtrW,
@@ -169,6 +171,81 @@ pub fn monitor_full_rect_for_window(hwnd: HWND) -> RECT {
     }
 }
 
+pub fn monitor_work_area_for_rect(r: RECT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    }
+}
+
+/// Insets a maximized frameless window by 1px on the auto-hide taskbar edge (when `rcWork == rcMonitor`)
+/// so Windows Explorer still pops up the auto-hide taskbar when hovering that screen edge!
+pub fn adjust_maximized_rect_for_autohide_taskbar(mon_rect: RECT, mut work_rect: RECT) -> RECT {
+    if work_rect.left != mon_rect.left
+        || work_rect.top != mon_rect.top
+        || work_rect.right != mon_rect.right
+        || work_rect.bottom != mon_rect.bottom
+    {
+        return work_rect;
+    }
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+        if (state & (ABS_AUTOHIDE as usize)) != 0 {
+            let mut pos = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                ..Default::default()
+            };
+            let edge = if SHAppBarMessage(ABM_GETTASKBARPOS, &mut pos) != 0 {
+                pos.uEdge
+            } else {
+                ABE_BOTTOM
+            };
+            match edge {
+                ABE_TOP => work_rect.top += 1,
+                ABE_LEFT => work_rect.left += 1,
+                ABE_RIGHT => work_rect.right -= 1,
+                _ => work_rect.bottom -= 1,
+            }
+        }
+    }
+    work_rect
+}
+
+/// Clamps a saved window rectangle cleanly into the nearest monitor's work area so titlebar & controls are always reachable.
+pub fn clamp_window_rect_to_work_area(r: RECT, min_w: i32, min_h: i32) -> RECT {
+    let wa = monitor_work_area_for_rect(r);
+    let wa_w = (wa.right - wa.left).max(480);
+    let wa_h = (wa.bottom - wa.top).max(360);
+    let w = (r.right - r.left).max(min_w).min(wa_w);
+    let h = (r.bottom - r.top).max(min_h).min(wa_h);
+    let max_x = (wa.right - w).max(wa.left);
+    let max_y = (wa.bottom - h).max(wa.top);
+    let x = r.left.clamp(wa.left, max_x);
+    let y = r.top.clamp(wa.top, max_y);
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
 pub fn monitor_work_area_for_point(x: i32, y: i32) -> RECT {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -189,7 +266,25 @@ pub fn monitor_work_area_for_point(x: i32, y: i32) -> RECT {
 }
 
 pub fn rect_visible_on_any_monitor(r: RECT) -> bool {
-    unsafe { !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).0.is_null() }
+    unsafe {
+        let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        if hmon.0.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        // Require a usable titlebar area (>=120x38 px) intersecting monitor rcWork so disconnected monitors never strand windows!
+        let inter_l = r.left.max(mi.rcWork.left);
+        let inter_t = r.top.max(mi.rcWork.top);
+        let inter_r = r.right.min(mi.rcWork.right);
+        let inter_b = (r.top + 60).min(r.bottom).min(mi.rcWork.bottom);
+        (inter_r - inter_l) >= 120 && (inter_b - inter_t) >= 32
+    }
 }
 
 pub fn from_wide_slice(buf: &[u16]) -> String {
@@ -499,12 +594,19 @@ impl ProcessTreeMap {
         self.pids_under_filtered(root_pid, false)
     }
 
-    /// Returns root_pid plus descendant PIDs; when `exclude_webview2` is true, stops before
-    /// `msedgewebview2.exe` subtrees so shared-UDF child Tauri/Pake apps never suspend/kill siblings.
+    /// Returns root_pid plus verified descendant PIDs; validates `GetProcessTimes` creation timestamps
+    /// (`child_creation >= parent_creation`) to prevent Windows PID-reuse collisions on long-running sessions,
+    /// and when `exclude_webview2` is true stops before `msedgewebview2.exe` subtrees.
     pub fn pids_under_filtered(&self, root_pid: u32, exclude_webview2: bool) -> Vec<u32> {
         if root_pid == 0 {
             return Vec::new();
         }
+        let mut ct_cache: HashMap<u32, Option<u64>> = HashMap::new();
+        let mut get_ct = |pid: u32| -> Option<u64> {
+            *ct_cache
+                .entry(pid)
+                .or_insert_with(|| get_process_creation_time(pid))
+        };
         let mut out = Vec::new();
         let mut stack = vec![root_pid];
         while let Some(pid) = stack.pop() {
@@ -518,7 +620,14 @@ impl ProcessTreeMap {
             if !out.contains(&pid) {
                 out.push(pid);
                 if let Some(kids) = self.children.get(&pid) {
+                    let parent_ct = get_ct(pid);
                     for &k in kids {
+                        if let (Some(pct), Some(cct)) = (parent_ct, get_ct(k)) {
+                            // A true child process can never have been created earlier than its parent -> recycled PID!
+                            if cct < pct {
+                                continue;
+                            }
+                        }
                         stack.push(k);
                     }
                 }
@@ -558,6 +667,7 @@ pub fn set_process_tree_background_efficiency_guarded(
         apply_eco_cpu,
         false,
         guard,
+        None,
     );
 }
 
@@ -567,9 +677,23 @@ pub fn set_process_tree_background_efficiency_filtered(
     apply_eco_cpu: bool,
     exclude_webview2: bool,
     guard: Option<(&std::sync::atomic::AtomicU32, u32)>,
+    eff_lock: Option<&std::sync::Mutex<()>>,
 ) {
     if root_pid == 0 {
         return;
+    }
+    if let Some((atom, expected)) = guard {
+        if atom.load(Ordering::SeqCst) != expected {
+            return;
+        }
+    }
+    // Serialize priority/EcoQoS/working-set mutations per tab so rapid tab switches or detach()
+    // can NEVER be overwritten out-of-order by an older background worker thread!
+    let _serial = eff_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some((atom, expected)) = guard {
+        if atom.load(Ordering::SeqCst) != expected {
+            return;
+        }
     }
     let pids = ProcessTreeMap::capture().pids_under_filtered(root_pid, exclude_webview2);
     for pid in pids {
@@ -582,8 +706,10 @@ pub fn set_process_tree_background_efficiency_filtered(
             let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA, false, pid) else {
                 continue;
             };
+            // Never evict working set or lower memory priority of active Music / audio-playing tabs -> zero tab-switch stutter!
+            let eco_on = background && apply_eco_cpu;
             let mem = MEMORY_PRIORITY_INFORMATION {
-                MemoryPriority: if background {
+                MemoryPriority: if eco_on {
                     MEMORY_PRIORITY_LOW
                 } else {
                     MEMORY_PRIORITY_NORMAL
@@ -596,7 +722,6 @@ pub fn set_process_tree_background_efficiency_filtered(
                 size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
             );
 
-            let eco_on = background && apply_eco_cpu;
             let pwr = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -622,7 +747,7 @@ pub fn set_process_tree_background_efficiency_filtered(
                 },
             );
 
-            if background {
+            if eco_on {
                 let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
             }
             let _ = CloseHandle(h);
@@ -637,6 +762,26 @@ pub fn set_process_tree_background_efficiency(root_pid: u32, background: bool, a
 pub fn trim_self_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+fn get_process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+        } else {
+            None
+        }
     }
 }
 

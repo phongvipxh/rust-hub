@@ -55,15 +55,10 @@ impl AudioState {
     }
 }
 
-/// Single-pass WASAPI scan of all audio sessions on the default playback device, mapped by PID.
-pub fn scan_sessions_by_pid() -> HashMap<u32, AudioState> {
+/// Single-pass WASAPI scan reusing an already-created `IMMDeviceEnumerator` (used by the persistent worker thread).
+pub fn scan_sessions_with_enumerator(enumerator: &IMMDeviceEnumerator) -> HashMap<u32, AudioState> {
     let mut map: HashMap<u32, AudioState> = HashMap::new();
     unsafe {
-        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return map;
-        };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
             return map;
         };
@@ -101,6 +96,24 @@ pub fn scan_sessions_by_pid() -> HashMap<u32, AudioState> {
         }
     }
     map
+}
+
+/// Single-pass WASAPI scan of all audio sessions on the default playback device, mapped by PID.
+#[allow(dead_code)]
+pub fn scan_sessions_by_pid() -> HashMap<u32, AudioState> {
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return HashMap::new();
+        };
+        scan_sessions_with_enumerator(&enumerator)
+    }
+}
+
+/// Creates a reusable `IMMDeviceEnumerator` on a COM-initialized thread.
+pub fn create_device_enumerator() -> Option<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
 }
 
 pub fn get_tree_audio_state_with_map(

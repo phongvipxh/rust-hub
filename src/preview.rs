@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F,
 };
@@ -24,11 +24,6 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
-};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
@@ -37,23 +32,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    IsWindowVisible, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const PREVIEW_W: i32 = 256;
-const PREVIEW_H: i32 = 166;
-const PREVIEW_HDR_H: i32 = 26;
+const PREVIEW_CARD_H: i32 = 76;
+const PREVIEW_HDR_H: i32 = 28;
 
 struct PreviewInner {
     hwnd: HWND,
     title: String,
     subtitle: String,
-    has_thumb: bool,
-    thumb_handle: isize,
     rt: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fmt_title: Option<IDWriteTextFormat>,
@@ -217,25 +210,23 @@ impl PreviewInner {
                         );
                     }
 
-                    // Body placeholder when DWM thumbnail isn't attached (sleeping / WebView2 tab)
-                    if !self.has_thumb {
-                        br.SetColor(&D2dTheme::BG_CANVAS);
-                        rt.FillRectangle(
-                            &frect(0.0, PREVIEW_HDR_H as f32, w_dip, h_dip),
+                    // Crisp status card body (0 GPU overhead for hidden/sleeping tabs)
+                    br.SetColor(&D2dTheme::BG_CANVAS);
+                    rt.FillRectangle(
+                        &frect(0.0, PREVIEW_HDR_H as f32, w_dip, h_dip),
+                        br,
+                    );
+                    if let Some(ref f) = self.fmt_sub {
+                        let sw: Vec<u16> = self.subtitle.encode_utf16().collect();
+                        br.SetColor(&D2dTheme::TEXT_SECONDARY);
+                        rt.DrawText(
+                            &sw,
+                            f,
+                            &frect(12.0, PREVIEW_HDR_H as f32, (w_dip - 12.0).max(24.0), h_dip),
                             br,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
                         );
-                        if let Some(ref f) = self.fmt_sub {
-                            let sw: Vec<u16> = self.subtitle.encode_utf16().collect();
-                            br.SetColor(&D2dTheme::TEXT_SECONDARY);
-                            rt.DrawText(
-                                &sw,
-                                f,
-                                &frect(12.0, PREVIEW_HDR_H as f32, (w_dip - 12.0).max(24.0), h_dip),
-                                br,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
                     }
 
                     let _ = rt.EndDraw(None, None);
@@ -267,26 +258,15 @@ impl PreviewInner {
             self.bmp_h = 0;
         }
     }
-
-    fn unregister_thumb(&mut self) {
-        if self.thumb_handle != 0 {
-            unsafe {
-                let _ = DwmUnregisterThumbnail(self.thumb_handle);
-            }
-            self.thumb_handle = 0;
-        }
-        self.has_thumb = false;
-    }
 }
 
 impl Drop for PreviewInner {
     fn drop(&mut self) {
-        self.unregister_thumb();
         self.release_backbuffer();
     }
 }
 
-/// Zero-copy GPU DWM live thumbnail preview popup for hovered tabs (0% idle CPU, <100 KB RAM).
+/// Lightweight Direct2D hover status card for inactive tabs (0% idle CPU, 0 GPU thumbnail overhead).
 pub struct TabPreviewPopup {
     inner: Option<Rc<RefCell<PreviewInner>>>,
     visible: bool,
@@ -335,7 +315,7 @@ impl TabPreviewPopup {
                 0,
                 0,
                 PREVIEW_W,
-                PREVIEW_H,
+                PREVIEW_CARD_H,
                 None,
                 None,
                 hinst,
@@ -349,8 +329,6 @@ impl TabPreviewPopup {
                 hwnd,
                 title: String::new(),
                 subtitle: String::new(),
-                has_thumb: false,
-                thumb_handle: 0,
                 rt: None,
                 brush: None,
                 fmt_title: None,
@@ -375,71 +353,19 @@ impl TabPreviewPopup {
         screen_y: i32,
         title: &str,
         subtitle: &str,
-        source_hwnd: Option<HWND>,
     ) {
         let Some(rc) = self.ensure_created() else {
             return;
         };
         let mut b = rc.borrow_mut();
-        b.unregister_thumb();
         b.title = title.to_string();
         b.subtitle = subtitle.to_string();
 
         let hwnd = b.hwnd;
         // Query destination monitor DPI BEFORE SetWindowPos so first-show on mixed-DPI secondary monitors sizes accurately!
         let scale = monitor_dpi_scale_for_point(screen_x, screen_y);
-        // DWM only composites visible windows; SW_HIDE inactive native tabs render a clean dark status card instead of a blank black box!
-        let visible_src = source_hwnd.filter(|&src| {
-            !src.0.is_null() && unsafe { IsWindowVisible(src).as_bool() }
-        });
         let pop_w = (PREVIEW_W as f32 * scale).round() as i32;
-        let pop_h = ((if visible_src.is_some() { PREVIEW_H } else { 78 }) as f32 * scale).round() as i32;
-        let hdr_h = (PREVIEW_HDR_H as f32 * scale).round() as i32;
-        let pad = (4.0 * scale).round() as i32;
-
-        if let Some(src) = visible_src {
-            unsafe {
-                if let Ok(th) = DwmRegisterThumbnail(hwnd, src) {
-                    let src_sz = DwmQueryThumbnailSourceSize(th).unwrap_or_default();
-                    let avail_w = (pop_w - pad * 2).max(1) as f32;
-                    let avail_h = (pop_h - hdr_h - pad * 2).max(1) as f32;
-                    let (dw, dh) = if src_sz.cx > 0 && src_sz.cy > 0 {
-                        let s = (avail_w / src_sz.cx as f32)
-                            .min(avail_h / src_sz.cy as f32);
-                        (
-                            ((src_sz.cx as f32 * s) as i32).max(1),
-                            ((src_sz.cy as f32 * s) as i32).max(1),
-                        )
-                    } else {
-                        (avail_w as i32, avail_h as i32)
-                    };
-                    let dx = (pop_w - dw) / 2;
-                    let dy = hdr_h + ((pop_h - hdr_h - dh) / 2);
-                    let props = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_RECTDESTINATION
-                            | DWM_TNP_VISIBLE
-                            | DWM_TNP_OPACITY
-                            | DWM_TNP_SOURCECLIENTAREAONLY,
-                        rcDestination: RECT {
-                            left: dx,
-                            top: dy,
-                            right: dx + dw,
-                            bottom: dy + dh,
-                        },
-                        rcSource: RECT::default(),
-                        opacity: 255,
-                        fVisible: BOOL(1),
-                        fSourceClientAreaOnly: BOOL(1),
-                    };
-                    if DwmUpdateThumbnailProperties(th, &props).is_ok() {
-                        b.thumb_handle = th;
-                        b.has_thumb = true;
-                    } else {
-                        let _ = DwmUnregisterThumbnail(th);
-                    }
-                }
-            }
-        }
+        let pop_h = (PREVIEW_CARD_H as f32 * scale).round() as i32;
         drop(b);
 
         unsafe {
@@ -472,10 +398,7 @@ impl TabPreviewPopup {
         self.visible = false;
         self.current_tab_idx = None;
         if let Some(ref rc) = self.inner {
-            let mut b = rc.borrow_mut();
-            b.unregister_thumb();
-            let hwnd = b.hwnd;
-            drop(b);
+            let hwnd = rc.borrow().hwnd;
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -495,7 +418,6 @@ impl Drop for TabPreviewPopup {
     fn drop(&mut self) {
         if let Some(rc) = self.inner.take() {
             let hwnd = rc.borrow().hwnd;
-            rc.borrow_mut().unregister_thumb();
             unsafe {
                 if !hwnd.0.is_null() {
                     let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

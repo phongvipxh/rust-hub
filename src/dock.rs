@@ -1,22 +1,24 @@
 use crate::audio::{self, AudioState};
 use crate::config::{HubAppEntry, HubConfig};
 use crate::sys::{
-    can_control_process, get_process_image_path, get_process_tree_working_set_bytes,
-    get_window_class, get_window_exstyle, get_window_pid, get_window_style, get_window_title,
-    is_process_running_by_exe, kill_process_tree_filtered, refresh_notification_area,
-    resume_process_tree_filtered, set_dwm_corner_pref,
-    set_process_tree_background_efficiency_filtered, set_window_aumid, set_window_long,
-    suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit, window_dpi_scale,
-    ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+    can_control_process, clamp_window_rect_to_work_area, get_process_image_path,
+    get_process_tree_working_set_bytes, get_window_class, get_window_exstyle, get_window_pid,
+    get_window_style, get_window_title, is_process_running_by_exe, kill_process_tree_filtered,
+    rect_visible_on_any_monitor, refresh_notification_area, resume_process_tree_filtered,
+    set_dwm_corner_pref, set_process_tree_background_efficiency_filtered, set_window_aumid,
+    set_window_long, suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit,
+    window_dpi_scale, ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT,
+    DWMWCP_DONOTROUND,
 };
 use crate::webview::{SharedWebEngine, WebTabSlot};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
@@ -31,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW,
     WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub const WM_LAUNCH_RESULT: u32 = WM_USER + 201;
@@ -59,10 +61,47 @@ pub struct LaunchResultMsg {
     pub tab_uid: u64,
     pub gen: u32,
     pub hwnd: Option<HWND>,
+    pub spawned_pid: Option<u32>,
+    pub exclude_wv2: bool,
     pub error: Option<String>,
 }
 
 static NEXT_TAB_UID: AtomicU64 = AtomicU64::new(1);
+static PENDING_CLOSE_PIDS: OnceLock<Mutex<HashMap<u32, Arc<AtomicBool>>>> = OnceLock::new();
+
+fn register_pending_close_pid(pid: u32) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let reg = PENDING_CLOSE_PIDS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = reg.lock() {
+        if let Some(prev) = g.insert(pid, flag.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    flag
+}
+
+fn cancel_pending_close_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Some(reg) = PENDING_CLOSE_PIDS.get() {
+        if let Ok(mut g) = reg.lock() {
+            if let Some(flag) = g.remove(&pid) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn unregister_pending_close_pid(pid: u32, flag: &Arc<AtomicBool>) {
+    if let Some(reg) = PENDING_CLOSE_PIDS.get() {
+        if let Ok(mut g) = reg.lock() {
+            if g.get(&pid).map(|cur| Arc::ptr_eq(cur, flag)).unwrap_or(false) {
+                g.remove(&pid);
+            }
+        }
+    }
+}
 
 pub struct TabInstance {
     pub uid: u64,
@@ -92,9 +131,15 @@ pub struct TabInstance {
     last_synced_y: i32,
     last_synced_w: i32,
     last_synced_h: i32,
+    last_native_visible: Option<bool>,
+    last_bg_efficiency: Option<bool>,
+    last_enforced_target: Option<RECT>,
     pub(crate) uses_shared_child_wv2: bool,
     launch_gen: Arc<AtomicU32>,
+    pending_spawned_pid: Arc<AtomicU32>,
+    pending_exclude_wv2: Arc<AtomicBool>,
     eff_gen: Arc<AtomicU32>,
+    eff_lock: Arc<Mutex<()>>,
 
     // Shared WebView2 slot (Some when app.is_web_app())
     pub web_slot: Option<Rc<RefCell<WebTabSlot>>>,
@@ -136,9 +181,15 @@ impl TabInstance {
             last_synced_y: i32::MIN,
             last_synced_w: 0,
             last_synced_h: 0,
+            last_native_visible: None,
+            last_bg_efficiency: None,
+            last_enforced_target: None,
             uses_shared_child_wv2: false,
             launch_gen: Arc::new(AtomicU32::new(0)),
+            pending_spawned_pid: Arc::new(AtomicU32::new(0)),
+            pending_exclude_wv2: Arc::new(AtomicBool::new(false)),
             eff_gen: Arc::new(AtomicU32::new(0)),
+            eff_lock: Arc::new(Mutex::new(())),
             web_slot: None,
             tab_cpu_job: None,
             cap_bg_cpu_enabled: true,
@@ -182,7 +233,9 @@ impl TabInstance {
         if active {
             self.inactive_since = None;
             self.wake_now();
-            self.apply_efficiency_for_state(false);
+            if self.last_bg_efficiency != Some(false) {
+                self.apply_efficiency_for_state(false);
+            }
         } else {
             self.inactive_since = Some(Instant::now());
             self.apply_efficiency_for_state(true);
@@ -217,6 +270,9 @@ impl TabInstance {
                     self.is_active && hub_visible,
                 );
                 self.web_slot = Some(slot);
+                self.is_sleeping = false;
+                self.has_active_audio = false;
+                self.is_audio_muted = false;
                 self.state = TabState::Launching;
                 self.status_message = format!("Đang mở {}...", self.app.name);
             } else {
@@ -249,8 +305,10 @@ impl TabInstance {
         }
 
         let gen = self.launch_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let use_shared_child = share_child_wv2 && exe_can_share_child_webview2(&exe);
-        self.uses_shared_child_wv2 = use_shared_child;
+        let manual_wv2_udf = self.app.environment.iter().any(|e| {
+            e.key.eq_ignore_ascii_case("WEBVIEW2_USER_DATA_FOLDER") && !e.value.trim().is_empty()
+        });
+        self.uses_shared_child_wv2 = manual_wv2_udf;
         self.state = TabState::Launching;
         self.status_message = format!("Đang khởi động {}...", self.app.name);
 
@@ -258,9 +316,21 @@ impl TabInstance {
         let tab_uid = self.uid;
         let owner_raw = owner_hwnd.0 as usize;
         let gen_arc = self.launch_gen.clone();
+        let pending_pid_arc = self.pending_spawned_pid.clone();
+        let pending_excl_arc = self.pending_exclude_wv2.clone();
+        pending_pid_arc.store(0, Ordering::SeqCst);
+        pending_excl_arc.store(manual_wv2_udf, Ordering::SeqCst);
 
         std::thread::spawn(move || {
             let owner = HWND(owner_raw as *mut _);
+            // Probe both loose WebView2Loader.dll AND statically-linked MSVC WebView2LoaderStatic.lib off the UI thread!
+            let inject_shared_wv2 =
+                share_child_wv2 && !manual_wv2_udf && exe_can_share_child_webview2(&exe);
+            let use_shared_child = inject_shared_wv2 || manual_wv2_udf;
+            pending_excl_arc.store(use_shared_child, Ordering::SeqCst);
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let mut spawned_pid: Option<u32> = None;
             let mut found = find_main_window_by_exe(&exe, owner);
             if found.is_none() {
@@ -290,7 +360,7 @@ impl TabInstance {
                         "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,SpareRendererForSitePerProcess,BackForwardCache --renderer-process-limit=2 --disk-cache-size=104857600",
                     );
                 }
-                if use_shared_child {
+                if inject_shared_wv2 {
                     // Use dedicated ChildSharedWebView2 folder so child Tauri/Pake apps NEVER collide with RustHub's SharedWebView2!
                     let shared = HubConfig::child_shared_webview_data_dir();
                     let _ = std::fs::create_dir_all(&shared);
@@ -301,10 +371,14 @@ impl TabInstance {
                         cmd.env(&env.key, &env.value);
                     }
                 }
+                if gen_arc.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 match cmd.spawn() {
                     Ok(child) => {
                         let launched_pid = child.id();
                         spawned_pid = Some(launched_pid);
+                        pending_pid_arc.store(launched_pid, Ordering::SeqCst);
                         let start = Instant::now();
                         while start.elapsed() < Duration::from_secs(15)
                             && gen_arc.load(Ordering::SeqCst) == gen
@@ -318,6 +392,7 @@ impl TabInstance {
                         }
                         if gen_arc.load(Ordering::SeqCst) != gen {
                             // User cancelled/closed the tab mid-launch -> clean up the spawned process cleanly!
+                            pending_pid_arc.store(0, Ordering::SeqCst);
                             kill_process_tree_filtered(launched_pid, use_shared_child);
                             return;
                         }
@@ -329,6 +404,8 @@ impl TabInstance {
                                 tab_uid,
                                 gen,
                                 hwnd: None,
+                                spawned_pid: None,
+                                exclude_wv2: use_shared_child,
                                 error: Some(format!("Lỗi khởi động: {e}")),
                             },
                         );
@@ -337,15 +414,20 @@ impl TabInstance {
                 }
             }
             if gen_arc.load(Ordering::SeqCst) != gen {
+                pending_pid_arc.store(0, Ordering::SeqCst);
                 if let Some(lpid) = spawned_pid {
                     kill_process_tree_filtered(lpid, use_shared_child);
                 }
                 return;
             }
-            if found.is_some() {
+            if let Some(found_hwnd) = found {
+                // Cancel any lingering graceful-close kill thread for this PID immediately before the settle sleep
+                // so rapidly reopening a tray-hiding app (e.g. Spotifast) within 1.1s is NEVER killed!
+                cancel_pending_close_pid(get_window_pid(found_hwnd));
                 std::thread::sleep(Duration::from_millis(200));
             }
             if gen_arc.load(Ordering::SeqCst) != gen {
+                pending_pid_arc.store(0, Ordering::SeqCst);
                 if let Some(lpid) = spawned_pid {
                     kill_process_tree_filtered(lpid, use_shared_child);
                 }
@@ -357,6 +439,8 @@ impl TabInstance {
                     tab_uid,
                     gen,
                     hwnd: found,
+                    spawned_pid,
+                    exclude_wv2: use_shared_child,
                     error: if found.is_none() {
                         Some(format!("Không tìm thấy cửa sổ của {} (quá thời gian chờ).", app_clone.name))
                     } else {
@@ -375,11 +459,20 @@ impl TabInstance {
         hub_visible: bool,
     ) {
         if res.gen != self.launch_gen.load(Ordering::SeqCst) {
+            self.pending_spawned_pid.store(0, Ordering::SeqCst);
+            if let Some(spid) = res.spawned_pid {
+                kill_process_tree_filtered(spid, res.exclude_wv2);
+            }
             return;
         }
+        self.uses_shared_child_wv2 = res.exclude_wv2;
         if let Some(hwnd) = res.hwnd {
+            self.pending_spawned_pid.store(0, Ordering::SeqCst);
             self.attach_native_window(hwnd, self.owner_hwnd, content_client_rect, content_screen_rect, hub_visible);
         } else {
+            // Retain spawned_pid on 15s window-discovery timeout so closing the errored tab or quitting cleans up cleanly (0 orphans!)
+            self.pending_spawned_pid
+                .store(res.spawned_pid.unwrap_or(0), Ordering::SeqCst);
             self.state = TabState::Error;
             self.status_message = res.error.unwrap_or_else(|| "Không thể gắn cửa sổ.".into());
         }
@@ -392,8 +485,17 @@ impl TabInstance {
         content_client_rect: RECT,
         content_screen_rect: RECT,
         hub_visible: bool,
+        share_child_wv2: bool,
     ) {
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        let manual_wv2_udf = self.app.environment.iter().any(|e| {
+            e.key.eq_ignore_ascii_case("WEBVIEW2_USER_DATA_FOLDER") && !e.value.trim().is_empty()
+        });
+        let exe = self.app.resolved_executable_path();
+        self.uses_shared_child_wv2 = manual_wv2_udf
+            || (share_child_wv2 && !exe.is_empty() && exe_can_share_child_webview2(&exe));
+        self.pending_exclude_wv2
+            .store(self.uses_shared_child_wv2, Ordering::SeqCst);
         self.attach_native_window(hwnd, owner_hwnd, content_client_rect, content_screen_rect, hub_visible);
     }
 
@@ -414,6 +516,7 @@ impl TabInstance {
             }
             self.owner_hwnd = owner_hwnd;
             let pid = get_window_pid(hwnd);
+            cancel_pending_close_pid(pid);
             if !can_control_process(pid) {
                 self.child_hwnd = HWND::default();
                 self.child_pid = 0;
@@ -433,6 +536,10 @@ impl TabInstance {
             self.last_synced_y = i32::MIN;
             self.last_synced_w = 0;
             self.last_synced_h = 0;
+            self.last_native_visible = Some(false);
+            self.last_bg_efficiency = None;
+            self.last_enforced_target = None;
+            self.pending_spawned_pid.store(0, Ordering::SeqCst);
 
             let title = get_window_title(hwnd);
             if !title.is_empty() {
@@ -462,7 +569,8 @@ impl TabInstance {
                 | WS_BORDER.0
                 | WS_DLGFRAME.0
                 | WS_MAXIMIZE.0
-                | WS_MINIMIZE.0) as isize;
+                | WS_MINIMIZE.0
+                | WS_VISIBLE.0) as isize;
             let mut style = self.orig_style & !strip_style;
             style |= (WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
 
@@ -554,6 +662,7 @@ impl TabInstance {
     pub fn apply_efficiency_for_state(&mut self, background: bool) {
         if self.is_web() {
             if !self.is_sleeping {
+                self.last_bg_efficiency = Some(background);
                 if let Some(ref slot) = self.web_slot {
                     // Trim WebView2 renderer heap/caches in background without interrupting audio or WebSockets
                     WebTabSlot::set_low_memory_rc(slot, background);
@@ -562,7 +671,7 @@ impl TabInstance {
             return;
         }
         let pid = self.child_pid;
-        if self.state != TabState::Embedded || pid == 0 || self.is_sleeping {
+        if self.state != TabState::Embedded || pid == 0 {
             return;
         }
         // Never throttle CPU of Music apps or active audio tabs -> zero stutter!
@@ -570,7 +679,8 @@ impl TabInstance {
             && !self.has_active_audio
             && !self.app.category.eq_ignore_ascii_case("Music");
 
-        // Zero-polling OS kernel CPU cap (15%) via per-tab nested Job Object when enabled
+        // Zero-polling OS kernel CPU cap (15%) via per-tab nested Job Object:
+        // Safe to update even while process is suspended so Settings/Category edits never leave a stale cap on wake!
         if let Some(ref mut job) = self.tab_cpu_job {
             if apply_eco_cpu && self.cap_bg_cpu_enabled {
                 job.set_cpu_cap(Some(1500)); // 15.0% max CPU
@@ -579,8 +689,15 @@ impl TabInstance {
             }
         }
 
+        if self.is_sleeping {
+            self.last_bg_efficiency = None;
+            return;
+        }
+        self.last_bg_efficiency = Some(background);
+
         let gen = self.eff_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen_arc = self.eff_gen.clone();
+        let lock_arc = self.eff_lock.clone();
         let exclude_wv2 = self.uses_shared_child_wv2;
         std::thread::spawn(move || {
             set_process_tree_background_efficiency_filtered(
@@ -589,24 +706,37 @@ impl TabInstance {
                 apply_eco_cpu,
                 exclude_wv2,
                 Some((&gen_arc, gen)),
+                Some(&lock_arc),
             );
         });
     }
 
     pub fn sleep_now(&mut self) -> bool {
-        if self.state != TabState::Embedded || self.is_sleeping || self.is_active {
+        self.sleep_now_internal(false, true)
+    }
+
+    pub fn defer_auto_sleep_for_pip(&mut self) {
+        if !self.is_sleeping {
+            self.inactive_since = Some(Instant::now());
+        }
+    }
+
+    pub fn sleep_now_internal(&mut self, allow_hidden_active: bool, force_manual: bool) -> bool {
+        if self.state != TabState::Embedded || self.is_sleeping || (self.is_active && !allow_hidden_active) {
             return false;
         }
         if self.is_web() {
             if let Some(ref slot) = self.web_slot {
                 let skip = {
                     let b = slot.borrow();
-                    b.is_suspended() || b.is_suspend_pending() || b.is_in_suspend_backoff()
+                    b.is_suspended()
+                        || b.is_suspend_pending()
+                        || (!force_manual && b.is_in_suspend_backoff())
                 };
                 if skip {
                     return false;
                 }
-                WebTabSlot::try_suspend_rc(slot);
+                WebTabSlot::try_suspend_rc(slot, force_manual);
                 // Real sleeping state mirrors async TrySuspendCompletedHandler confirmation
                 self.is_sleeping = slot.borrow().is_suspended();
                 if self.is_sleeping {
@@ -672,6 +802,8 @@ impl TabInstance {
             }
         }
         self.inactive_since = if self.is_active { None } else { Some(Instant::now()) };
+        // Re-apply up-to-date EcoQoS / Job CPU cap policy immediately after waking (including background wake from tab menu!)
+        self.apply_efficiency_for_state(!self.is_active);
     }
 
     pub fn toggle_mute(&mut self) -> bool {
@@ -704,17 +836,17 @@ impl TabInstance {
         audio_snapshot: &HashMap<u32, AudioState>,
         proc_map: Option<&ProcessTreeMap>,
         allow_auto_sleep: bool,
+        hub_visible: bool,
     ) -> (bool, bool) {
         let mut newly_started = false;
         if self.state != TabState::Embedded || self.is_sleeping {
             return (false, false);
         }
+        let effectively_visible = self.is_active && hub_visible;
         let mut changed = false;
         let (playing, muted) = if self.is_web() {
+            // Event-driven WebView2 state (pushed by DocumentTitleChanged / IsDocumentPlayingAudioChanged / IsMutedChanged -> 0 polling IPC!)
             if let Some(ref slot) = self.web_slot {
-                if WebTabSlot::poll_state_rc(slot) {
-                    changed = true;
-                }
                 let (last_title, p, m) = {
                     let b = slot.borrow();
                     (b.last_title.clone(), b.is_playing_audio, b.is_muted)
@@ -744,15 +876,15 @@ impl TabInstance {
         if playing != self.has_active_audio || muted != self.is_audio_muted {
             self.has_active_audio = playing;
             self.is_audio_muted = muted;
-            if !self.is_active {
+            if !effectively_visible {
                 self.apply_efficiency_for_state(true);
             }
             changed = true;
         }
 
-        // Smart per-app auto-sleep for inactive tabs (paused while modal dialogs are open to prevent EnableWindow deadlocks!)
+        // Smart per-app auto-sleep for hidden/inactive tabs (including active tab while RustHub is minimized or in tray!)
         if allow_auto_sleep
-            && !self.is_active
+            && !effectively_visible
             && self.app.sleep_after_minutes > 0
             && !self.app.sleep_policy.eq_ignore_ascii_case("Never")
         {
@@ -760,7 +892,7 @@ impl TabInstance {
             if self.app.sleep_policy.eq_ignore_ascii_case("WhenSilent") && playing && !muted {
                 self.inactive_since = Some(Instant::now());
             } else if since.elapsed() >= Duration::from_secs((self.app.sleep_after_minutes as u64) * 60) {
-                if self.sleep_now() {
+                if self.sleep_now_internal(!hub_visible, false) {
                     changed = true;
                 }
             }
@@ -787,6 +919,9 @@ impl TabInstance {
                     if let Some(ref err) = b.error {
                         self.state = TabState::Error;
                         self.status_message = err.clone();
+                        self.is_sleeping = false;
+                        self.has_active_audio = false;
+                        self.is_audio_muted = false;
                         // Explicitly hide host_hwnd & controller so Direct2D Error/Retry UI and other tabs are NEVER obscured!
                         b.visible = false;
                         had_error = true;
@@ -817,9 +952,18 @@ impl TabInstance {
                 if !self.is_sleeping {
                     WebTabSlot::set_low_memory_rc(&slot, !(self.is_active && hub_visible));
                 }
-                WebTabSlot::notify_parent_moved_rc(&slot);
+                // Only notify position changes for the actively visible, awake tab (eliminates WM_SIZE IPC flood on hidden/sleeping tabs!)
+                if self.is_active && hub_visible && !self.is_sleeping {
+                    WebTabSlot::notify_parent_moved_rc(&slot);
+                }
             }
-            if newly_embedded && !self.is_active {
+            // Track inactive timer when Hub minimizes/hides to tray so the active WebView2 tab can auto-sleep too!
+            if self.is_active && hub_visible {
+                self.inactive_since = None;
+            } else if self.inactive_since.is_none() {
+                self.inactive_since = Some(Instant::now());
+            }
+            if newly_embedded && !(self.is_active && hub_visible) {
                 self.apply_efficiency_for_state(true);
             }
             return;
@@ -831,16 +975,56 @@ impl TabInstance {
         let should_show = self.is_active && hub_visible;
 
         if should_show {
+            self.inactive_since = None;
             self.wake_now();
+            if self.last_bg_efficiency != Some(false) {
+                self.apply_efficiency_for_state(false);
+            }
+            // Recover docked custom-chrome apps that programmatically minimized/maximized themselves
+            if unsafe {
+                !IsHungAppWindow(self.child_hwnd).as_bool()
+                    && (IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool())
+            } {
+                unsafe {
+                    let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
+                }
+                self.last_synced_x = i32::MIN;
+                self.last_enforced_target = None;
+            }
             self.sync_native_bounds(content_screen_rect, false);
-            unsafe {
-                let _ = ShowWindowAsync(self.child_hwnd, SW_SHOWNOACTIVATE);
+            if self.last_native_visible != Some(true)
+                || unsafe { !IsWindowVisible(self.child_hwnd).as_bool() }
+            {
+                self.last_native_visible = Some(true);
+                unsafe {
+                    // Synchronous ShowWindow guarantees WS_VISIBLE is set BEFORE focus_child() calls SetForegroundWindow
+                    // (eliminates intermittent focus loss on Ctrl+Tab / Ctrl+1..9 / tray restore), falling back to Async if hung!
+                    if IsHungAppWindow(self.child_hwnd).as_bool() {
+                        let _ = ShowWindowAsync(self.child_hwnd, SW_SHOWNOACTIVATE);
+                    } else {
+                        let _ = ShowWindow(self.child_hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
             }
         } else {
             self.last_synced_x = i32::MIN;
             self.last_synced_y = i32::MIN;
-            unsafe {
-                let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+            if self.inactive_since.is_none() {
+                self.inactive_since = Some(Instant::now());
+            }
+            // Apply EcoQoS + 15% Job CPU cap + RAM trim even when Hub is minimized/hidden to tray!
+            if !self.is_sleeping && self.last_bg_efficiency != Some(true) {
+                self.apply_efficiency_for_state(true);
+            }
+            // Never queue ShowWindowAsync into a kernel-suspended (sleeping) or already-hidden native child on every WM_SIZE frame!
+            if !self.is_sleeping
+                && (self.last_native_visible != Some(false)
+                    || unsafe { IsWindowVisible(self.child_hwnd).as_bool() })
+            {
+                self.last_native_visible = Some(false);
+                unsafe {
+                    let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+                }
             }
         }
     }
@@ -952,9 +1136,12 @@ impl TabInstance {
         if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top {
             return;
         }
-        self.apply_top_crop_region(w, h);
         unsafe {
             let hung = IsHungAppWindow(self.child_hwnd).as_bool();
+            // Never call synchronous SetWindowRgn on a hung child window (would stall RustHub UI thread!)
+            if !hung {
+                self.apply_top_crop_region(w, h);
+            }
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
             if same_size {
                 // Pure move without size change -> DWM shifts existing surface instantaneously (0-frame lag!)
@@ -998,11 +1185,24 @@ impl TabInstance {
             return;
         }
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        // Resume sleeping process directly (NEVER call wake_now() which spawns apply_efficiency_for_state(true)!)
+        if self.is_sleeping {
+            if self.child_pid != 0 {
+                resume_process_tree_filtered(self.child_pid, self.uses_shared_child_wv2);
+            }
+            self.is_sleeping = false;
+            if !self.child_hwnd.0.is_null()
+                && unsafe { IsWindow(self.child_hwnd).as_bool() && !IsHungAppWindow(self.child_hwnd).as_bool() }
+            {
+                unsafe {
+                    let _ = EnableWindow(self.child_hwnd, true);
+                }
+            }
+        }
         // Cancel any in-flight background EcoQoS worker BEFORE restoring NORMAL priority!
         self.eff_gen.fetch_add(1, Ordering::SeqCst);
         // Drop per-tab Job Object -> Drop cleanly clears CPU cap AND KILL_ON_JOB_CLOSE so detached app survives exit!
         self.tab_cpu_job = None;
-        self.wake_now();
         if self.child_pid != 0 {
             set_process_tree_background_efficiency_filtered(
                 self.child_pid,
@@ -1010,6 +1210,7 @@ impl TabInstance {
                 false,
                 self.uses_shared_child_wv2,
                 None,
+                Some(&self.eff_lock),
             );
         }
         let hwnd = self.child_hwnd;
@@ -1023,19 +1224,28 @@ impl TabInstance {
         self.last_synced_y = i32::MIN;
         self.last_synced_w = 0;
         self.last_synced_h = 0;
+        self.last_native_visible = None;
+        self.last_bg_efficiency = None;
+        self.last_enforced_target = None;
+        self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.has_active_audio = false;
         self.is_audio_muted = false;
         self.live_title = self.app.name.clone();
 
         unsafe {
             if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
-                if !IsHungAppWindow(hwnd).as_bool() {
+                let hung = IsHungAppWindow(hwnd).as_bool();
+                if !hung {
                     let _ = EnableWindow(hwnd, true);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
-                let _ = ShowWindow(hwnd, SW_HIDE);
                 set_window_long(hwnd, GWLP_HWNDPARENT, 0);
                 set_window_aumid(hwnd, None);
-                let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
+                if !hung {
+                    let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
+                }
                 set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
                 if self.has_saved_styles {
                     set_window_long(hwnd, GWL_STYLE, self.orig_style);
@@ -1043,36 +1253,48 @@ impl TabInstance {
                 }
                 let ow = self.orig_rect.right - self.orig_rect.left;
                 let oh = self.orig_rect.bottom - self.orig_rect.top;
-                let w = if ow > 300 { ow } else { 1200 };
-                let h = if oh > 300 { oh } else { 780 };
-                let x = if self.orig_rect.left > -10000 {
-                    self.orig_rect.left
-                } else {
-                    120
+                let raw_rect = RECT {
+                    left: if self.orig_rect.left > -10000 { self.orig_rect.left } else { 120 },
+                    top: if self.orig_rect.top > -10000 { self.orig_rect.top } else { 80 },
+                    right: (if self.orig_rect.left > -10000 { self.orig_rect.left } else { 120 })
+                        + if ow > 300 { ow } else { 1200 },
+                    bottom: (if self.orig_rect.top > -10000 { self.orig_rect.top } else { 80 })
+                        + if oh > 300 { oh } else { 780 },
                 };
-                let y = if self.orig_rect.top > -10000 {
-                    self.orig_rect.top
+                // Clamp detached window into a visible monitor's work area if its original secondary monitor was disconnected!
+                let safe_rect = if rect_visible_on_any_monitor(raw_rect) {
+                    raw_rect
                 } else {
-                    80
+                    clamp_window_rect_to_work_area(raw_rect, 480, 360)
                 };
-                let flags = SWP_NOZORDER
-                    | SWP_FRAMECHANGED
+                let (x, y, w, h) = (
+                    safe_rect.left,
+                    safe_rect.top,
+                    (safe_rect.right - safe_rect.left).max(300),
+                    (safe_rect.bottom - safe_rect.top).max(240),
+                );
+                let mut flags = SWP_FRAMECHANGED
                     | if show_window {
                         SWP_SHOWWINDOW
                     } else {
                         SWP_NOACTIVATE
                     };
-                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h, flags & !SWP_NOZORDER);
+                if hung {
+                    flags |= SWP_ASYNCWINDOWPOS;
+                }
+                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, w, h, flags);
                 if show_window {
-                    let _ = ShowWindow(
-                        hwnd,
-                        if self.was_zoomed {
-                            SW_SHOWMAXIMIZED
-                        } else {
-                            SW_SHOWNORMAL
-                        },
-                    );
-                    let _ = SetForegroundWindow(hwnd);
+                    let show_cmd = if self.was_zoomed {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOWNORMAL
+                    };
+                    if hung {
+                        let _ = ShowWindowAsync(hwnd, show_cmd);
+                    } else {
+                        let _ = ShowWindow(hwnd, show_cmd);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
                 }
             }
         }
@@ -1110,12 +1332,18 @@ impl TabInstance {
         self.tab_cpu_job = None;
 
         let was_sleeping = self.is_sleeping;
-        let exclude_wv2 = self.uses_shared_child_wv2;
+        let exclude_wv2 =
+            self.uses_shared_child_wv2 || self.pending_exclude_wv2.load(Ordering::SeqCst);
         let hwnd = self.child_hwnd;
         let mut pid = self.child_pid;
+        let pending_pid = self.pending_spawned_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 && pending_pid != 0 {
+            pid = pending_pid;
+        }
 
         self.child_hwnd = HWND::default();
         self.child_pid = 0;
+        self.last_native_visible = None;
         self.is_sleeping = false;
         self.has_active_audio = false;
         self.is_audio_muted = false;
@@ -1126,6 +1354,11 @@ impl TabInstance {
         self.last_synced_y = i32::MIN;
         self.last_synced_w = 0;
         self.last_synced_h = 0;
+        self.last_native_visible = None;
+        self.last_bg_efficiency = None;
+        self.last_enforced_target = None;
+        self.pending_spawned_pid.store(0, Ordering::SeqCst);
+        self.pending_exclude_wv2.store(false, Ordering::SeqCst);
 
         if immediate_kill {
             // CRITICAL: Never invoke synchronous cross-process HWND APIs (ShowWindow/SetWindowRgn) on
@@ -1152,7 +1385,7 @@ impl TabInstance {
                     pid = get_window_pid(hwnd);
                 }
                 let _ = ShowWindowAsync(hwnd, SW_HIDE);
-                if !IsHungAppWindow(hwnd).as_bool() {
+                if !was_sleeping && !IsHungAppWindow(hwnd).as_bool() {
                     set_window_long(hwnd, GWLP_HWNDPARENT, 0);
                     let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
                     set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
@@ -1173,11 +1406,13 @@ impl TabInstance {
         if pid == 0 {
             return;
         }
+        let cancel_flag = register_pending_close_pid(pid);
         std::thread::spawn(move || {
             let exited = wait_pid_exit(pid, 1100);
-            if !exited {
+            if !exited && !cancel_flag.load(Ordering::SeqCst) {
                 kill_process_tree_filtered(pid, exclude_wv2);
             }
+            unregister_pending_close_pid(pid, &cancel_flag);
             refresh_notification_area();
         });
     }
@@ -1198,15 +1433,21 @@ impl TabInstance {
         self.tab_cpu_job = None;
 
         let was_sleeping = self.is_sleeping;
-        let exclude_wv2 = self.uses_shared_child_wv2;
+        let exclude_wv2 =
+            self.uses_shared_child_wv2 || self.pending_exclude_wv2.load(Ordering::SeqCst);
         let hwnd = self.child_hwnd;
         let mut pid = self.child_pid;
+        let pending_pid = self.pending_spawned_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 && pending_pid != 0 {
+            pid = pending_pid;
+        }
         let had_styles = self.has_saved_styles;
         let orig_style = self.orig_style;
         let orig_exstyle = self.orig_exstyle;
 
         self.child_hwnd = HWND::default();
         self.child_pid = 0;
+        self.last_native_visible = None;
         self.is_sleeping = false;
         self.has_active_audio = false;
         self.is_audio_muted = false;
@@ -1219,6 +1460,11 @@ impl TabInstance {
         self.last_synced_y = i32::MIN;
         self.last_synced_w = 0;
         self.last_synced_h = 0;
+        self.last_native_visible = None;
+        self.last_bg_efficiency = None;
+        self.last_enforced_target = None;
+        self.pending_spawned_pid.store(0, Ordering::SeqCst);
+        self.pending_exclude_wv2.store(false, Ordering::SeqCst);
         self.state = TabState::Idle;
 
         let hwnd_valid = !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() };
@@ -1228,7 +1474,21 @@ impl TabInstance {
         if pid == 0 {
             return None;
         }
-        if was_sleeping || !hwnd_valid || unsafe { IsHungAppWindow(hwnd).as_bool() } {
+        if !hwnd_valid {
+            kill_process_tree_filtered(pid, exclude_wv2);
+            return None;
+        }
+        if was_sleeping {
+            // Resume sleeping native app and post async WM_CLOSE so it can flush settings/DB cleanly within
+            // teardown()'s bounded 900ms parallel deadline (no synchronous cross-process SetWindowLong/SetWindowRgn stalls!).
+            resume_process_tree_filtered(pid, exclude_wv2);
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Some((pid, exclude_wv2));
+        }
+        if unsafe { IsHungAppWindow(hwnd).as_bool() } {
             kill_process_tree_filtered(pid, exclude_wv2);
             return None;
         }
@@ -1255,6 +1515,7 @@ impl TabInstance {
                 false,
                 self.uses_shared_child_wv2,
                 None,
+                Some(&self.eff_lock),
             );
         }
         // Dropping tab_cpu_job clears both the 15% CPU cap AND KILL_ON_JOB_CLOSE cleanly
@@ -1273,6 +1534,10 @@ impl TabInstance {
         self.last_synced_y = i32::MIN;
         self.last_synced_w = 0;
         self.last_synced_h = 0;
+        self.last_native_visible = None;
+        self.last_bg_efficiency = None;
+        self.last_enforced_target = None;
+        self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.state = TabState::Idle;
         self.live_title = self.app.name.clone();
     }
@@ -1284,25 +1549,34 @@ impl TabInstance {
                 let mut changed = false;
                 {
                     let mut b = slot.borrow_mut();
-                    let real_sleep = b.is_suspended();
-                    if real_sleep != self.is_sleeping {
-                        self.is_sleeping = real_sleep;
-                        if real_sleep {
-                            self.has_active_audio = false;
-                        }
-                        changed = true;
-                    } else if let Some(ref err) = b.error {
-                        if self.state != TabState::Error {
+                    if let Some(ref err) = b.error {
+                        if self.state != TabState::Error
+                            || self.is_sleeping
+                            || self.has_active_audio
+                            || self.is_audio_muted
+                        {
                             self.state = TabState::Error;
                             self.status_message = err.clone();
+                            self.is_sleeping = false;
+                            self.has_active_audio = false;
+                            self.is_audio_muted = false;
                             b.visible = false;
                             need_hide = true;
                             changed = true;
                         }
-                    } else if b.controller.is_some() && self.state == TabState::Launching {
-                        self.state = TabState::Embedded;
-                        self.status_message.clear();
-                        changed = true;
+                    } else {
+                        let real_sleep = b.is_suspended();
+                        if real_sleep != self.is_sleeping {
+                            self.is_sleeping = real_sleep;
+                            if real_sleep {
+                                self.has_active_audio = false;
+                            }
+                            changed = true;
+                        } else if b.controller.is_some() && self.state == TabState::Launching {
+                            self.state = TabState::Embedded;
+                            self.status_message.clear();
+                            changed = true;
+                        }
                     }
                 }
                 if need_hide {
@@ -1335,13 +1609,30 @@ impl TabInstance {
         }
 
         if self.is_active && hub_visible && !self.is_sleeping {
-            let mut cur = RECT::default();
-            if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
-                let target = self.compute_target_screen_rect(content_screen_rect);
-                let size_drifted = (cur.right - cur.left) != (target.right - target.left)
-                    || (cur.bottom - cur.top) != (target.bottom - target.top);
-                if cur.left != target.left || cur.top != target.top || size_drifted {
-                    self.sync_native_bounds(content_screen_rect, true);
+            if unsafe {
+                !IsHungAppWindow(self.child_hwnd).as_bool()
+                    && (IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool())
+            } {
+                unsafe {
+                    let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
+                }
+                self.last_synced_x = i32::MIN;
+                self.last_enforced_target = None;
+                self.sync_native_bounds(content_screen_rect, true);
+            } else {
+                let mut cur = RECT::default();
+                if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
+                    let target = self.compute_target_screen_rect(content_screen_rect);
+                    let pos_drifted = cur.left != target.left || cur.top != target.top;
+                    let size_drifted = (cur.right - cur.left) != (target.right - target.left)
+                        || (cur.bottom - cur.top) != (target.bottom - target.top);
+                    // If an app's WM_GETMINMAXINFO enforces a larger min size than Hub's viewport, do NOT spam SetWindowPos
+                    // every 1.6s forever once we already enforced this exact target rect!
+                    let already_enforced_same_target = self.last_enforced_target == Some(target);
+                    if pos_drifted || (size_drifted && !already_enforced_same_target) {
+                        self.last_enforced_target = Some(target);
+                        self.sync_native_bounds(content_screen_rect, true);
+                    }
                 }
             }
         }
@@ -1354,6 +1645,24 @@ impl TabInstance {
             {
                 let fixed_ex = (cur_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize);
                 set_window_long(self.child_hwnd, GWL_EXSTYLE, fixed_ex);
+                unsafe {
+                    if !IsHungAppWindow(self.child_hwnd).as_bool() {
+                        let _ = SetWindowPos(
+                            self.child_hwnd,
+                            HWND::default(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED
+                                | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                }
             }
             let title = get_window_title(self.child_hwnd);
             if !title.is_empty() && title != self.live_title {
@@ -1563,8 +1872,18 @@ unsafe fn is_candidate_top_level(hwnd: HWND, ignore_owner: HWND) -> bool {
     true
 }
 
-/// Pure native GUI apps (e.g. `ytm-rs.exe`, `spotifast.exe`) never use `ChildSharedWebView2`;
-/// keeping `uses_shared_child_wv2 = false` ensures they keep their per-tab `TabCpuCapJob` (15% bg CPU cap)!
+static WV2_EXE_PROBE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Detects WebView2-backed apps (both loose `WebView2Loader.dll` AND statically-linked MSVC `WebView2LoaderStatic.lib`
+/// used by standard Tauri v1/v2 and Pake releases), while keeping pure native GUI apps (`ytm-rs`, `spotifast`) on `false`
+/// so they retain their per-tab `TabCpuCapJob` (15% background CPU cap). Cached per path+size, runs off the UI thread.
 fn exe_can_share_child_webview2(exe_path: &str) -> bool {
     let p = Path::new(exe_path);
     let stem = p
@@ -1575,7 +1894,55 @@ fn exe_can_share_child_webview2(exe_path: &str) -> bool {
     if stem == "ytm-rs" || stem == "spotifast" {
         return false;
     }
-    p.parent()
+    if p.parent()
         .map(|d| d.join("WebView2Loader.dll").is_file())
         .unwrap_or(false)
+    {
+        return true;
+    }
+    let meta_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    if meta_len == 0 || meta_len > 64 * 1024 * 1024 {
+        return false;
+    }
+    let cache_key = format!("{}|{}", exe_path.to_ascii_lowercase(), meta_len);
+    let cache = WV2_EXE_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(&hit) = g.get(&cache_key) {
+            return hit;
+        }
+    }
+
+    // WebView2LoaderStatic.lib embeds UTF-16LE "WEBVIEW2_USER_DATA_FOLDER" and "EmbeddedBrowserWebView" in .rdata
+    const MARKERS: &[&[u8]] = &[
+        b"EmbeddedBrowserWebView",
+        b"CreateCoreWebView2Environment",
+        b"WEBVIEW2_USER_DATA_FOLDER",
+        b"W\0E\0B\0V\0I\0E\0W\02\0_\0U\0S\0E\0R\0_\0D\0A\0T\0A\0_\0F\0O\0L\0D\0E\0R\0",
+        b"E\0m\0b\0e\0d\0d\0e\0d\0B\0r\0o\0w\0s\0e\0r\0W\0e\0b\0V\0i\0e\0w\0",
+    ];
+    let mut found = false;
+    if let Ok(mut f) = std::fs::File::open(p) {
+        let mut buf = vec![0u8; 65_536 + 64];
+        let mut carry = 0usize;
+        loop {
+            match f.read(&mut buf[carry..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let total = carry + n;
+                    if MARKERS.iter().any(|m| bytes_contain_subslice(&buf[..total], m)) {
+                        found = true;
+                        break;
+                    }
+                    let keep = total.min(64);
+                    buf.copy_within(total - keep..total, 0);
+                    carry = keep;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        g.insert(cache_key, found);
+    }
+    found
 }

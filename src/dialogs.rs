@@ -3,8 +3,8 @@ use crate::config::{HubAppEntry, HubConfig};
 use crate::d2d::{frect, mk_rect, pt_in_rect, r2f, D2dTheme};
 use crate::dock::RunningWindowInfo;
 use crate::sys::{
-    adjust_window_rect_for_dpi, apply_dwm_dark_chrome, monitor_work_area_for_window, to_wide,
-    window_dpi, window_dpi_scale, DWMWCP_ROUND,
+    adjust_window_rect_for_dpi, apply_dwm_dark_chrome, monitor_work_area_for_rect,
+    monitor_work_area_for_window, to_wide, window_dpi, window_dpi_scale, DWMWCP_ROUND,
 };
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -26,7 +26,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -49,10 +50,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClassNameW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem,
     GetMessageW, GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsChild, IsDialogMessageW, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW,
+    GetWindowTextW, IsChild, IsDialogMessageW, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TrackPopupMenuEx, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
+    MB_ICONINFORMATION, MB_OK,
     CB_GETDROPPEDSTATE, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
     GWLP_USERDATA, HMENU, IDC_ARROW, LBN_DBLCLK, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
     LBS_NOTIFY,
@@ -692,7 +694,7 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Luôn bật tự động: EcoQoS + hạ ưu tiên RAM nền + Zero-Copy NVDEC + giới hạn V8 512 MB (miễn throttle CPU cho app nhạc). Đổi Codec YouTube có hiệu lực khi tải lại trang (Ctrl+R).",
+                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + giới hạn V8 512 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc). Đổi Codec YouTube có hiệu lực khi tải lại trang (Ctrl+R).",
                             fmt,
                             note_r,
                             D2dTheme::TEXT_MUTED,
@@ -883,6 +885,16 @@ unsafe fn make_dlg_fmt(
     } else {
         DWRITE_WORD_WRAPPING_NO_WRAP
     });
+    if !wrap {
+        let trim = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+            let _ = fmt.SetTrimming(&trim, &ellipsis);
+        }
+    }
     Some(fmt)
 }
 
@@ -1088,7 +1100,7 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
-            let wa = monitor_work_area_for_window(hwnd);
+            let wa = monitor_work_area_for_rect(*suggested);
             let sw = (suggested.right - suggested.left).min((wa.right - wa.left - 24).max(420));
             let sh = (suggested.bottom - suggested.top).min((wa.bottom - wa.top - 24).max(380));
             let _ = SetWindowPos(
@@ -2051,6 +2063,10 @@ pub fn show_app_editor_dialog(owner: HWND, existing: Option<&HubAppEntry>) -> Op
                     *res_out.borrow_mut() = Some(entry);
                     *done = true;
                     *accepted = true;
+                } else {
+                    let msg = to_wide("Vui lòng chọn đường dẫn file .exe hoặc nhập Web URL trước khi lưu.");
+                    let cap = to_wide("Thiếu thông tin ứng dụng");
+                    let _ = MessageBoxW(dlg, PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONINFORMATION);
                 }
             } else if id == 2 {
                 *done = true;
@@ -2171,13 +2187,17 @@ pub fn show_github_install_dialog(owner: HWND) -> Option<String> {
             mk_owner_btn(dlg, font, 1, "Tải & Cài", 268, 94, 100, 32);
             mk_owner_btn(dlg, font, 2, "Hủy", 376, 94, 78, 32);
         },
-        move |_dlg, id, done, accepted| unsafe {
+        move |dlg, id, done, accepted| unsafe {
             if id == 1 {
                 let txt = get_ctl_text(*ec.borrow()).trim().to_string();
                 if !txt.is_empty() {
                     *oc.borrow_mut() = txt;
                     *done = true;
                     *accepted = true;
+                } else {
+                    let msg = to_wide("Vui lòng nhập GitHub repo (ví dụ: owner/repo).");
+                    let cap = to_wide("Thiếu tên repository");
+                    let _ = MessageBoxW(dlg, PCWSTR(msg.as_ptr()), PCWSTR(cap.as_ptr()), MB_OK | MB_ICONINFORMATION);
                 }
             } else if id == 2 {
                 *done = true;
