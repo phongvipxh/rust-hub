@@ -1157,9 +1157,36 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         || req_host == "star.c10r.facebook.com"
         || req_host == "star-mini.c10r.facebook.com"
         || req_host == "rupload.facebook.com"
-        || req_host == "accounts.google.com"
+        || req_host.starts_with("accounts.google.")
+        || req_host == "accounts.youtube.com"
+        || req_host == "oauth2.googleapis.com"
+        || req_host == "identitytoolkit.googleapis.com"
+        || req_host == "securetoken.googleapis.com"
+        || req_host == "apis.google.com"
+        || req_host == "ogs.google.com"
+        || req_host == "myaccount.google.com"
+        || req_host == "consent.google.com"
+        || req_host == "consent.youtube.com"
+        || req_host == "gds.google.com"
+        || req_host == "signaler-pa.clients6.google.com"
+        || req_host == "people-pa.clients6.google.com"
+        || req_host == "waa-pa.clients6.google.com"
+        || req_host == "ssl.gstatic.com"
+        || req_host == "www.gstatic.com"
+        || req_host.ends_with(".googleusercontent.com")
+        || req_host == "appleid.apple.com"
+        || req_host == "login.live.com"
+        || req_host == "login.microsoftonline.com"
         || req_host == "fonts.googleapis.com"
         || req_host == "fonts.gstatic.com"
+        || ((req_host == "google.com"
+            || req_host == "www.google.com"
+            || req_host == "google.com.vn"
+            || req_host == "www.google.com.vn")
+            && (url_lower.contains("/accounts/")
+                || url_lower.contains("/gsi/")
+                || url_lower.contains("/setsid")
+                || url_lower.contains("/checkcookie")))
     {
         return true;
     }

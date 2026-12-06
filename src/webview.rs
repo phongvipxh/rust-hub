@@ -1,5 +1,6 @@
 use crate::adblock;
 use crate::config::HubConfig;
+use crate::favicon;
 use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
 use std::cell::RefCell;
@@ -14,16 +15,18 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2ContainsFullScreenElementChangedEventHandler, ICoreWebView2Controller,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2NavigationCompletedEventHandler,
-    ICoreWebView2NavigationStartingEventHandler, ICoreWebView2NewWindowRequestedEventHandler,
-    ICoreWebView2ProcessFailedEventHandler, ICoreWebView2Settings3, ICoreWebView2Settings5,
-    ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
-    ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventHandler,
-    ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2FaviconChangedEventHandler,
+    ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2ProcessFailedEventHandler,
+    ICoreWebView2Profile3, ICoreWebView2Settings3, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2SourceChangedEventHandler, ICoreWebView2WebMessageReceivedEventHandler,
+    ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_13, ICoreWebView2_15,
+    ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
@@ -35,9 +38,10 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -47,8 +51,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetParent, SetWindowPos, ShowWindow, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    SetWindowPos, ShowWindow, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
 };
 
 pub const WM_WEBVIEW_ENV_READY: u32 = WM_USER + 220;
@@ -71,7 +75,7 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions --disk-cache-size=104857600 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=512";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning --disk-cache-size=104857600 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=512";
 
 static AUTO_BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -112,7 +116,6 @@ pub struct WebTabSlot {
     pub doc_script_ids: Rc<RefCell<Vec<String>>>,
     pub doc_script_gen: Rc<RefCell<u32>>,
     pub pending_live_opts: RefCell<Option<WebOptConfig>>,
-    pub video_focus_active: Rc<RefCell<bool>>,
     pub is_suspended: Arc<AtomicBool>,
     pub suspend_pending: Arc<AtomicBool>,
     pub suspend_gen: Arc<AtomicU32>,
@@ -123,7 +126,6 @@ pub struct WebTabSlot {
     pub is_fullscreen: bool,
     pub last_title: String,
     pub error: Option<String>,
-    pub parent_hwnd: HWND,
     pub bounds: RECT,
     pub visible: bool,
     pub closed: bool,
@@ -228,27 +230,6 @@ impl WebTabSlot {
                 }
             }
         }
-    }
-
-    pub fn set_parent_window_rc(slot: &Rc<RefCell<WebTabSlot>>, parent: HWND, bounds: RECT) {
-        let host_hwnd = {
-            let mut b = slot.borrow_mut();
-            if b.closed {
-                return;
-            }
-            b.parent_hwnd = parent;
-            b.bounds = bounds;
-            b.last_applied_bounds = None;
-            b.last_applied_visible = None;
-            b.host_hwnd
-        };
-        if !host_hwnd.0.is_null() {
-            unsafe {
-                let _ = SetParent(host_hwnd, parent);
-            }
-        }
-        Self::apply_bounds_and_visibility_rc(slot);
-        Self::notify_parent_moved_rc(slot);
     }
 
     pub fn notify_parent_moved_rc(slot: &Rc<RefCell<WebTabSlot>>) {
@@ -595,18 +576,6 @@ impl WebTabSlot {
         inject_cosmetic_css(&wv, &host, opt.adblock_enabled);
     }
 
-    /// Zero-overhead browser-style pure-video PiP focus mode (drops RefCell borrow BEFORE ExecuteScript).
-    pub fn set_video_focus_mode_rc(slot: &Rc<RefCell<WebTabSlot>>, enable: bool) {
-        let wv = {
-            let b = slot.borrow();
-            *b.video_focus_active.borrow_mut() = enable;
-            b.webview.clone()
-        };
-        if let Some(wv) = wv {
-            execute_video_focus_script(&wv, enable);
-        }
-    }
-
     pub fn close_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let (ctl, host) = {
             let mut b = slot.borrow_mut();
@@ -808,7 +777,6 @@ impl SharedWebEngine {
             doc_script_ids: Rc::new(RefCell::new(Vec::new())),
             doc_script_gen: Rc::new(RefCell::new(0)),
             pending_live_opts: RefCell::new(None),
-            video_focus_active: Rc::new(RefCell::new(false)),
             is_suspended: Arc::new(AtomicBool::new(false)),
             suspend_pending: Arc::new(AtomicBool::new(false)),
             suspend_gen: Arc::new(AtomicU32::new(0)),
@@ -819,7 +787,6 @@ impl SharedWebEngine {
             is_fullscreen: false,
             last_title: String::new(),
             error: None,
-            parent_hwnd,
             bounds,
             visible,
             closed: false,
@@ -898,10 +865,11 @@ impl SharedWebEngine {
             }));
 
         // Pass Chromium optimization flags cleanly via COM `CoreWebView2EnvironmentOptions`
-        // (ZERO process-wide `std::env::set_var` pollution into spawned native child apps!)
+        // + enable OS primary account SSO so Google/Microsoft sign-in cookies share seamlessly across tabs!
         let options_impl = CoreWebView2EnvironmentOptions::default();
         unsafe {
             options_impl.set_additional_browser_arguments(SHARED_WEBVIEW_BROWSER_ARGS.to_string());
+            options_impl.set_allow_single_sign_on_using_os_primary_account(true);
         }
         let options_iface: ICoreWebView2EnvironmentOptions = options_impl.into();
 
@@ -952,7 +920,6 @@ impl SharedWebEngine {
                         b.url.clone(),
                         b.doc_script_ids.clone(),
                         b.doc_script_gen.clone(),
-                        b.video_focus_active.clone(),
                     )
                 };
                 if snap.0 {
@@ -972,7 +939,6 @@ impl SharedWebEngine {
                     let init_url = snap.2;
                     let doc_ids = snap.3;
                     let doc_gen = snap.4;
-                    let vf_active = snap.5;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -985,6 +951,17 @@ impl SharedWebEngine {
                             bottom: h,
                         });
                         if let Ok(wv) = ctl.CoreWebView2() {
+                            // Disable Edge WebView2's built-in Tracking Prevention so Google/YouTube/Meta SSO cookies
+                            // share seamlessly across ALL WebView2 tabs (RustHub's native ABPVN/uBO/EasyList handles tracking blocks!)
+                            if let Ok(wv13) = wv.cast::<ICoreWebView2_13>() {
+                                if let Ok(profile) = wv13.Profile() {
+                                    if let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() {
+                                        let _ = p3.SetPreferredTrackingPreventionLevel(
+                                            COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+                                        );
+                                    }
+                                }
+                            }
                             if let Ok(settings) = wv.Settings() {
                                 let _ = settings.SetAreDefaultContextMenusEnabled(true);
                                 let _ = settings.SetAreDevToolsEnabled(true);
@@ -1002,7 +979,7 @@ impl SharedWebEngine {
                             }
 
                             let init_host = adblock::extract_host(&init_url.to_ascii_lowercase()).to_string();
-                            let cached_host = Rc::new(RefCell::new(init_host));
+                            let cached_host = Rc::new(RefCell::new(init_host.clone()));
                             let top_nav_url = Rc::new(RefCell::new(init_url.clone()));
 
                             // 1. Layer-1 Native Rust Network AdBlock (ABPVN + uBO + EasyList + ad iframes)
@@ -1018,17 +995,16 @@ impl SharedWebEngine {
                             let cur_opt = opts_cb.borrow().clone();
                             register_document_start_script(&wv, &cur_opt, doc_ids, doc_gen);
 
-                            // 3. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged + PiP Video Focus sync
+                            // 3. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged
                             attach_cosmetic_and_source_tracker(
                                 &wv,
                                 opts_cb.clone(),
                                 cached_host.clone(),
                                 top_nav_url,
-                                vf_active,
                             );
 
                             // 4. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
-                            attach_new_window_handler(&wv, opts_cb.clone(), cached_host);
+                            attach_new_window_handler(&wv, opts_cb.clone(), cached_host.clone());
 
                             // 5. Privacy-preserving Rust SponsorBlock IPC bridge for YouTube
                             attach_sponsorblock_bridge(
@@ -1041,6 +1017,9 @@ impl SharedWebEngine {
 
                             // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
+
+                            // 7. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
+                            attach_favicon_handler(&wv, init_host, cached_host, hub);
 
                             // 7. Renderer & BrowserProcessExited crash recovery -> clean error + working Retry button
                             attach_process_failed_handler(&wv, slot_cb.clone(), slot_id, hub);
@@ -1242,7 +1221,6 @@ unsafe fn attach_cosmetic_and_source_tracker(
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
-    video_focus_active: Rc<RefCell<bool>>,
 ) {
     // Capture top-level document navigation URL so ad <iframe> subdocuments can be distinguished accurately
     let nav_start_url = top_nav_url.clone();
@@ -1269,10 +1247,9 @@ unsafe fn attach_cosmetic_and_source_tracker(
     let mut tok0 = EventRegistrationToken::default();
     let _ = wv.add_NavigationStarting(&start_handler, &mut tok0);
 
-    // Track SPA URL/host changes without polling or per-request COM IPC (also refreshes PiP Video Focus across SPA nav!)
+    // Track SPA URL/host changes without polling or per-request COM IPC
     let opts_src = opts.clone();
     let host_src = cached_host.clone();
-    let vf_src = video_focus_active.clone();
     let src_handler: ICoreWebView2SourceChangedEventHandler =
         SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
@@ -1294,10 +1271,6 @@ unsafe fn attach_cosmetic_and_source_tracker(
                     inject_cosmetic_css(&wv, &new_host, ab_enabled);
                 }
             }
-            let focus_on = *vf_src.borrow();
-            if focus_on {
-                execute_video_focus_script(&wv, true);
-            }
             Ok(())
         }));
     let mut tok1 = EventRegistrationToken::default();
@@ -1315,80 +1288,92 @@ unsafe fn attach_cosmetic_and_source_tracker(
                 *cached_host.borrow_mut() = host.clone();
             }
             inject_cosmetic_css(&wv, &host, enabled);
-            let focus_on = *video_focus_active.borrow();
-            if focus_on {
-                execute_video_focus_script(&wv, true);
-            }
             Ok(())
         }));
     let mut tok2 = EventRegistrationToken::default();
     let _ = wv.add_NavigationCompleted(&nav_handler, &mut tok2);
 }
 
-fn execute_video_focus_script(wv: &ICoreWebView2, enable: bool) {
-    let js = if enable {
-        r#"(function(){
-            window.__RH_PIP_FOCUS = true;
-            function clearPipFocusStyles(){
-                var st = document.getElementById('__rusthub_pip_css');
-                if(st) st.remove();
-                document.querySelectorAll('.__rh_pip_host').forEach(function(e){e.classList.remove('__rh_pip_host');});
-                document.querySelectorAll('.__rh_pip_vid').forEach(function(e){e.classList.remove('__rh_pip_vid');});
-                document.querySelectorAll('.__rh_pip_anc').forEach(function(e){e.classList.remove('__rh_pip_anc');});
-            }
-            function applyPipFocus(){
-                if(!window.__RH_PIP_FOCUS) return;
-                // Find active video/player FIRST — never blank out or scroll-lock non-video pages (Home/Search)!
-                var target = null, isHost = false;
-                var isShorts = location.pathname.indexOf('/shorts/') === 0;
-                var ytPlayer = isShorts ? document.getElementById('shorts-player') : document.getElementById('movie_player');
-                var ytVid = ytPlayer ? ytPlayer.querySelector('video') : null;
-                if(ytPlayer && ytVid && (ytPlayer.offsetWidth > 0 || ytVid.offsetWidth > 0)){
-                    target = ytPlayer;
-                    isHost = true;
-                } else {
-                    var vids = Array.from(document.querySelectorAll('video')).filter(function(v){return v.offsetWidth>0 && v.offsetHeight>0;});
-                    vids.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});
-                    if(vids.length) target = vids[0];
-                }
-                if(!target){
-                    clearPipFocusStyles();
-                    return;
-                }
-                var st = document.getElementById('__rusthub_pip_css');
-                if(!st){ st = document.createElement('style'); st.id='__rusthub_pip_css'; (document.head||document.documentElement).appendChild(st); }
-                st.textContent = 'html,body{overflow:hidden!important;background:#000!important;} #masthead-container,ytd-masthead,tp-yt-app-drawer,#secondary,#below{display:none!important;} .__rh_pip_anc{transform:none!important;contain:none!important;overflow:visible!important;z-index:auto!important;filter:none!important;clip-path:none!important;} .__rh_pip_host{position:fixed!important;inset:0!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;background:#000!important;z-index:2147483600!important;margin:0!important;padding:0!important;} .__rh_pip_host video{width:100%!important;height:100%!important;left:0!important;top:0!important;object-fit:contain!important;} .__rh_pip_vid{position:fixed!important;inset:0!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;object-fit:contain!important;background:#000!important;z-index:2147483500!important;margin:0!important;padding:0!important;}';
-                document.querySelectorAll('.__rh_pip_host').forEach(function(e){e.classList.remove('__rh_pip_host');});
-                document.querySelectorAll('.__rh_pip_vid').forEach(function(e){e.classList.remove('__rh_pip_vid');});
-                document.querySelectorAll('.__rh_pip_anc').forEach(function(e){e.classList.remove('__rh_pip_anc');});
-                var p = target.parentElement;
-                while(p && p !== document.body && p !== document.documentElement){
-                    p.classList.add('__rh_pip_anc');
-                    p = p.parentElement;
-                }
-                target.classList.add(isHost ? '__rh_pip_host' : '__rh_pip_vid');
-                window.dispatchEvent(new Event('resize'));
-            }
-            window.__rhApplyPipFocus = applyPipFocus;
-            applyPipFocus();
-            setTimeout(applyPipFocus, 450);
-        })();"#
-    } else {
-        r#"(function(){
-            window.__RH_PIP_FOCUS = false;
-            window.__rhApplyPipFocus = null;
-            var st = document.getElementById('__rusthub_pip_css');
-            if(st) st.remove();
-            document.querySelectorAll('.__rh_pip_host').forEach(function(e){e.classList.remove('__rh_pip_host');});
-            document.querySelectorAll('.__rh_pip_vid').forEach(function(e){e.classList.remove('__rh_pip_vid');});
-            document.querySelectorAll('.__rh_pip_anc').forEach(function(e){e.classList.remove('__rh_pip_anc');});
-            window.dispatchEvent(new Event('resize'));
-        })();"#
+unsafe fn attach_favicon_handler(
+    wv: &ICoreWebView2,
+    init_host: String,
+    cached_host: Rc<RefCell<String>>,
+    hub_hwnd: HWND,
+) {
+    let Ok(wv15) = wv.cast::<ICoreWebView2_15>() else {
+        return;
     };
-    let wjs = to_wide(js);
-    unsafe {
-        let _ = wv.ExecuteScript(PCWSTR(wjs.as_ptr()), None);
+    let handler: ICoreWebView2FaviconChangedEventHandler =
+        FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv_cb) = sender else {
+                return Ok(());
+            };
+            let Ok(wv15_cb) = wv_cb.cast::<ICoreWebView2_15>() else {
+                return Ok(());
+            };
+            let cur_host = cached_host.borrow().clone();
+            let orig_host = init_host.clone();
+            let get_cb = GetFaviconCompletedHandler::create(Box::new(move |hr, stream_opt| {
+                if hr.is_err() {
+                    return Ok(());
+                }
+                let Some(stream) = stream_opt else {
+                    return Ok(());
+                };
+                let mut bytes = Vec::with_capacity(8192);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let mut read = 0u32;
+                    let r = stream.Read(
+                        chunk.as_mut_ptr() as *mut std::ffi::c_void,
+                        chunk.len() as u32,
+                        Some(&mut read),
+                    );
+                    if r.is_err() || read == 0 {
+                        break;
+                    }
+                    let n = (read as usize).min(chunk.len());
+                    if bytes.len() + n > 524_288 {
+                        bytes.clear();
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                if favicon::is_valid_wic_image(&bytes) {
+                    if !cur_host.is_empty() {
+                        favicon::save_favicon_bytes(&cur_host, &bytes, hub_hwnd);
+                    }
+                    // Only mirror favicon to initial host when navigating within the same site (e.g. m.youtube.com -> www.youtube.com),
+                    // NEVER overwrite a site's logo with accounts.google.com during OAuth login!
+                    if !orig_host.is_empty()
+                        && orig_host != cur_host
+                        && same_site_root(&orig_host, &cur_host)
+                    {
+                        favicon::save_favicon_bytes(&orig_host, &bytes, hub_hwnd);
+                    }
+                }
+                Ok(())
+            }));
+            let _ = wv15_cb.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &get_cb);
+            Ok(())
+        }));
+    let mut tok = EventRegistrationToken::default();
+    let _ = wv15.add_FaviconChanged(&handler, &mut tok);
+}
+
+fn same_site_root(a: &str, b: &str) -> bool {
+    fn root2(h: &str) -> &str {
+        let mut dots = h.rmatch_indices('.');
+        let _ = dots.next();
+        if let Some((idx, _)) = dots.next() {
+            &h[idx + 1..]
+        } else {
+            h
+        }
     }
+    let ra = root2(a);
+    let rb = root2(b);
+    !ra.is_empty() && ra.eq_ignore_ascii_case(rb)
 }
 
 unsafe fn attach_fullscreen_handler(
@@ -1501,10 +1486,19 @@ unsafe fn attach_new_window_handler(
             let lower = uri.to_ascii_lowercase();
             let allow_native_popup = lower.is_empty()
                 || lower.starts_with("about:blank")
-                || lower.contains("accounts.google.com")
+                || lower.contains("accounts.google.")
+                || lower.contains("accounts.youtube.com")
+                || lower.contains("oauth2.googleapis.com")
+                || lower.contains("myaccount.google.com")
+                || lower.contains("/o/oauth2")
+                || lower.contains("/gsi/")
                 || lower.contains("appleid.apple.com")
                 || lower.contains("login.live.com")
                 || lower.contains("login.microsoftonline.com")
+                || lower.contains("github.com/login")
+                || lower.contains("facebook.com/login")
+                || lower.contains("messenger.com/login")
+                || lower.contains("instagram.com/accounts/login")
                 || lower.contains("/dialog/oauth")
                 || lower.contains("/oauth/")
                 || lower.contains("/groupcall")
@@ -2052,8 +2046,8 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           }});
         }}
 
-        window.addEventListener('yt-navigate-finish', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); if (window.__RH_PIP_FOCUS && window.__rhApplyPipFocus) window.__rhApplyPipFocus(); }}, 150); }});
-        window.addEventListener('yt-page-data-updated', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); if (window.__RH_PIP_FOCUS && window.__rhApplyPipFocus) window.__rhApplyPipFocus(); }}, 150); }});
+        window.addEventListener('yt-navigate-finish', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
+        window.addEventListener('yt-page-data-updated', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
         window.addEventListener('popstate', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
         setTimeout(function(){{ requestForCurrentVideo(false); }}, 350);
       }})();

@@ -1,6 +1,5 @@
 use crate::audio::{self, AudioState};
 use crate::config::{HubAppEntry, HubConfig};
-use crate::pip::PipHostWindow;
 use crate::sys::{
     can_control_process, get_process_image_path, get_process_tree_working_set_bytes,
     get_window_class, get_window_exstyle, get_window_pid, get_window_style, get_window_title,
@@ -26,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetParent, GetWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE, WM_USER,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, WM_CLOSE, WM_USER,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW,
     WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP,
@@ -100,10 +99,6 @@ pub struct TabInstance {
     // Shared WebView2 slot (Some when app.is_web_app())
     pub web_slot: Option<Rc<RefCell<WebTabSlot>>>,
 
-    // Picture-in-Picture floating host
-    pub pip: Option<PipHostWindow>,
-    pub pip_crop_mode: bool,
-
     // Per-tab nested Job Object for 0% overhead OS-kernel background CPU cap & crash-safe kill-on-close
     tab_cpu_job: Option<TabCpuCapJob>,
     cap_bg_cpu_enabled: bool,
@@ -145,8 +140,6 @@ impl TabInstance {
             launch_gen: Arc::new(AtomicU32::new(0)),
             eff_gen: Arc::new(AtomicU32::new(0)),
             web_slot: None,
-            pip: None,
-            pip_crop_mode: false,
             tab_cpu_job: None,
             cap_bg_cpu_enabled: true,
             close_children_on_quit: true,
@@ -169,10 +162,6 @@ impl TabInstance {
         self.app.is_web_app()
     }
 
-    pub fn is_in_pip(&self) -> bool {
-        self.pip.is_some()
-    }
-
     pub fn is_child_alive(&self) -> bool {
         if self.is_web() {
             return self.web_slot.is_some();
@@ -182,7 +171,7 @@ impl TabInstance {
 
     pub fn set_cap_bg_cpu_enabled(&mut self, enabled: bool) {
         self.cap_bg_cpu_enabled = enabled;
-        self.apply_efficiency_for_state(!self.is_active && !self.is_in_pip());
+        self.apply_efficiency_for_state(!self.is_active);
     }
 
     pub fn set_active(&mut self, active: bool) {
@@ -196,9 +185,7 @@ impl TabInstance {
             self.apply_efficiency_for_state(false);
         } else {
             self.inactive_since = Some(Instant::now());
-            if !self.is_in_pip() {
-                self.apply_efficiency_for_state(true);
-            }
+            self.apply_efficiency_for_state(true);
         }
     }
 
@@ -605,160 +592,8 @@ impl TabInstance {
         });
     }
 
-    pub fn toggle_pip_crop(
-        &mut self,
-        content_client_rect: RECT,
-        content_screen_rect: RECT,
-    ) {
-        if !self.is_in_pip() {
-            return;
-        }
-        self.pip_crop_mode = !self.pip_crop_mode;
-        if self.is_web() {
-            if let Some(ref slot) = self.web_slot {
-                WebTabSlot::set_video_focus_mode_rc(slot, self.pip_crop_mode);
-            }
-        } else if self.is_child_alive() {
-            self.last_crop_w = 0;
-            self.last_crop_h = 0;
-            self.last_synced_x = i32::MIN;
-            self.last_synced_y = i32::MIN;
-            self.last_synced_w = 0;
-            self.last_synced_h = 0;
-            if !self.pip_crop_mode && self.app.top_crop_px <= 0 {
-                unsafe {
-                    let _ = SetWindowRgn(
-                        self.child_hwnd,
-                        windows::Win32::Graphics::Gdi::HRGN::default(),
-                        true,
-                    );
-                }
-            }
-            self.sync_bounds_only(content_client_rect, content_screen_rect);
-        }
-        if let Some(ref pip) = self.pip {
-            pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
-        }
-    }
-
-    pub fn enter_pip(
-        &mut self,
-        hub_hwnd: HWND,
-        content_client_rect: RECT,
-        content_screen_rect: RECT,
-        hub_visible: bool,
-    ) -> bool {
-        if self.state != TabState::Embedded || !self.is_child_alive() || self.is_in_pip() {
-            return false;
-        }
-        self.wake_now();
-        self.apply_efficiency_for_state(false);
-        let title = if self.live_title.is_empty() {
-            &self.app.name
-        } else {
-            &self.live_title
-        };
-        let exe = self.app.resolved_executable_path();
-        let Some(pip_win) = PipHostWindow::create(hub_hwnd, &self.app.id, title, &exe, self.is_audio_muted) else {
-            return false;
-        };
-        let pip_hwnd = pip_win.hwnd();
-        if self.is_web() {
-            let vrect = pip_win.video_client_rect();
-            pip_win.show();
-            if let Some(ref slot) = self.web_slot {
-                slot.borrow_mut().visible = true;
-                WebTabSlot::set_parent_window_rc(slot, pip_hwnd, vrect);
-            }
-            self.pip = Some(pip_win);
-            return true;
-        }
-
-        set_window_long(self.child_hwnd, GWLP_HWNDPARENT, pip_hwnd.0 as isize);
-        pip_win.show();
-        self.pip = Some(pip_win);
-        self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
-        // Promote owned native child into TOPMOST band so it sits crisply in front of the TOPMOST PiP host
-        unsafe {
-            let _ = SetWindowPos(
-                self.child_hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-        true
-    }
-
-    pub fn exit_pip(
-        &mut self,
-        content_client_rect: RECT,
-        content_screen_rect: RECT,
-        hub_visible: bool,
-    ) {
-        let Some(old_pip) = self.pip.take() else {
-            return;
-        };
-        if self.pip_crop_mode {
-            self.pip_crop_mode = false;
-            if self.is_web() {
-                if let Some(ref slot) = self.web_slot {
-                    WebTabSlot::set_video_focus_mode_rc(slot, false);
-                }
-            } else if self.is_child_alive() {
-                self.last_crop_w = 0;
-                self.last_crop_h = 0;
-                unsafe {
-                    let _ = SetWindowRgn(
-                        self.child_hwnd,
-                        windows::Win32::Graphics::Gdi::HRGN::default(),
-                        true,
-                    );
-                }
-            }
-        }
-        if self.is_web() {
-            if let Some(ref slot) = self.web_slot {
-                let was_fs = {
-                    let mut b = slot.borrow_mut();
-                    let fs = b.is_fullscreen;
-                    b.is_fullscreen = false;
-                    fs
-                };
-                // Always exit DOM HTML5 fullscreen before reparenting back into the normal Hub tab!
-                if was_fs {
-                    WebTabSlot::exit_dom_fullscreen_rc(slot);
-                }
-                WebTabSlot::set_parent_window_rc(slot, self.owner_hwnd, content_client_rect);
-            }
-            old_pip.destroy();
-            self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
-            return;
-        }
-        if self.is_child_alive() && !self.owner_hwnd.0.is_null() {
-            set_window_long(self.child_hwnd, GWLP_HWNDPARENT, self.owner_hwnd.0 as isize);
-            // Explicitly clear WS_EX_TOPMOST acquired while owned by TopMost PiP window!
-            unsafe {
-                let _ = SetWindowPos(
-                    self.child_hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-        old_pip.destroy();
-        self.sync_visibility_and_bounds(content_client_rect, content_screen_rect, hub_visible);
-    }
-
     pub fn sleep_now(&mut self) -> bool {
-        if self.state != TabState::Embedded || self.is_sleeping || self.is_active || self.is_in_pip() {
+        if self.state != TabState::Embedded || self.is_sleeping || self.is_active {
             return false;
         }
         if self.is_web() {
@@ -859,9 +694,6 @@ impl TabInstance {
         };
         if ok {
             self.is_audio_muted = mute;
-            if let Some(ref pip) = self.pip {
-                pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
-            }
         }
         ok
     }
@@ -888,9 +720,6 @@ impl TabInstance {
                 };
                 if !last_title.is_empty() && last_title != self.live_title {
                     self.live_title = last_title;
-                    if let Some(ref pip) = self.pip {
-                        pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
-                    }
                     changed = true;
                 }
                 (p, m)
@@ -914,19 +743,15 @@ impl TabInstance {
         if playing != self.has_active_audio || muted != self.is_audio_muted {
             self.has_active_audio = playing;
             self.is_audio_muted = muted;
-            if !self.is_active && !self.is_in_pip() {
+            if !self.is_active {
                 self.apply_efficiency_for_state(true);
-            }
-            if let Some(ref pip) = self.pip {
-                pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
             }
             changed = true;
         }
 
-        // Smart per-app auto-sleep for inactive non-PiP tabs (paused while modal dialogs are open to prevent EnableWindow deadlocks!)
+        // Smart per-app auto-sleep for inactive tabs (paused while modal dialogs are open to prevent EnableWindow deadlocks!)
         if allow_auto_sleep
             && !self.is_active
-            && !self.is_in_pip()
             && self.app.sleep_after_minutes > 0
             && !self.app.sleep_policy.eq_ignore_ascii_case("Never")
         {
@@ -949,8 +774,8 @@ impl TabInstance {
         hub_visible: bool,
     ) {
         if self.is_web() {
-            // Ensure active visible or PiP WebView2 tabs wake cleanly before computing visibility
-            if (self.is_active && hub_visible) || self.is_in_pip() {
+            // Ensure active visible WebView2 tabs wake cleanly before computing visibility
+            if self.is_active && hub_visible {
                 self.wake_now();
             }
             let mut newly_embedded = false;
@@ -973,21 +798,13 @@ impl TabInstance {
                             self.state = TabState::Embedded;
                             self.status_message.clear();
                         }
-                        if let Some(ref pip) = self.pip {
-                            b.visible = true;
-                            let pr = pip.video_client_rect();
-                            if (pr.right - pr.left) > 16 && (pr.bottom - pr.top) > 16 {
-                                b.bounds = pr;
-                            }
-                        } else {
-                            b.visible = self.is_active && hub_visible && !self.is_sleeping;
-                            // Never shrink WebView2 bounds to 1x1 when Hub is minimized (prevents full DOM reflow & tile discard!)
-                            if hub_visible
-                                && (content_client_rect.right - content_client_rect.left) > 16
-                                && (content_client_rect.bottom - content_client_rect.top) > 16
-                            {
-                                b.bounds = content_client_rect;
-                            }
+                        b.visible = self.is_active && hub_visible && !self.is_sleeping;
+                        // Never shrink WebView2 bounds to 1x1 when Hub is minimized (prevents full DOM reflow & tile discard!)
+                        if hub_visible
+                            && (content_client_rect.right - content_client_rect.left) > 16
+                            && (content_client_rect.bottom - content_client_rect.top) > 16
+                        {
+                            b.bounds = content_client_rect;
                         }
                     }
                 }
@@ -997,7 +814,7 @@ impl TabInstance {
                 }
                 WebTabSlot::notify_parent_moved_rc(&slot);
             }
-            if newly_embedded && !self.is_active && !self.is_in_pip() {
+            if newly_embedded && !self.is_active {
                 self.apply_efficiency_for_state(true);
             }
             return;
@@ -1006,11 +823,7 @@ impl TabInstance {
         if self.state != TabState::Embedded || !self.is_child_alive() {
             return;
         }
-        let should_show = if self.is_in_pip() {
-            true
-        } else {
-            self.is_active && hub_visible
-        };
+        let should_show = self.is_active && hub_visible;
 
         if should_show {
             self.wake_now();
@@ -1034,14 +847,7 @@ impl TabInstance {
     pub fn sync_bounds_pre_commit(&mut self, content_client_rect: RECT, content_screen_rect: RECT) {
         if self.is_web() {
             if let Some(slot) = self.web_slot.clone() {
-                {
-                    let mut b = slot.borrow_mut();
-                    b.bounds = if let Some(ref pip) = self.pip {
-                        pip.video_client_rect()
-                    } else {
-                        content_client_rect
-                    };
-                }
+                slot.borrow_mut().bounds = content_client_rect;
                 WebTabSlot::apply_bounds_and_visibility_rc(&slot);
             }
             return;
@@ -1052,14 +858,7 @@ impl TabInstance {
     pub fn sync_bounds_only(&mut self, content_client_rect: RECT, content_screen_rect: RECT) {
         if self.is_web() {
             if let Some(slot) = self.web_slot.clone() {
-                {
-                    let mut b = slot.borrow_mut();
-                    b.bounds = if let Some(ref pip) = self.pip {
-                        pip.video_client_rect()
-                    } else {
-                        content_client_rect
-                    };
-                }
+                slot.borrow_mut().bounds = content_client_rect;
                 WebTabSlot::apply_bounds_and_visibility_rc(&slot);
                 WebTabSlot::notify_parent_moved_rc(&slot);
             }
@@ -1072,18 +871,11 @@ impl TabInstance {
         if dip <= 0 {
             return 0;
         }
-        let ref_hwnd = self
-            .pip
-            .as_ref()
-            .map(|p| p.hwnd())
-            .filter(|h| !h.0.is_null())
-            .unwrap_or_else(|| {
-                if self.is_child_alive() {
-                    self.child_hwnd
-                } else {
-                    self.owner_hwnd
-                }
-            });
+        let ref_hwnd = if self.is_child_alive() {
+            self.child_hwnd
+        } else {
+            self.owner_hwnd
+        };
         let scale = if !ref_hwnd.0.is_null() {
             window_dpi_scale(ref_hwnd)
         } else {
@@ -1093,18 +885,6 @@ impl TabInstance {
     }
 
     fn compute_target_screen_rect(&self, content_screen_rect: RECT) -> RECT {
-        if let Some(ref pip) = self.pip {
-            let mut r = pip.video_screen_rect();
-            if self.pip_crop_mode && !self.is_web() {
-                let crop_dip = if self.app.top_crop_px > 0 {
-                    self.app.top_crop_px
-                } else {
-                    52
-                };
-                r.top -= self.scaled_crop_px(crop_dip);
-            }
-            return r;
-        }
         let crop = self.scaled_crop_px(self.app.top_crop_px.max(0));
         RECT {
             left: content_screen_rect.left,
@@ -1115,20 +895,7 @@ impl TabInstance {
     }
 
     fn apply_top_crop_region(&mut self, w: i32, h: i32) {
-        let crop_dip = if self.is_in_pip() {
-            if self.pip_crop_mode && !self.is_web() {
-                if self.app.top_crop_px > 0 {
-                    self.app.top_crop_px
-                } else {
-                    52
-                }
-            } else {
-                0
-            }
-        } else {
-            self.app.top_crop_px.max(0)
-        };
-        let crop = self.scaled_crop_px(crop_dip);
+        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0));
         if !self.is_child_alive() {
             return;
         }
@@ -1200,10 +967,7 @@ impl TabInstance {
     }
 
     pub fn focus_child(&mut self, hub_visible: bool) {
-        if !self.is_active && !self.is_in_pip() {
-            return;
-        }
-        if !hub_visible && !self.is_in_pip() {
+        if !self.is_active || !hub_visible {
             return;
         }
         self.wake_now();
@@ -1222,30 +986,6 @@ impl TabInstance {
 
     pub fn detach(&mut self, show_window: bool) {
         if self.is_web() {
-            self.launch_gen.fetch_add(1, Ordering::SeqCst);
-            // WebView2 tabs cannot detach to standalone OS windows; if in PiP, safely reparent host_hwnd
-            // back to owner_hwnd FIRST before destroying pip_hwnd so host_hwnd is NEVER destroyed!
-            if let Some(old_pip) = self.pip.take() {
-                if self.pip_crop_mode {
-                    self.pip_crop_mode = false;
-                    if let Some(ref slot) = self.web_slot {
-                        WebTabSlot::set_video_focus_mode_rc(slot, false);
-                    }
-                }
-                if let Some(ref slot) = self.web_slot {
-                    let (was_fs, bounds) = {
-                        let mut b = slot.borrow_mut();
-                        let fs = b.is_fullscreen;
-                        b.is_fullscreen = false;
-                        (fs, b.bounds)
-                    };
-                    if was_fs {
-                        WebTabSlot::exit_dom_fullscreen_rc(slot);
-                    }
-                    WebTabSlot::set_parent_window_rc(slot, self.owner_hwnd, bounds);
-                }
-                old_pip.destroy();
-            }
             return;
         }
         // Only embedded live native windows can be detached (never mark Idle/Error/Launching tabs as Detached!)
@@ -1255,10 +995,6 @@ impl TabInstance {
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
         // Cancel any in-flight background EcoQoS worker BEFORE restoring NORMAL priority!
         self.eff_gen.fetch_add(1, Ordering::SeqCst);
-        if let Some(pip) = self.pip.take() {
-            pip.destroy();
-        }
-        self.pip_crop_mode = false;
         // Drop per-tab Job Object -> Drop cleanly clears CPU cap AND KILL_ON_JOB_CLOSE so detached app survives exit!
         self.tab_cpu_job = None;
         self.wake_now();
@@ -1343,26 +1079,17 @@ impl TabInstance {
     pub fn close_child(&mut self, immediate_kill: bool) {
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
         if self.is_web() {
-            // Close WebView2 controller & host_hwnd BEFORE destroying parent pip_hwnd!
             if let Some(slot) = self.web_slot.take() {
                 WebTabSlot::close_rc(&slot);
             }
-            if let Some(pip) = self.pip.take() {
-                pip.destroy();
-            }
-            self.pip_crop_mode = false;
             self.state = TabState::Idle;
             self.is_sleeping = false;
             self.has_active_audio = false;
             self.is_audio_muted = false;
             return;
         }
-        if let Some(pip) = self.pip.take() {
-            pip.destroy();
-        }
         // If the user explicitly detached this window to standalone mode, NEVER kill it when closing the tab or quitting!
         if self.state == TabState::Detached {
-            self.pip_crop_mode = false;
             self.tab_cpu_job = None;
             self.child_hwnd = HWND::default();
             self.child_pid = 0;
@@ -1375,7 +1102,6 @@ impl TabInstance {
             return;
         }
 
-        self.pip_crop_mode = false;
         self.tab_cpu_job = None;
 
         let was_sleeping = self.is_sleeping;
@@ -1460,14 +1186,10 @@ impl TabInstance {
             self.close_child(true);
             return None;
         }
-        if let Some(pip) = self.pip.take() {
-            pip.destroy();
-        }
         if self.state == TabState::Detached {
             self.clear_native_runtime_state();
             return None;
         }
-        self.pip_crop_mode = false;
         self.tab_cpu_job = None;
 
         let was_sleeping = self.is_sleeping;
@@ -1521,9 +1243,6 @@ impl TabInstance {
 
     fn clear_native_runtime_state(&mut self) {
         self.eff_gen.fetch_add(1, Ordering::SeqCst);
-        if let Some(pip) = self.pip.take() {
-            pip.destroy();
-        }
         if self.child_pid != 0 {
             set_process_tree_background_efficiency_filtered(
                 self.child_pid,
@@ -1542,7 +1261,6 @@ impl TabInstance {
         self.is_audio_muted = false;
         self.has_saved_styles = false;
         self.has_crop_rgn = false;
-        self.pip_crop_mode = false;
         self.last_crop_w = 0;
         self.last_crop_h = 0;
         self.last_crop_px = 0;
@@ -1554,12 +1272,7 @@ impl TabInstance {
         self.live_title = self.app.name.clone();
     }
 
-    pub fn poll_health(
-        &mut self,
-        content_client_rect: RECT,
-        content_screen_rect: RECT,
-        hub_visible: bool,
-    ) -> bool {
+    pub fn poll_health(&mut self, content_screen_rect: RECT, hub_visible: bool) -> bool {
         if self.is_web() {
             if let Some(slot) = self.web_slot.clone() {
                 let mut need_hide = false;
@@ -1603,17 +1316,9 @@ impl TabInstance {
             return true;
         }
 
-        let expected_owner = self
-            .pip
-            .as_ref()
-            .map(|p| p.hwnd())
-            .unwrap_or(self.owner_hwnd);
-        if !expected_owner.0.is_null() {
+        if !self.owner_hwnd.0.is_null() {
             let cur_owner = unsafe { GetWindow(self.child_hwnd, GW_OWNER) }.ok();
-            if cur_owner != Some(expected_owner) {
-                if self.is_in_pip() {
-                    self.exit_pip(content_client_rect, content_screen_rect, hub_visible);
-                }
+            if cur_owner != Some(self.owner_hwnd) {
                 if self.is_child_alive() {
                     // Restore normal caption/taskbar styles cleanly instead of stranding a borderless WS_EX_TOOLWINDOW!
                     self.detach(true);
@@ -1624,7 +1329,7 @@ impl TabInstance {
             }
         }
 
-        if (self.is_in_pip() || (self.is_active && hub_visible)) && !self.is_sleeping {
+        if self.is_active && hub_visible && !self.is_sleeping {
             let mut cur = RECT::default();
             if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
                 let target = self.compute_target_screen_rect(content_screen_rect);
@@ -1640,9 +1345,6 @@ impl TabInstance {
             let title = get_window_title(self.child_hwnd);
             if !title.is_empty() && title != self.live_title {
                 self.live_title = title;
-                if let Some(ref pip) = self.pip {
-                    pip.update_meta(&self.live_title, self.is_audio_muted, self.pip_crop_mode);
-                }
                 return true;
             }
         }

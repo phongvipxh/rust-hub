@@ -2,7 +2,7 @@
 name = "rust-hub"
 version = "6.0.0"
 edition = "2021"
-description = "Ultra-light native Rust application hub with Direct2D GPU UI, Win32 owned docking, EcoQoS, WASAPI audio control, PiP, and shared WebView2 engine."
+description = "Ultra-light native Rust application hub with Direct2D GPU UI, Win32 owned docking, EcoQoS, WASAPI audio control, and shared WebView2 engine."
 
 [[bin]]
 name = "RustHub"

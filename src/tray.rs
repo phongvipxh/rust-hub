@@ -6,13 +6,16 @@ use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WM_USER,
+    GetSystemMetrics, LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON,
+    ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_NULL, WM_USER,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_USER + 150;
@@ -28,24 +31,30 @@ pub const CMD_TRAY_EXIT: u32 = 4012;
 
 pub struct TrayHost {
     hwnd: HWND,
-    icon: HICON,
+    icon_small: HICON,
+    icon_big: HICON,
     added: bool,
 }
 
 impl TrayHost {
     pub fn new(hwnd: HWND) -> Self {
-        let icon = create_hub_hicon(32);
+        let (icon_big, icon_small) = load_hub_icons();
         let mut s = Self {
             hwnd,
-            icon,
+            icon_small,
+            icon_big,
             added: false,
         };
         s.add();
         s
     }
 
-    pub fn icon(&self) -> HICON {
-        self.icon
+    pub fn icon_small(&self) -> HICON {
+        self.icon_small
+    }
+
+    pub fn icon_big(&self) -> HICON {
+        self.icon_big
     }
 
     pub fn readd(&mut self) {
@@ -60,7 +69,7 @@ impl TrayHost {
             nid.uID = TRAY_UID;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = self.icon;
+            nid.hIcon = self.icon_small;
             let tip = to_wide("RustHub");
             let n = tip.len().min(nid.szTip.len());
             nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -149,8 +158,11 @@ impl Drop for TrayHost {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 self.added = false;
             }
-            if !self.icon.0.is_null() {
-                let _ = DestroyIcon(self.icon);
+            if !self.icon_small.0.is_null() {
+                let _ = DestroyIcon(self.icon_small);
+            }
+            if !self.icon_big.0.is_null() {
+                let _ = DestroyIcon(self.icon_big);
             }
         }
     }
@@ -161,7 +173,32 @@ unsafe fn append_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: 
     let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
 }
 
-/// Procedurally generates the clean 32x32 monochrome geometric RustHub app/tray HICON (zero .ico file dependency).
+/// Loads embedded multi-res RustHub `.ico` resource (ID=1 from build.rs) at exact Windows DPI sizes,
+/// with procedural fallback if ever run without embedded resources (e.g. unit test binaries).
+pub fn load_hub_icons() -> (HICON, HICON) {
+    unsafe {
+        let cx_big = GetSystemMetrics(SM_CXICON).max(32);
+        let cy_big = GetSystemMetrics(SM_CYICON).max(32);
+        let cx_sm = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy_sm = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) {
+            let big = LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR)
+                .ok()
+                .map(|h| HICON(h.0))
+                .filter(|h| !h.0.is_null())
+                .unwrap_or_else(|| create_hub_hicon(cx_big));
+            let small = LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, cx_sm, cy_sm, LR_DEFAULTCOLOR)
+                .ok()
+                .map(|h| HICON(h.0))
+                .filter(|h| !h.0.is_null())
+                .unwrap_or_else(|| create_hub_hicon(cx_sm));
+            return (big, small);
+        }
+        (create_hub_hicon(cx_big), create_hub_hicon(cx_sm))
+    }
+}
+
+/// Fallback procedural RustHub emblem matching build.rs's dark squircle + Rust-ember accent tile.
 pub fn create_hub_hicon(size: i32) -> HICON {
     unsafe {
         let mut bi: BITMAPINFO = zeroed();
@@ -185,37 +222,37 @@ pub fn create_hub_hicon(size: i32) -> HICON {
                 for x in 0..size {
                     let fx = x as f32 + 0.5;
                     let fy = y as f32 + 0.5;
-                    // Rounded dark square background
-                    let rad = s * 0.22;
-                    let dx = (fx - s * 0.5).abs() - (s * 0.5 - rad - 1.0);
-                    let dy = (fy - s * 0.5).abs() - (s * 0.5 - rad - 1.0);
+                    let rad = s * 0.21;
+                    let dx = (fx - s * 0.5).abs() - (s * 0.46 - rad);
+                    let dy = (fy - s * 0.5).abs() - (s * 0.46 - rad);
                     let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
                     if dist > 0.5 {
                         pixels[(y * size + x) as usize] = 0x0000_0000;
                         continue;
                     }
-                    let mut col = 0xFF18_181B_u32; // #18181B
+                    let mut col = 0xFF18_1A22_u32;
                     if dist > -1.3 {
-                        col = 0xFF3E_3E48; // hairline border
+                        col = 0xFF42_4656;
                     }
-                    // 2x2 hub grid squares
-                    let p0 = s * 0.22;
-                    let q = s * 0.24;
-                    let gap = s * 0.08;
+                    let p0 = s * 0.21;
+                    let q = s * 0.26;
+                    let gap = s * 0.06;
                     let p1 = p0 + q + gap;
                     let in_tl = fx >= p0 && fx <= p0 + q && fy >= p0 && fy <= p0 + q;
                     let in_tr = fx >= p1 && fx <= p1 + q && fy >= p0 && fy <= p0 + q;
                     let in_bl = fx >= p0 && fx <= p0 + q && fy >= p1 && fy <= p1 + q;
                     let in_br = fx >= p1 && fx <= p1 + q && fy >= p1 && fy <= p1 + q;
-                    if in_tl || in_tr || in_bl {
-                        col = 0xFFF2_F2F4;
+                    if in_tl || in_bl {
+                        col = 0xFFF2_F2F5;
+                    } else if in_tr {
+                        col = 0xFFF9_7316; // Rust Ember #F97316 (BGRA in memory: 0xAARRGGBB on LE u32)
                     } else if in_br {
                         let edge = fx < p1 + 1.8
                             || fx > p1 + q - 1.8
                             || fy < p1 + 1.8
                             || fy > p1 + q - 1.8;
                         if edge {
-                            col = 0xFF9C_9CA6;
+                            col = 0xFFA8_ADB8;
                         }
                     }
                     pixels[(y * size + x) as usize] = col;

@@ -1,0 +1,297 @@
+use crate::sys::to_wide;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+
+pub const WM_FAVICON_READY: u32 = WM_USER + 226;
+
+static FAVICON_GEN: AtomicU32 = AtomicU32::new(1);
+static REQUESTED_HOSTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_FETCHES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn cache_generation() -> u32 {
+    FAVICON_GEN.load(Ordering::Relaxed)
+}
+
+pub fn cache_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("RustHub").join("favicons")
+}
+
+pub fn host_from_url(url: &str) -> String {
+    let mut s = url.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    let end = s
+        .find(|c| c == '/' || c == '?' || c == '#' || c == ':')
+        .unwrap_or(s.len());
+    s[..end].trim_matches('.').to_string()
+}
+
+fn sanitize_host_filename(host: &str) -> String {
+    let mut out = String::with_capacity(host.len());
+    for c in host.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "site".into()
+    } else {
+        out
+    }
+}
+
+pub fn cached_icon_path_for_host(host: &str) -> Option<PathBuf> {
+    if host.is_empty() {
+        return None;
+    }
+    let p = cache_dir().join(format!("{}.icon", sanitize_host_filename(host)));
+    if fs::metadata(&p).map(|m| m.len() >= 16).unwrap_or(false) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Validates image magic bytes supported natively by Windows WIC (PNG, ICO, JPEG, GIF, BMP)
+/// so HTML 404 / redirect pages are never saved into the favicon cache.
+pub fn is_valid_wic_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || bytes.len() > 1_048_576 {
+        return false;
+    }
+    // PNG
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return true;
+    }
+    // ICO (0, 0, 1, 0)
+    if bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0 {
+        return true;
+    }
+    // JPEG
+    if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return true;
+    }
+    // GIF
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    // BMP
+    if bytes.starts_with(b"BM") {
+        return true;
+    }
+    false
+}
+
+/// Atomically persists a validated favicon image for `host` and wakes the UI thread to repaint.
+pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
+    let clean_host = host.trim().to_ascii_lowercase();
+    if clean_host.is_empty() || !is_valid_wic_image(bytes) {
+        return false;
+    }
+    let dir = cache_dir();
+    let _ = fs::create_dir_all(&dir);
+    let final_path = dir.join(format!("{}.icon", sanitize_host_filename(&clean_host)));
+    let tmp_path = dir.join(format!("{}.icon.tmp", sanitize_host_filename(&clean_host)));
+    if fs::write(&tmp_path, bytes).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&final_path);
+        if fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+    }
+    FAVICON_GEN.fetch_add(1, Ordering::SeqCst);
+    if !hub_hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(hub_hwnd, WM_FAVICON_READY, WPARAM(0), LPARAM(0));
+        }
+    }
+    true
+}
+
+/// Triggers a deduplicated background WinHTTP fetch for `url`'s crisp 64x64 favicon if not yet cached on disk.
+pub fn ensure_favicon_async(url: &str, hub_hwnd: HWND) {
+    let host = host_from_url(url);
+    if host.is_empty() || cached_icon_path_for_host(&host).is_some() {
+        return;
+    }
+    let set = REQUESTED_HOSTS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if guard.contains(&host) {
+            return;
+        }
+        if ACTIVE_FETCHES.load(Ordering::Relaxed) >= 8 {
+            return;
+        }
+        guard.insert(host.clone());
+    } else {
+        return;
+    }
+
+    ACTIVE_FETCHES.fetch_add(1, Ordering::Relaxed);
+    let hub_raw = hub_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let _guard = FetchCounterGuard;
+        let hub = HWND(hub_raw as *mut _);
+        // 1. Primary: Google high-res 64px PNG favicon service (crisp official logos for YT/FB/Messenger/IG/Threads/etc.)
+        let primary = format!("https://www.google.com/s2/favicons?domain={host}&sz=64");
+        if let Some(bytes) = fetch_url_bytes(&primary) {
+            if save_favicon_bytes(&host, &bytes, hub) {
+                return;
+            }
+        }
+        // 2. Fallback: direct site `/favicon.ico` (decoded natively by Windows WIC)
+        let fallback = format!("https://{host}/favicon.ico");
+        if let Some(bytes) = fetch_url_bytes(&fallback) {
+            let _ = save_favicon_bytes(&host, &bytes, hub);
+        }
+    });
+}
+
+struct FetchCounterGuard;
+impl Drop for FetchCounterGuard {
+    fn drop(&mut self) {
+        ACTIVE_FETCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
+    unsafe {
+        let wurl = to_wide(url);
+        let mut host_buf = [0u16; 256];
+        let mut path_buf = [0u16; 1024];
+        let mut comps = URL_COMPONENTS {
+            dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+            lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
+            dwHostNameLength: host_buf.len() as u32,
+            lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
+            dwUrlPathLength: path_buf.len() as u32,
+            ..Default::default()
+        };
+        if WinHttpCrackUrl(&wurl[..wurl.len().saturating_sub(1)], 0, &mut comps).is_err() {
+            return None;
+        }
+        let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
+        let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
+        let is_https = comps.nScheme == windows::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME(2);
+        let port = comps.nPort;
+
+        let ua = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RustHub/6.0");
+        let h_session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(h_session, 4000, 4000, 5000, 6000);
+        let redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let _ = WinHttpSetOption(
+            Some(h_session),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redir.to_ne_bytes()),
+        );
+
+        let whost = to_wide(&host);
+        let h_conn = WinHttpConnect(h_session, PCWSTR(whost.as_ptr()), port, 0);
+        if h_conn.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+
+        let verb = to_wide("GET");
+        let wpath = to_wide(if path.is_empty() { "/" } else { &path });
+        let flags = if is_https { WINHTTP_FLAG_SECURE } else { Default::default() };
+        let h_req = WinHttpOpenRequest(
+            h_conn,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wpath.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if h_req.is_null() {
+            let _ = WinHttpCloseHandle(h_conn);
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+
+        let mut out: Option<Vec<u8>> = None;
+        if WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok()
+        {
+            let mut status: u32 = 0;
+            let mut slen = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut c_void),
+                &mut slen,
+                std::ptr::null_mut(),
+            );
+            if (200..300).contains(&status) {
+                let mut buf = Vec::with_capacity(8192);
+                loop {
+                    let mut avail = 0u32;
+                    if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
+                        break;
+                    }
+                    let chunk = (avail as usize).min(32768);
+                    if buf.len() + chunk > 524_288 {
+                        buf.clear();
+                        break;
+                    }
+                    let old_len = buf.len();
+                    buf.resize(old_len + chunk, 0);
+                    let mut read = 0u32;
+                    if WinHttpReadData(
+                        h_req,
+                        buf[old_len..].as_mut_ptr() as *mut c_void,
+                        chunk as u32,
+                        &mut read,
+                    )
+                    .is_err()
+                        || read == 0
+                    {
+                        buf.truncate(old_len);
+                        break;
+                    }
+                    buf.truncate(old_len + read as usize);
+                }
+                if is_valid_wic_image(&buf) {
+                    out = Some(buf);
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(h_req);
+        let _ = WinHttpCloseHandle(h_conn);
+        let _ = WinHttpCloseHandle(h_session);
+        out
+    }
+}

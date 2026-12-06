@@ -6,7 +6,7 @@ use crate::d2d::{
 };
 use crate::dialogs;
 use crate::dock::{enum_attachable_windows, LaunchResultMsg, TabInstance, TabState, WM_LAUNCH_RESULT};
-use crate::pip::{WM_PIP_CLOSE, WM_PIP_CROP, WM_PIP_MUTE, WM_PIP_RETURN, WM_PIP_SYNC};
+use crate::favicon::WM_FAVICON_READY;
 use crate::preview::{FloatingTooltip, TabPreviewPopup};
 use crate::store::{
     self, CatalogAppItem, GitHubReleaseInfo, UpdateCheckResult,
@@ -19,8 +19,9 @@ use crate::sys::{
     trim_self_memory, wait_pid_exit, window_dpi_scale, ProcessTreeMap, DWMWCP_ROUND,
 };
 use crate::tray::{
-    show_tray_context_menu, TrayHost, CMD_TRAY_EXIT, CMD_TRAY_MEDIA_NEXT, CMD_TRAY_MEDIA_PLAY,
-    CMD_TRAY_MEDIA_PREV, CMD_TRAY_MUTE_AUDIO, CMD_TRAY_OPEN_HUB, CMD_TRAY_SETTINGS, WM_TRAY_ICON,
+    load_hub_icons, show_tray_context_menu, TrayHost, CMD_TRAY_EXIT, CMD_TRAY_MEDIA_NEXT,
+    CMD_TRAY_MEDIA_PLAY, CMD_TRAY_MEDIA_PREV, CMD_TRAY_MUTE_AUDIO, CMD_TRAY_OPEN_HUB,
+    CMD_TRAY_SETTINGS, WM_TRAY_ICON,
 };
 use crate::webview::{
     SharedWebEngine, WebTabSlot, WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_ENV_READY,
@@ -100,7 +101,6 @@ const HK_NEXT_TAB: i32 = 101;
 const HK_PREV_TAB: i32 = 102;
 const HK_DETACH: i32 = 103;
 const HK_CLOSE_TAB: i32 = 104;
-const HK_PIP: i32 = 105;
 const HK_WEB_BACK: i32 = 106;
 const HK_WEB_FWD: i32 = 107;
 const HK_WEB_RELOAD: i32 = 108;
@@ -224,11 +224,14 @@ impl HubApp {
                 return;
             };
             let cls_w = to_wide(HUB_CLASS_NAME);
+            let (cls_icon_big, cls_icon_small) = load_hub_icons();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(hub_wnd_proc),
                 hInstance: hinst.into(),
+                hIcon: cls_icon_big,
+                hIconSm: cls_icon_small,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001B_1818)),
                 lpszClassName: PCWSTR(cls_w.as_ptr()),
@@ -292,10 +295,13 @@ impl HubApp {
 
             let (tx, rx) = mpsc::channel();
             let tray = TrayHost::new(hwnd);
-            let icon = tray.icon();
-            if !icon.0.is_null() {
-                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(0), LPARAM(icon.0 as isize));
-                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(1), LPARAM(icon.0 as isize));
+            let icon_small = tray.icon_small();
+            let icon_big = tray.icon_big();
+            if !icon_small.0.is_null() {
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(0), LPARAM(icon_small.0 as isize));
+            }
+            if !icon_big.0.is_null() {
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(1), LPARAM(icon_big.0 as isize));
             }
 
             let fg_hook = SetWinEventHook(
@@ -493,24 +499,8 @@ impl HubApp {
     }
 
     fn set_web_fullscreen(&mut self, slot_id: Option<u32>, enter: bool, notify_dom: bool) {
-        // If this fullscreen toggle came from a floating PiP WebView2 tab, toggle fullscreen on the PiP window itself
-        // instead of hijacking the main Hub window!
-        if let Some(sid) = slot_id {
-            if let Some(ti) = self.tabs.iter().position(|t| t.web_slot_id() == Some(sid)) {
-                if self.tabs[ti].is_in_pip() {
-                    if let Some(ref pip) = self.tabs[ti].pip {
-                        pip.set_fullscreen(enter);
-                    }
-                    let cc = self.content_client_rect();
-                    let cs = self.content_screen_rect();
-                    self.tabs[ti].sync_bounds_only(cc, cs);
-                    return;
-                }
-            }
-        }
-
         if enter {
-            // Only the currently active non-PiP tab may put a visible, unminimized Hub window into fullscreen
+            // Only the currently active tab may put a visible, unminimized Hub window into fullscreen
             let active_sid = self.active_tab.and_then(|i| self.tabs.get(i)).and_then(|t| t.web_slot_id());
             if slot_id.is_some() && slot_id != active_sid {
                 return;
@@ -632,7 +622,6 @@ impl HubApp {
                 HK_NEXT_TAB,
                 HK_PREV_TAB,
                 HK_DETACH,
-                HK_PIP,
                 HK_WEB_BACK,
                 HK_WEB_FWD,
                 HK_WEB_RELOAD,
@@ -776,7 +765,7 @@ impl HubApp {
                     || (!item.web_url.is_empty()
                         && a.web_url.eq_ignore_ascii_case(&item.web_url))
             });
-            let (is_inst, inst_ver, upd_ver, busy) = if let Some(a) = installed {
+            let (is_inst, inst_exe, inst_ver, upd_ver, busy) = if let Some(a) = installed {
                 let installed_ok = a.exists_or_web();
                 let u = if installed_ok {
                     self.update_results
@@ -793,14 +782,21 @@ impl HubApp {
                     .or_else(|| self.busy_status.get(&item.id))
                     .cloned()
                     .unwrap_or_default();
-                (installed_ok, self.cached_installed_version(a), u, b)
+                (
+                    installed_ok,
+                    a.resolved_executable_path(),
+                    self.cached_installed_version(a),
+                    u,
+                    b,
+                )
             } else {
                 let b = self.busy_status.get(&item.id).cloned().unwrap_or_default();
-                (false, String::new(), String::new(), b)
+                (false, String::new(), String::new(), String::new(), b)
             };
             out.push(CatalogCardVisual {
                 item: item.clone(),
                 is_installed: is_inst,
+                installed_exe_path: inst_exe,
                 installed_ver: inst_ver,
                 update_ver: upd_ver,
                 busy_text: busy,
@@ -816,7 +812,6 @@ impl HubApp {
             let exists = app.exists_or_web();
             let (status_label, is_live, is_sleeping) = if let Some(t) = tab {
                 match t.state {
-                    TabState::Embedded if t.is_in_pip() => ("Đang nổi PiP".into(), true, false),
                     TabState::Embedded if t.is_sleeping => ("Đang ngủ · 0% CPU".into(), false, true),
                     TabState::Embedded => ("Đang chạy".into(), true, false),
                     TabState::Launching => ("Đang khởi động...".into(), false, false),
@@ -870,10 +865,10 @@ impl HubApp {
                 name: t.app.name.clone(),
                 live_title: t.live_title.clone(),
                 exe_path: t.app.resolved_executable_path(),
+                web_url: t.app.web_url.clone(),
                 is_web: t.is_web(),
                 state: Some(t.state),
                 is_sleeping: t.is_sleeping,
-                is_in_pip: t.is_in_pip(),
                 has_active_audio: t.has_active_audio,
                 is_audio_muted: t.is_audio_muted,
             })
@@ -895,32 +890,27 @@ impl HubApp {
         let mut ov_retry = false;
         if let Some(idx) = self.active_tab {
             if let Some(t) = self.tabs.get(idx) {
-                if t.is_in_pip() {
-                    ov_title = Some(format!("{} đang hiển thị ở chế độ Picture-in-Picture", t.app.name));
-                    ov_sub = Some("Bấm nút Trả về (↙) hoặc nhấp đúp thanh tiêu đề PiP để đưa về tab này (nút × sẽ đóng tab).".into());
-                } else {
-                    match t.state {
-                        TabState::Launching => {
-                            ov_title = Some(format!("Đang mở {}...", t.app.name));
-                            ov_sub = Some(t.status_message.clone());
-                        }
-                        TabState::Error => {
-                            ov_title = Some(format!("Không thể mở {}", t.app.name));
-                            ov_sub = Some(t.status_message.clone());
-                            ov_retry = true;
-                        }
-                        TabState::Detached => {
-                            ov_title = Some(format!("{} đang chạy ở cửa sổ riêng", t.app.name));
-                            ov_sub = Some("Bấm nút gắn lại trên thanh công cụ để đưa vào RustHub.".into());
-                            ov_retry = true;
-                        }
-                        TabState::Idle => {
-                            ov_title = Some(format!("{} đã đóng", t.app.name));
-                            ov_sub = Some("Ứng dụng con đã thoát — bấm Thử lại để mở lại trong tab này.".into());
-                            ov_retry = true;
-                        }
-                        _ => {}
+                match t.state {
+                    TabState::Launching => {
+                        ov_title = Some(format!("Đang mở {}...", t.app.name));
+                        ov_sub = Some(t.status_message.clone());
                     }
+                    TabState::Error => {
+                        ov_title = Some(format!("Không thể mở {}", t.app.name));
+                        ov_sub = Some(t.status_message.clone());
+                        ov_retry = true;
+                    }
+                    TabState::Detached => {
+                        ov_title = Some(format!("{} đang chạy ở cửa sổ riêng", t.app.name));
+                        ov_sub = Some("Bấm nút gắn lại trên thanh công cụ để đưa vào RustHub.".into());
+                        ov_retry = true;
+                    }
+                    TabState::Idle => {
+                        ov_title = Some(format!("{} đã đóng", t.app.name));
+                        ov_sub = Some("Ứng dụng con đã thoát — bấm Thử lại để mở lại trong tab này.".into());
+                        ov_retry = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1002,12 +992,6 @@ impl HubApp {
             return;
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.app.id == entry.id) {
-            if self.tabs[idx].is_in_pip() {
-                let cc = self.content_client_rect();
-                let cs = self.content_screen_rect();
-                let vis = self.is_hub_visible_and_unminimized();
-                self.tabs[idx].exit_pip(cc, cs, vis);
-            }
             self.select_tab(Some(idx));
             if self.tabs[idx].state != TabState::Embedded && self.tabs[idx].state != TabState::Launching {
                 let cc = self.content_client_rect();
@@ -1045,13 +1029,6 @@ impl HubApp {
         if let Some(idx) = index {
             if idx >= self.tabs.len() {
                 return;
-            }
-            // Clicking a tab that's currently in PiP pulls it back into the main Hub viewport
-            if self.tabs[idx].is_in_pip() {
-                let cc = self.content_client_rect();
-                let cs = self.content_screen_rect();
-                let vis = self.is_hub_visible_and_unminimized();
-                self.tabs[idx].exit_pip(cc, cs, vis);
             }
         }
         self.active_tab = index;
@@ -1116,10 +1093,7 @@ impl HubApp {
             None
         } else if let Some(cur) = self.active_tab {
             if cur == idx {
-                // Pick nearest remaining non-PiP tab (or Home) so closing a tab NEVER destroys unrelated floating PiP windows!
-                (idx..self.tabs.len())
-                    .chain((0..idx).rev())
-                    .find(|&i| !self.tabs[i].is_in_pip())
+                Some(idx.min(self.tabs.len() - 1))
             } else if cur > idx {
                 Some(cur - 1)
             } else {
@@ -1160,32 +1134,6 @@ impl HubApp {
         }
     }
 
-    pub fn toggle_pip_for_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
-            return;
-        }
-        let cc = self.content_client_rect();
-        let cs = self.content_screen_rect();
-        let vis = self.is_hub_visible_and_unminimized();
-        if self.tabs[idx].is_in_pip() {
-            self.tabs[idx].exit_pip(cc, cs, vis);
-            self.select_tab(Some(idx));
-            return;
-        }
-        if self.tabs[idx].state != TabState::Embedded {
-            return;
-        }
-        if self.tabs[idx].enter_pip(self.hwnd, cc, cs, vis) {
-            if self.active_tab == Some(idx) {
-                // Switch main Hub viewport to another non-PiP tab or Home
-                let next = (0..self.tabs.len()).find(|&i| i != idx && !self.tabs[i].is_in_pip());
-                self.select_tab(next);
-            } else {
-                self.invalidate();
-            }
-        }
-    }
-
     pub fn sync_all_tabs_visibility_and_bounds(&mut self) {
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
@@ -1199,7 +1147,7 @@ impl HubApp {
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         for t in &mut self.tabs {
-            if t.is_active && !t.is_in_pip() {
+            if t.is_active {
                 t.sync_bounds_only(cc, cs);
             }
         }
@@ -1240,7 +1188,7 @@ impl HubApp {
             bottom: (eff.bottom - eff.top - pad).max(bar_h + 1),
         };
         for t in &mut self.tabs {
-            if t.is_active && !t.is_in_pip() {
+            if t.is_active {
                 t.sync_bounds_pre_commit(cc, cs);
             }
         }
@@ -1255,7 +1203,7 @@ impl HubApp {
         if pt_in_rect(lo.home_rect, x, y) || pt_in_rect(lo.new_tab_rect, x, y) {
             return false;
         }
-        for i in 0..7 {
+        for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 return false;
             }
@@ -1713,7 +1661,6 @@ impl HubApp {
 
     fn on_health_tick(&mut self) {
         self.health_tick_count = self.health_tick_count.wrapping_add(1);
-        let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
 
@@ -1738,7 +1685,7 @@ impl HubApp {
 
         let allow_auto_sleep = !self.modal_open;
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if t.poll_health(cc, cs, vis) {
+            if t.poll_health(cs, vis) {
                 changed = true;
             }
             let (ac, started) = t.update_audio_and_sleep(&audio_snap, proc_map.as_ref(), allow_auto_sleep);
@@ -1772,25 +1719,6 @@ impl HubApp {
         }
     }
 
-    fn focused_pip_tab_idx(&self) -> Option<usize> {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
-            return None;
-        }
-        let fg_pid = crate::sys::get_window_pid(fg);
-        for (i, t) in self.tabs.iter().enumerate() {
-            if let Some(ref p) = t.pip {
-                if p.hwnd() == fg
-                    || (!t.child_hwnd.0.is_null() && t.child_hwnd == fg)
-                    || (t.child_pid != 0 && fg_pid == t.child_pid)
-                {
-                    return Some(i);
-                }
-            }
-        }
-        None
-    }
-
     fn is_hub_or_child_foreground(&self) -> bool {
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
@@ -1807,11 +1735,6 @@ impl HubApp {
             if !t.child_hwnd.0.is_null() && t.child_hwnd == fg {
                 return true;
             }
-            if let Some(ref p) = t.pip {
-                if p.hwnd() == fg {
-                    return true;
-                }
-            }
             if t.child_pid != 0 && fg_pid == t.child_pid {
                 return true;
             }
@@ -1821,9 +1744,9 @@ impl HubApp {
 
     fn sync_hotkeys_for_foreground(&mut self) {
         let want = self.is_hub_or_child_foreground();
-        let target_tab = self.focused_pip_tab_idx().or(self.active_tab);
         let want_web = want
-            && target_tab
+            && self
+                .active_tab
                 .and_then(|i| self.tabs.get(i))
                 .map(|t| t.is_web())
                 .unwrap_or(false);
@@ -1847,12 +1770,6 @@ impl HubApp {
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
                         'D' as u32,
                     );
-                    let _ = RegisterHotKey(
-                        self.hwnd,
-                        HK_PIP,
-                        HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
-                        'P' as u32,
-                    );
                     for n in 1..=9 {
                         let _ = RegisterHotKey(self.hwnd, HK_TAB_BASE + n, MOD_CONTROL, ('0' as u32) + (n as u32));
                     }
@@ -1863,7 +1780,6 @@ impl HubApp {
                         HK_NEXT_TAB,
                         HK_PREV_TAB,
                         HK_DETACH,
-                        HK_PIP,
                     ] {
                         let _ = UnregisterHotKey(self.hwnd, id);
                     }
@@ -1892,15 +1808,9 @@ impl HubApp {
     }
 
     fn handle_hotkey(&mut self, id: i32) {
-        let pip_idx = self.focused_pip_tab_idx();
-        let target_idx = pip_idx.or(self.active_tab);
+        let target_idx = self.active_tab;
         match id {
-            HK_NEW_TAB => {
-                if pip_idx.is_some() {
-                    self.restore_from_tray();
-                }
-                self.select_tab(None);
-            }
+            HK_NEW_TAB => self.select_tab(None),
             HK_CLOSE_TAB => {
                 if let Some(i) = target_idx {
                     self.close_tab_at(i, false);
@@ -1908,49 +1818,30 @@ impl HubApp {
             }
             HK_NEXT_TAB => {
                 if !self.tabs.is_empty() {
-                    if pip_idx.is_some() {
-                        self.restore_from_tray();
-                    }
-                    // Skip tabs currently floating in PiP so Ctrl+Tab never tears down an active PiP window!
-                    let start = self.active_tab.map(|i| i + 1).unwrap_or(0);
-                    let next = (start..self.tabs.len()).find(|&i| !self.tabs[i].is_in_pip());
+                    let next = match self.active_tab {
+                        None => Some(0),
+                        Some(i) if i + 1 < self.tabs.len() => Some(i + 1),
+                        _ => None,
+                    };
                     self.select_tab(next);
                 }
             }
             HK_PREV_TAB => {
                 if !self.tabs.is_empty() {
-                    if pip_idx.is_some() {
-                        self.restore_from_tray();
-                    }
                     let prev = match self.active_tab {
-                        None => (0..self.tabs.len()).rev().find(|&i| !self.tabs[i].is_in_pip()),
-                        Some(i) => (0..i).rev().find(|&j| !self.tabs[j].is_in_pip()),
+                        None => Some(self.tabs.len() - 1),
+                        Some(0) => None,
+                        Some(i) => Some(i - 1),
                     };
                     self.select_tab(prev);
                 }
             }
             HK_DETACH => {
                 if let Some(i) = target_idx {
-                    if i < self.tabs.len() {
-                        if self.tabs[i].is_web() {
-                            // For WebView2 tabs in PiP, safely return to main Hub viewport instead of detaching
-                            if self.tabs[i].is_in_pip() {
-                                self.toggle_pip_for_tab(i);
-                            }
-                        } else {
-                            self.tabs[i].detach(true);
-                            self.invalidate();
-                        }
+                    if i < self.tabs.len() && !self.tabs[i].is_web() {
+                        self.tabs[i].detach(true);
+                        self.invalidate();
                     }
-                }
-            }
-            HK_PIP => {
-                if let Some(i) = target_idx {
-                    if pip_idx.is_some() && i < self.tabs.len() && self.tabs[i].is_in_pip() {
-                        // Surface Hub from tray when returning a PiP window via Ctrl+Shift+P!
-                        self.restore_from_tray();
-                    }
-                    self.toggle_pip_for_tab(i);
                 }
             }
             HK_WEB_BACK => {
@@ -1975,9 +1866,6 @@ impl HubApp {
             x if x >= HK_TAB_BASE + 1 && x <= HK_TAB_BASE + 9 => {
                 let idx = (x - HK_TAB_BASE - 1) as usize;
                 if idx < self.tabs.len() {
-                    if pip_idx.is_some() {
-                        self.restore_from_tray();
-                    }
                     self.select_tab(Some(idx));
                 }
             }
@@ -2032,7 +1920,7 @@ impl HubApp {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.sync_all_tabs_visibility_and_bounds(); // keeps PiP tabs visible!
+        self.sync_all_tabs_visibility_and_bounds();
         self.sync_hotkeys_for_foreground();
         self.schedule_trim();
     }
@@ -2153,7 +2041,6 @@ impl HubApp {
                     HK_NEXT_TAB,
                     HK_PREV_TAB,
                     HK_DETACH,
-                    HK_PIP,
                     HK_WEB_BACK,
                     HK_WEB_FWD,
                     HK_WEB_RELOAD,
@@ -2362,12 +2249,11 @@ impl HubApp {
             .and_then(|i| self.tabs.get(i))
             .map(|t| t.is_web())
             .unwrap_or(false);
-        for i in 0..7 {
+        for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 self.hover_right_btn = Some(i);
                 tip = match i {
-                    0 => Some("Picture-in-Picture (Ctrl+Shift+P)".into()),
-                    1 => Some(
+                    0 => Some(
                         if active_is_web {
                             "Quay lại trang trước (Alt+←)"
                         } else {
@@ -2375,7 +2261,7 @@ impl HubApp {
                         }
                         .into(),
                     ),
-                    2 => Some(
+                    1 => Some(
                         if active_is_web {
                             "Tải lại trang (Ctrl+R)"
                         } else {
@@ -2383,7 +2269,7 @@ impl HubApp {
                         }
                         .into(),
                     ),
-                    3 => Some("Cài đặt RustHub".into()),
+                    2 => Some("Cài đặt RustHub".into()),
                     _ => None,
                 };
                 break;
@@ -2507,16 +2393,11 @@ impl HubApp {
             return;
         }
 
-        // Right utility & caption buttons
-        for i in 0..7 {
+        // Right utility & caption buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
+        for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 match i {
                     0 => {
-                        if let Some(ti) = self.active_tab {
-                            self.toggle_pip_for_tab(ti);
-                        }
-                    }
-                    1 => {
                         if let Some(ti) = self.active_tab {
                             if self.tabs[ti].is_web() {
                                 if let Some(ref s) = self.tabs[ti].web_slot {
@@ -2528,7 +2409,7 @@ impl HubApp {
                             }
                         }
                     }
-                    2 => {
+                    1 => {
                         if let Some(ti) = self.active_tab {
                             if ti < self.tabs.len() {
                                 if self.tabs[ti].is_web() {
@@ -2544,8 +2425,8 @@ impl HubApp {
                             }
                         }
                     }
-                    3 => self.schedule_modal(PendingModal::OpenSettings),
-                    4 => unsafe {
+                    2 => self.schedule_modal(PendingModal::OpenSettings),
+                    3 => unsafe {
                         // Post WM_SYSCOMMAND asynchronously so WM_LBUTTONDOWN drops its RefCell borrow before WM_SIZE/WM_ACTIVATE!
                         let _ = PostMessageW(
                             self.hwnd,
@@ -2554,11 +2435,11 @@ impl HubApp {
                             LPARAM(0),
                         );
                     },
-                    5 => unsafe {
+                    4 => unsafe {
                         let sc = if self.is_maximized() { SC_RESTORE } else { SC_MAXIMIZE };
                         let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
                     },
-                    6 => unsafe {
+                    5 => unsafe {
                         let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     },
                     _ => {}
@@ -2716,7 +2597,7 @@ impl HubApp {
 /// Runs ALL modal dialogs & popup menus with ZERO `RefCell<HubApp>` borrow held!
 /// Guarantees:
 /// - Zero 100% CPU `WM_PAINT` spin while dialogs/menus are open
-/// - Async events (`WM_LAUNCH_RESULT`, `WM_WEBVIEW_*`, `WM_STORE_EVENT`, `WM_PIP_*`) never dropped
+/// - Async events (`WM_LAUNCH_RESULT`, `WM_WEBVIEW_*`, `WM_STORE_EVENT`, `WM_FAVICON_READY`) never dropped
 /// - Global hotkeys cleanly suspended while modal is open (never hijacks other apps!)
 /// - Owned native child windows temporarily disabled so they cannot bury the modal dialog
 fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
@@ -2743,13 +2624,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     let (hub_hwnd, child_hwnds): (HWND, Vec<HWND>) = {
         let app = cell.borrow();
         let kids = if is_dialog {
-            // CRITICAL: NEVER call synchronous EnableWindow() on kernel-suspended (sleeping), hung, or floating PiP windows!
+            // CRITICAL: NEVER call synchronous EnableWindow() on kernel-suspended (sleeping) or hung windows!
             app.tabs
                 .iter()
                 .filter(|t| {
                     !t.is_web()
                         && !t.is_sleeping
-                        && !t.is_in_pip()
                         && !t.child_hwnd.0.is_null()
                         && unsafe {
                             IsWindow(t.child_hwnd).as_bool()
@@ -2960,28 +2840,26 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 app.tabs
                     .iter()
                     .find(|t| t.uid == tab_uid)
-                    .map(|t| (t.is_in_pip(), t.is_audio_muted, t.is_sleeping, t.is_web()))
+                    .map(|t| (t.is_audio_muted, t.is_sleeping, t.is_web()))
             };
-            if let Some((in_pip, muted, sleeping, is_web)) = snap {
+            if let Some((muted, sleeping, is_web)) = snap {
                 let items = [
-                    (1, if in_pip { "Đưa khỏi Picture-in-Picture" } else { "Picture-in-Picture (nổi góc)" }, true),
-                    (2, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, true),
-                    (3, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, !in_pip),
+                    (1, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, true),
+                    (2, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, true),
                     (0, "", false),
-                    (4, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, true),
-                    (5, "Đóng tab & tiến trình", true),
+                    (3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, true),
+                    (4, "Đóng tab & tiến trình", true),
                 ];
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
                 let mut app = cell.borrow_mut();
                 app.modal_open = false;
                 if let Some(i) = app.tabs.iter().position(|t| t.uid == tab_uid) {
                     match cmd {
-                        1 => app.toggle_pip_for_tab(i),
-                        2 => {
+                        1 => {
                             app.tabs[i].toggle_mute();
                             app.invalidate();
                         }
-                        3 => {
+                        2 => {
                             if sleeping {
                                 app.tabs[i].wake_now();
                             } else {
@@ -2992,7 +2870,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             }
                             app.invalidate();
                         }
-                        4 => {
+                        3 => {
                             if is_web {
                                 app.reload_web_tab(i);
                             } else {
@@ -3000,7 +2878,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                 app.invalidate();
                             }
                         }
-                        5 => app.close_tab_at(i, false),
+                        4 => app.close_tab_at(i, false),
                         _ => {}
                     }
                 }
@@ -3581,22 +3459,6 @@ unsafe extern "system" fn hub_wnd_proc(
             let ready_sid = wparam.0 as u32;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.sync_all_tabs_visibility_and_bounds();
-                // If a WebView2 tab crashed while in PiP, exit the blank PiP frame so Error + Retry UI is accessible in Hub!
-                let crashed_pip: Vec<usize> = app
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.is_web() && t.is_in_pip() && t.state == TabState::Error)
-                    .map(|(i, _)| i)
-                    .collect();
-                if !crashed_pip.is_empty() {
-                    let cc = app.content_client_rect();
-                    let cs = app.content_screen_rect();
-                    let vis = app.is_hub_visible_and_unminimized();
-                    for ci in crashed_pip {
-                        app.tabs[ci].exit_pip(cc, cs, vis);
-                    }
-                }
                 // Only transfer keyboard focus when the READY event came from the active tab AND Hub is foreground!
                 if !app.modal_open
                     && app.is_hub_visible_and_unminimized()
@@ -3642,9 +3504,6 @@ unsafe extern "system" fn hub_wnd_proc(
         WM_WEBVIEW_BROWSER_EXITED => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.web_engine.reset_dead_environment();
-                let cc = app.content_client_rect();
-                let cs = app.content_screen_rect();
-                let vis = app.is_hub_visible_and_unminimized();
                 for t in &mut app.tabs {
                     if t.is_web() {
                         if let Some(slot) = t.web_slot.clone() {
@@ -3659,9 +3518,6 @@ unsafe extern "system" fn hub_wnd_proc(
                                 b.visible = false;
                             }
                             WebTabSlot::apply_bounds_and_visibility_rc(&slot);
-                        }
-                        if t.is_in_pip() {
-                            t.exit_pip(cc, cs, vis);
                         }
                     }
                 }
@@ -3704,78 +3560,11 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_PIP_SYNC => {
-            let pip_hwnd = HWND(wparam.0 as *mut _);
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                let cc = app.content_client_rect();
-                let cs = app.content_screen_rect();
-                if let Some(t) = app
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.pip.as_ref().map(|p| p.hwnd()) == Some(pip_hwnd))
-                {
-                    t.sync_bounds_only(cc, cs);
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_PIP_RETURN => {
-            let pip_hwnd = HWND(wparam.0 as *mut _);
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                if app.modal_open {
-                    app.restore_from_tray();
-                } else if let Some(i) = app
-                    .tabs
-                    .iter()
-                    .position(|t| t.pip.as_ref().map(|p| p.hwnd()) == Some(pip_hwnd))
-                {
-                    app.restore_from_tray();
-                    app.select_tab(Some(i));
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_PIP_CLOSE => {
-            let pip_hwnd = HWND(wparam.0 as *mut _);
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                if app.modal_open {
-                    app.restore_from_tray();
-                } else if let Some(i) = app
-                    .tabs
-                    .iter()
-                    .position(|t| t.pip.as_ref().map(|p| p.hwnd()) == Some(pip_hwnd))
-                {
-                    app.close_tab_at(i, false);
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_PIP_MUTE => {
-            let pip_hwnd = HWND(wparam.0 as *mut _);
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                if let Some(t) = app
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.pip.as_ref().map(|p| p.hwnd()) == Some(pip_hwnd))
-                {
-                    t.toggle_mute();
-                    app.invalidate();
-                }
-            }
-            return LRESULT(0);
-        }
-        WM_PIP_CROP => {
-            let pip_hwnd = HWND(wparam.0 as *mut _);
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                let cc = app.content_client_rect();
-                let cs = app.content_screen_rect();
-                if let Some(t) = app
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.pip.as_ref().map(|p| p.hwnd()) == Some(pip_hwnd))
-                {
-                    t.toggle_pip_crop(cc, cs);
-                }
+        WM_FAVICON_READY => {
+            if let Ok(app) = cell.try_borrow() {
+                app.invalidate();
+            } else {
+                let _ = PostMessageW(hwnd, WM_FAVICON_READY, wparam, lparam);
             }
             return LRESULT(0);
         }

@@ -7,7 +7,7 @@ mod config;
 mod d2d;
 mod dialogs;
 mod dock;
-mod pip;
+mod favicon;
 mod preview;
 mod sponsorblock;
 mod store;

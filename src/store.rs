@@ -64,7 +64,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
         CatalogAppItem {
             id: "web-youtube".into(),
             name: "YouTube (Shared)".into(),
-            description: "Xem YouTube trong nhân WebView2 gộp chung của RustHub, hỗ trợ PiP & ngủ tab.".into(),
+            description: "Xem YouTube gộp nhân WebView2 — chặn quảng cáo, SponsorBlock, tối ưu codec & PiP gốc.".into(),
             category: "Video".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),

@@ -2,12 +2,13 @@
 
 use crate::config::HubAppEntry;
 use crate::dock::TabState;
+use crate::favicon;
 use crate::store::CatalogAppItem;
 use crate::sys::{to_wide, window_dpi};
 use std::collections::HashMap;
 use std::path::Path;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F,
@@ -37,11 +38,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
 
 pub struct D2dTheme;
 
@@ -92,10 +93,10 @@ pub struct TabVisualItem {
     pub name: String,
     pub live_title: String,
     pub exe_path: String,
+    pub web_url: String,
     pub is_web: bool,
     pub state: Option<TabState>,
     pub is_sleeping: bool,
-    pub is_in_pip: bool,
     pub has_active_audio: bool,
     pub is_audio_muted: bool,
 }
@@ -116,6 +117,7 @@ pub struct AppCardVisual {
 pub struct CatalogCardVisual {
     pub item: CatalogAppItem,
     pub is_installed: bool,
+    pub installed_exe_path: String,
     pub installed_ver: String,
     pub update_ver: String,
     pub busy_text: String,
@@ -128,8 +130,8 @@ pub struct HubLayoutRects {
     pub tab_rects: Vec<RECT>,
     pub tab_close_rects: Vec<RECT>,
     pub tab_audio_rects: Vec<RECT>,
-    /// 0=pip, 1=detach/reload, 2=reattach/back, 3=settings, 4=min, 5=max, 6=close
-    pub right_btn_rects: [RECT; 7],
+    /// 0=detach/back, 1=reattach/reload, 2=settings, 3=min, 4=max, 5=close
+    pub right_btn_rects: [RECT; 6],
 
     // Home / Discover canvas interactive rects
     pub seg_my_apps: RECT,
@@ -179,7 +181,7 @@ pub struct HubRenderState<'a> {
     pub hover_cat_btn: Option<usize>,
     pub hover_retry: bool,
 
-    // Active tab overlay (when Launching / Error / Detached / InPip)
+    // Active tab overlay (when Launching / Error / Detached / Idle)
     pub overlay_title: Option<&'a str>,
     pub overlay_subtitle: Option<&'a str>,
     pub overlay_show_retry: bool,
@@ -188,21 +190,6 @@ pub struct HubRenderState<'a> {
     pub total_ram_text: &'a str,
     pub tooltip_text: Option<&'a str>,
     pub tooltip_pos: (i32, i32),
-}
-
-pub struct PipRenderState<'a> {
-    pub width: i32,
-    pub height: i32,
-    pub top_bar_h: i32,
-    pub title: &'a str,
-    pub exe_path: &'a str,
-    pub is_muted: bool,
-    pub is_cropped: bool,
-    pub hover_btn: i32,
-    pub crop_rect: RECT,
-    pub mute_rect: RECT,
-    pub return_rect: RECT,
-    pub close_rect: RECT,
 }
 
 pub struct Renderer {
@@ -230,6 +217,7 @@ pub struct Renderer {
     fmt_overlay_sub: IDWriteTextFormat,
 
     icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    favicon_gen: u32,
     mem_dc: HDC,
     mem_bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -329,6 +317,7 @@ impl Renderer {
                 fmt_overlay_title,
                 fmt_overlay_sub,
                 icon_cache: HashMap::new(),
+                favicon_gen: 0,
                 mem_dc: HDC::default(),
                 mem_bmp: HBITMAP::default(),
                 old_bmp: HGDIOBJ::default(),
@@ -479,7 +468,7 @@ impl Renderer {
         if exe_path.is_empty() || !Path::new(exe_path).is_file() {
             return None;
         }
-        let key = exe_path.to_lowercase();
+        let key = format!("exe:{}", exe_path.to_lowercase());
         if let Some(cached) = self.icon_cache.get(&key) {
             return cached.clone();
         }
@@ -488,22 +477,98 @@ impl Renderer {
         bmp
     }
 
+    fn get_or_load_web_favicon(&mut self, web_url: &str) -> Option<ID2D1Bitmap> {
+        let host = favicon::host_from_url(web_url);
+        if host.is_empty() {
+            return None;
+        }
+        let key = format!("web:{host}");
+        if let Some(cached) = self.icon_cache.get(&key) {
+            return cached.clone();
+        }
+        if let Some(path) = favicon::cached_icon_path_for_host(&host) {
+            let bmp = self.load_image_file_bitmap(&path);
+            self.icon_cache.insert(key, bmp.clone());
+            return bmp;
+        }
+        favicon::ensure_favicon_async(web_url, self.hwnd);
+        self.icon_cache.insert(key, None);
+        None
+    }
+
+    fn load_image_file_bitmap(&self, path: &Path) -> Option<ID2D1Bitmap> {
+        let wic = self.wic.as_ref()?;
+        let wpath = to_wide(&path.to_string_lossy());
+        unsafe {
+            let dec = wic
+                .CreateDecoderFromFilename(
+                    PCWSTR(wpath.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?;
+            let frame = dec.GetFrame(0).ok()?;
+            let conv = wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            self.rt.CreateBitmapFromWicBitmap(&conv, Some(&props)).ok()
+        }
+    }
+
     fn extract_exe_icon_bitmap(&self, exe_path: &str) -> Option<ID2D1Bitmap> {
         let wic = self.wic.as_ref()?;
         let wpath = to_wide(exe_path);
         unsafe {
-            let mut sfi = SHFILEINFOW::default();
-            let res = SHGetFileInfoW(
-                PCWSTR(wpath.as_ptr()),
-                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
-                Some(&mut sfi),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            if res == 0 || sfi.hIcon.0.is_null() {
-                return None;
+            // Try crisp 64x64 extraction first for HiDPI cards & tabs; fall back to SHGetFileInfoW if unavailable.
+            let mut hicon = HICON::default();
+            if wpath.len() <= 260 {
+                let mut fixed = [0u16; 260];
+                fixed[..wpath.len()].copy_from_slice(&wpath);
+                let mut icons = [HICON::default(); 1];
+                let mut icon_id = 0u32;
+                let got = PrivateExtractIconsW(
+                    &fixed,
+                    0,
+                    64,
+                    64,
+                    Some(&mut icons[..]),
+                    Some(&mut icon_id),
+                    0,
+                );
+                if got > 0 && got != u32::MAX && !icons[0].0.is_null() {
+                    hicon = icons[0];
+                }
             }
-            let hicon: HICON = sfi.hIcon;
+            if hicon.0.is_null() {
+                let mut sfi = SHFILEINFOW::default();
+                let res = SHGetFileInfoW(
+                    PCWSTR(wpath.as_ptr()),
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut sfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_LARGEICON,
+                );
+                if res == 0 || sfi.hIcon.0.is_null() {
+                    return None;
+                }
+                hicon = sfi.hIcon;
+            }
             let bmp = (|| -> Option<ID2D1Bitmap> {
                 let wic_bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
                 let conv = wic.CreateFormatConverter().ok()?;
@@ -534,11 +599,17 @@ impl Renderer {
     fn draw_app_icon_or_monogram(
         &mut self,
         exe_path: &str,
+        web_url: &str,
         name: &str,
         is_web: bool,
         rect: D2D_RECT_F,
     ) {
-        if let Some(bmp) = self.get_or_load_icon(exe_path) {
+        let bmp = if is_web {
+            self.get_or_load_web_favicon(web_url)
+        } else {
+            self.get_or_load_icon(exe_path)
+        };
+        if let Some(bmp) = bmp {
             unsafe {
                 self.rt.DrawBitmap(
                     &bmp,
@@ -550,7 +621,7 @@ impl Renderer {
             }
             return;
         }
-        // Clean monogram / web globe badge
+        // Clean monogram fallback while favicon is downloading or when .exe has no icon
         let bg = if is_web {
             D2dTheme::rgb(34, 44, 58)
         } else {
@@ -576,25 +647,23 @@ impl Renderer {
         let w = state.width.max(300);
         let bar_h = D2dTheme::TAB_BAR_H;
 
-        // Right caption + utility buttons
+        // Right caption + utility buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
         let mut rx = w;
         let cap_w = 44;
-        lo.right_btn_rects[6] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Close
+        lo.right_btn_rects[5] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Close
         rx -= cap_w;
-        lo.right_btn_rects[5] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Max
+        lo.right_btn_rects[4] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Max
         rx -= cap_w;
-        lo.right_btn_rects[4] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Min
+        lo.right_btn_rects[3] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Min
         rx -= cap_w + 6;
 
         let uw = 30;
         let uy = (bar_h - 26) / 2;
-        lo.right_btn_rects[3] = mk_rect(rx - uw, uy, uw, 26); // Settings
+        lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Settings
         rx -= uw + 2;
-        lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Reattach / Back
+        lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Reattach / Reload
         rx -= uw + 2;
-        lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Detach / Reload
-        rx -= uw + 2;
-        lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // PiP
+        lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // Detach / Back
         rx -= uw + 8;
 
         // Left Home button
@@ -754,6 +823,11 @@ impl Renderer {
         phys_w: i32,
         phys_h: i32,
     ) -> windows::core::Result<()> {
+        let fgen = favicon::cache_generation();
+        if fgen != self.favicon_gen {
+            self.favicon_gen = fgen;
+            self.icon_cache.retain(|k, _| !k.starts_with("web:"));
+        }
         let dpi = self.update_dpi();
         let scale = dpi / 96.0;
         let wi = phys_w.max(1);
@@ -815,6 +889,7 @@ impl Renderer {
             } else {
                 D2dTheme::TEXT_SECONDARY
             },
+            home_active || state.hover_home,
         );
 
         // Tabs
@@ -878,7 +953,7 @@ impl Renderer {
             // Icon
             let ico_y = tf.top + ((tf.bottom - tf.top) - 16.0) * 0.5;
             let ico_r = frect(tf.left + 9.0, ico_y, tf.left + 25.0, ico_y + 16.0);
-            self.draw_app_icon_or_monogram(&tab.exe_path, &tab.name, tab.is_web, ico_r);
+            self.draw_app_icon_or_monogram(&tab.exe_path, &tab.web_url, &tab.name, tab.is_web, ico_r);
 
             // Status dot
             let dot_col = match tab.state {
@@ -925,9 +1000,7 @@ impl Renderer {
                 } else {
                     tab.name.clone()
                 };
-                if tab.is_in_pip {
-                    label.push_str(" · PiP");
-                } else if tab.is_sleeping {
+                if tab.is_sleeping {
                     label.push_str(" · Ngủ");
                 }
                 let text_r = frect(tf.left + 31.0, tf.top, text_right, tf.bottom);
@@ -983,27 +1056,27 @@ impl Renderer {
             self.draw_line(cx, cy - 4.5, cx, cy + 4.5, c, 1.4);
         }
 
-        // Right utility & window control buttons (0=PiP, 1=Detach/Back, 2=Reattach/Reload, 3=Settings, 4=Min, 5=Max, 6=Close)
+        // Right utility & window control buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
         let has_active_tab = state.active_tab_idx.is_some();
         let active_is_web = state
             .active_tab_idx
             .and_then(|i| state.tabs.get(i))
             .map(|t| t.is_web)
             .unwrap_or(false);
-        for idx in 0..7 {
+        for idx in 0..6 {
             let r = lo.right_btn_rects[idx];
             let hovered = state.hover_right_btn == Some(idx);
-            let enabled = idx >= 3 || has_active_tab;
+            let enabled = idx >= 2 || has_active_tab;
             if hovered && enabled {
-                if idx == 6 {
+                if idx == 5 {
                     self.fill_rect(r2f(r), D2dTheme::CLOSE_HOVER);
-                } else if idx >= 4 {
+                } else if idx >= 3 {
                     self.fill_rect(r2f(r), D2dTheme::BG_SURFACE_HOVER);
                 } else {
                     self.fill_rrect(r2f(r), 5.0, D2dTheme::BG_SURFACE_HOVER);
                 }
             }
-            let col = if idx == 6 && hovered {
+            let col = if idx == 5 && hovered {
                 D2dTheme::PRIMARY_BG_HOVER
             } else if !enabled {
                 D2dTheme::rgb(64, 64, 72)
@@ -1013,7 +1086,7 @@ impl Renderer {
                 D2dTheme::TEXT_SECONDARY
             };
             let bg_col = if hovered && enabled {
-                if idx == 6 {
+                if idx == 5 {
                     D2dTheme::CLOSE_HOVER
                 } else {
                     D2dTheme::BG_SURFACE_HOVER
@@ -1236,6 +1309,7 @@ impl Renderer {
                 let ico_r = frect(well.left + 7.0, well.top + 7.0, well.right - 7.0, well.bottom - 7.0);
                 self.draw_app_icon_or_monogram(
                     &card.app.resolved_executable_path(),
+                    &card.app.web_url,
                     &card.app.name,
                     card.app.is_web_app(),
                     ico_r,
@@ -1397,15 +1471,23 @@ impl Renderer {
                 self.fill_rrect(rf, 10.0, D2dTheme::BG_SURFACE);
                 self.draw_rrect(rf, 10.0, D2dTheme::BORDER_HAIRLINE, 1.0, false);
 
+                let is_shared = !cat.item.web_url.is_empty();
+                let cat_ico_r = frect(rf.left + 14.0, rf.top + 12.0, rf.left + 34.0, rf.top + 32.0);
+                self.draw_app_icon_or_monogram(
+                    &cat.installed_exe_path,
+                    &cat.item.web_url,
+                    &cat.item.name,
+                    is_shared,
+                    cat_ico_r,
+                );
                 self.draw_text(
                     &cat.item.name,
                     &self.fmt_card_title,
-                    frect(rf.left + 14.0, rf.top + 12.0, rf.right - 98.0, rf.top + 32.0),
+                    frect(rf.left + 42.0, rf.top + 12.0, rf.right - 98.0, rf.top + 32.0),
                     D2dTheme::TEXT_PRIMARY,
                 );
                 // Stack badge top-right
                 let badge_r = frect(rf.right - 94.0, rf.top + 12.0, rf.right - 12.0, rf.top + 30.0);
-                let is_shared = !cat.item.web_url.is_empty();
                 self.fill_rrect(
                     badge_r,
                     5.0,
@@ -1468,7 +1550,7 @@ impl Renderer {
         // Bottom shortcut & combined RAM footer bar
         let foot_y = (state.height - 30).max(lo.total_content_height - state.scroll_y - 26) as f32;
         self.draw_text(
-            "Ctrl+T Trang chủ  ·  Ctrl+W Đóng tab  ·  Ctrl+Tab Chuyển tab  ·  Ctrl+Shift+P PiP  ·  Ctrl+Shift+D Tách",
+            "Ctrl+T Trang chủ  ·  Ctrl+W Đóng tab  ·  Ctrl+Tab Chuyển tab  ·  Alt+←/→ Web  ·  Ctrl+Shift+D Tách",
             &self.fmt_small,
             frect(pad_x as f32, foot_y, (pad_x + content_w - 220) as f32, foot_y + 22.0),
             D2dTheme::TEXT_MUTED,
@@ -1479,136 +1561,6 @@ impl Renderer {
             frect((pad_x + content_w - 260) as f32, foot_y, (pad_x + content_w) as f32, foot_y + 22.0),
             D2dTheme::TEXT_SECONDARY,
         );
-    }
-
-    pub fn render_pip(
-        &mut self,
-        state: &PipRenderState,
-        phys_w: i32,
-        phys_h: i32,
-    ) -> windows::core::Result<()> {
-        let dpi = self.update_dpi();
-        let scale = dpi / 96.0;
-        let wi = phys_w.max(1);
-        let hi = phys_h.max(1);
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
-
-        if state.top_bar_h <= 0 {
-            // Monitor fullscreen PiP: release software D2D backbuffer (saves 15-33 MB at 1440p/4K!) and fill via GDI
-            self.release_backbuffer();
-            unsafe {
-                if !self.canvas_brush.0.is_null() {
-                    let full = RECT {
-                        left: 0,
-                        top: 0,
-                        right: wi,
-                        bottom: hi,
-                    };
-                    let _ = FillRect(hdc, &full, self.canvas_brush);
-                }
-                let _ = EndPaint(self.hwnd, &ps);
-            }
-            return Ok(());
-        }
-
-        // Windowed PiP: allocate software backbuffer ONLY for the 26 DIP top bar strip (child window covers below!)
-        let paint_h = (((state.top_bar_h as f32) * scale).ceil() as i32).clamp(1, hi);
-        self.ensure_backbuffer(hdc, wi, paint_h);
-
-        let bind_rect = RECT {
-            left: 0,
-            top: 0,
-            right: wi,
-            bottom: paint_h,
-        };
-        if let Err(e) = unsafe { self.rt.BindDC(self.mem_dc, &bind_rect) } {
-            unsafe {
-                let _ = EndPaint(self.hwnd, &ps);
-            }
-            return Err(e);
-        }
-
-        let w = state.width.max(1) as f32;
-        let tb = state.top_bar_h as f32;
-
-        unsafe {
-            self.rt.BeginDraw();
-            self.rt.Clear(Some(&D2dTheme::BG_CHROME));
-        }
-
-        self.draw_line(0.0, tb - 0.5, w, tb - 0.5, D2dTheme::BORDER_HAIRLINE, 1.0);
-        let ico_r = frect(8.0, (tb - 14.0) * 0.5, 22.0, (tb + 14.0) * 0.5);
-        self.draw_app_icon_or_monogram(state.exe_path, state.title, state.exe_path.is_empty(), ico_r);
-
-        let text_r = frect(27.0, 0.0, (state.crop_rect.left - 4).max(32) as f32, tb);
-        self.draw_text(state.title, &self.fmt_small, text_r, D2dTheme::TEXT_SECONDARY);
-
-        // Crop/Video-Focus (3), Mute (0), Return (1), Close (2)
-        for (id, rect) in [
-            (3, state.crop_rect),
-            (0, state.mute_rect),
-            (1, state.return_rect),
-            (2, state.close_rect),
-        ] {
-            let hov = state.hover_btn == id;
-            if hov {
-                self.fill_rrect(
-                    r2f(rect),
-                    4.0,
-                    if id == 2 {
-                        D2dTheme::CLOSE_HOVER
-                    } else {
-                        D2dTheme::BG_SURFACE_HOVER
-                    },
-                );
-            }
-            let col = if id == 2 && hov {
-                D2dTheme::PRIMARY_BG_HOVER
-            } else if id == 3 && state.is_cropped {
-                D2dTheme::DOT_LIVE
-            } else if hov {
-                D2dTheme::TEXT_PRIMARY
-            } else {
-                D2dTheme::TEXT_MUTED
-            };
-            let cx = (rect.left + rect.right) as f32 * 0.5;
-            let cy = (rect.top + rect.bottom) as f32 * 0.5;
-            if id == 3 {
-                // Crop / Video-Focus corner bracket glyph
-                self.draw_line(cx - 5.0, cy - 3.5, cx - 1.5, cy - 3.5, col, 1.3);
-                self.draw_line(cx - 5.0, cy - 3.5, cx - 5.0, cy - 0.5, col, 1.3);
-                self.draw_line(cx + 5.0, cy + 3.5, cx + 1.5, cy + 3.5, col, 1.3);
-                self.draw_line(cx + 5.0, cy + 3.5, cx + 5.0, cy + 0.5, col, 1.3);
-                self.draw_rrect(frect(cx - 3.0, cy - 2.0, cx + 3.0, cy + 2.0), 1.0, col, 1.1, false);
-            } else if id == 0 {
-                self.draw_speaker_glyph(rect, state.is_muted, if state.is_muted { D2dTheme::DOT_ERROR } else { col });
-            } else if id == 1 {
-                self.draw_rrect(frect(cx - 5.0, cy - 4.0, cx + 5.0, cy + 4.0), 1.5, col, 1.2, false);
-                self.draw_line(cx + 3.0, cy - 2.0, cx - 2.0, cy + 2.0, col, 1.2);
-                self.draw_line(cx - 2.0, cy - 1.0, cx - 2.0, cy + 2.0, col, 1.2);
-                self.draw_line(cx - 2.0, cy + 2.0, cx + 1.0, cy + 2.0, col, 1.2);
-            } else {
-                self.draw_line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, col, 1.3);
-                self.draw_line(cx + 3.5, cy - 3.5, cx - 3.5, cy + 3.5, col, 1.3);
-            }
-        }
-
-        let res = unsafe { self.rt.EndDraw(None, None) };
-        unsafe {
-            let _ = BitBlt(hdc, 0, 0, wi, paint_h, self.mem_dc, 0, 0, SRCCOPY);
-            if paint_h < hi && !self.canvas_brush.0.is_null() {
-                let rest = RECT {
-                    left: 0,
-                    top: paint_h,
-                    right: wi,
-                    bottom: hi,
-                };
-                let _ = FillRect(hdc, &rest, self.canvas_brush);
-            }
-            let _ = EndPaint(self.hwnd, &ps);
-        }
-        res
     }
 
     fn draw_pill_btn(&self, r: RECT, text: &str, primary: bool, hovered: bool) {
@@ -1650,12 +1602,17 @@ impl Renderer {
         );
     }
 
-    fn draw_hub_glyph(&self, r: RECT, col: D2D1_COLOR_F) {
+    fn draw_hub_glyph(&self, r: RECT, col: D2D1_COLOR_F, accent: bool) {
         let cx = (r.left + r.right) as f32 * 0.5;
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let s = 4.2;
+        let ember = if accent {
+            D2dTheme::rgb(249, 115, 22)
+        } else {
+            D2dTheme::rgb(214, 114, 52)
+        };
         self.fill_rrect(frect(cx - 5.5, cy - 5.5, cx - 5.5 + s, cy - 5.5 + s), 1.2, col);
-        self.fill_rrect(frect(cx + 1.3, cy - 5.5, cx + 1.3 + s, cy - 5.5 + s), 1.2, col);
+        self.fill_rrect(frect(cx + 1.3, cy - 5.5, cx + 1.3 + s, cy - 5.5 + s), 1.2, ember);
         self.fill_rrect(frect(cx - 5.5, cy + 1.3, cx - 5.5 + s, cy + 1.3 + s), 1.2, col);
         self.draw_rrect(frect(cx + 1.3, cy + 1.3, cx + 1.3 + s, cy + 1.3 + s), 1.2, col, 1.2, false);
     }
@@ -1691,11 +1648,6 @@ impl Renderer {
         let cy = (r.top + r.bottom) as f32 * 0.5;
         match idx {
             0 => {
-                // Picture-in-Picture glyph
-                self.draw_rrect(frect(cx - 6.0, cy - 4.5, cx + 6.0, cy + 4.5), 1.5, col, 1.25, false);
-                self.fill_rrect(frect(cx - 0.2, cy - 0.2, cx + 4.6, cy + 3.3), 1.0, col);
-            }
-            1 => {
                 if active_is_web {
                     // Browser Back arrow glyph (Alt+Left) for WebView2 tabs
                     self.draw_line(cx - 5.0, cy, cx + 5.0, cy, col, 1.35);
@@ -1709,25 +1661,25 @@ impl Renderer {
                     self.draw_line(cx + 5.5, cy - 5.5, cx + 5.5, cy - 2.0, col, 1.3);
                 }
             }
-            2 => {
+            1 => {
                 // Refresh / Reattach glyph (gap uses live button background -> zero dark square artifact on hover)
                 self.draw_rrect(frect(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5), 4.5, col, 1.25, false);
                 self.fill_rect(frect(cx + 1.0, cy - 5.5, cx + 6.0, cy), bg_col);
                 self.draw_line(cx + 2.0, cy - 4.5, cx + 5.0, cy - 4.5, col, 1.3);
                 self.draw_line(cx + 5.0, cy - 4.5, cx + 5.0, cy - 1.5, col, 1.3);
             }
-            3 => {
+            2 => {
                 // Settings sliders glyph
                 self.draw_line(cx - 5.5, cy - 3.0, cx + 5.5, cy - 3.0, col, 1.25);
                 self.draw_line(cx - 5.5, cy + 3.0, cx + 5.5, cy + 3.0, col, 1.25);
                 self.fill_circle(cx - 2.0, cy - 3.0, 2.0, col);
                 self.fill_circle(cx + 2.2, cy + 3.0, 2.0, col);
             }
-            4 => {
+            3 => {
                 // Minimize
                 self.draw_line(cx - 5.0, cy, cx + 5.0, cy, col, 1.2);
             }
-            5 => {
+            4 => {
                 // Maximize / Restore
                 if is_max {
                     self.draw_rrect(frect(cx - 4.5, cy - 2.5, cx + 2.5, cy + 4.5), 1.0, col, 1.2, false);
@@ -1737,7 +1689,7 @@ impl Renderer {
                     self.draw_rrect(frect(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5), 1.0, col, 1.2, false);
                 }
             }
-            6 => {
+            5 => {
                 // Close
                 self.draw_line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, col, 1.25);
                 self.draw_line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, col, 1.25);
