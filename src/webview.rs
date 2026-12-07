@@ -4,27 +4,31 @@ use crate::favicon;
 use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ICoreWebView2ContainsFullScreenElementChangedEventHandler, ICoreWebView2Controller,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+    ICoreWebView2DOMContentLoadedEventHandler,
     ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions, ICoreWebView2FaviconChangedEventHandler,
     ICoreWebView2IsDocumentPlayingAudioChangedEventHandler, ICoreWebView2IsMutedChangedEventHandler,
     ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
-    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2ProcessFailedEventHandler,
-    ICoreWebView2Profile3, ICoreWebView2Settings3, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2SourceChangedEventHandler, ICoreWebView2WebMessageReceivedEventHandler,
-    ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_13, ICoreWebView2_15,
-    ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2PermissionRequestedEventHandler,
+    ICoreWebView2ProcessFailedEventHandler, ICoreWebView2Profile3, ICoreWebView2Settings3,
+    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
+    ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventHandler,
+    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3,
+    ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
@@ -39,11 +43,13 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
+    FaviconChangedEventHandler,
     GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -66,6 +72,9 @@ pub const WM_WEBVIEW_BROWSER_EXITED: u32 = WM_USER + 225;
 pub const WM_WEBVIEW_TAB_STATE: u32 = WM_USER + 227;
 pub const WM_WEBVIEW_PREV_EXITED: u32 = WM_USER + 228;
 pub const WM_WEBVIEW_TAB_SUSPEND_RETRY: u32 = WM_USER + 229;
+pub const WM_WEBVIEW_FOCUS_TAB: u32 = WM_USER + 234;
+pub const WM_WEBVIEW_COSMETIC_PICKED: u32 = WM_USER + 235;
+pub const WM_ADBLOCK_ENGINE_READY: u32 = WM_USER + 236;
 
 static NEXT_SLOT_ID: AtomicU32 = AtomicU32::new(1);
 static WEB_HOST_CLS_ONCE: std::sync::Once = std::sync::Once::new();
@@ -80,7 +89,7 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --disk-cache-size=268435456 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=512";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --disk-cache-size=167772160 --media-cache-size=67108864 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=384";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
@@ -199,14 +208,31 @@ unsafe fn sync_web_resource_filters(
 
 static AUTO_BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn ensure_adblock_warmed_if_enabled(adblock_enabled: bool) {
+fn ensure_adblock_warmed_if_enabled(adblock_enabled: bool, hub_hwnd: HWND) {
     if adblock_enabled {
-        adblock::warm_engine_async();
+        let hub_raw = hub_hwnd.0 as isize;
+        adblock::warm_engine_async_notify(Some(Box::new(move || unsafe {
+            let _ = PostMessageW(
+                HWND(hub_raw as *mut _),
+                WM_ADBLOCK_ENGINE_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        })));
         if !adblock::has_cached_lists_on_disk()
             && !AUTO_BOOTSTRAP_STARTED.swap(true, Ordering::SeqCst)
         {
-            std::thread::spawn(|| {
-                let _ = adblock::update_all_filter_lists(|_, _, _| {});
+            std::thread::spawn(move || {
+                if adblock::update_all_filter_lists(|_, _, _| {}).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hub_raw as *mut _),
+                            WM_ADBLOCK_ENGINE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             });
         }
     }
@@ -225,6 +251,8 @@ pub struct WebOptConfig {
     pub sponsorblock_enabled: bool,
     pub yt_codec_mode: String, // "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
     pub optimize_media: bool,
+    pub whitelisted_hosts: Vec<String>,
+    pub custom_cosmetic: HashMap<String, Vec<String>>,
 }
 
 impl WebOptConfig {
@@ -234,6 +262,68 @@ impl WebOptConfig {
             sponsorblock_enabled: cfg.web_sponsorblock_enabled,
             yt_codec_mode: cfg.yt_codec_mode.clone(),
             optimize_media: cfg.web_optimize_media,
+            whitelisted_hosts: cfg
+                .adblock_whitelisted_hosts
+                .iter()
+                .map(|h| HubConfig::normalize_host_key(h))
+                .filter(|h| !h.is_empty())
+                .collect(),
+            custom_cosmetic: cfg.adblock_custom_cosmetic.clone(),
+        }
+    }
+
+    pub fn is_host_whitelisted(&self, host: &str) -> bool {
+        let key = HubConfig::normalize_host_key(host);
+        if key.is_empty() {
+            return false;
+        }
+        self.whitelisted_hosts
+            .iter()
+            .any(|w| adblock::host_matches_domain(&key, w))
+    }
+
+    pub fn is_adblock_active_for_host(&self, host: &str) -> bool {
+        self.adblock_enabled && !self.is_host_whitelisted(host)
+    }
+
+    pub fn custom_cosmetic_css_for_host(&self, host: &str) -> String {
+        let key = HubConfig::normalize_host_key(host);
+        if key.is_empty() {
+            return String::new();
+        }
+        let mut selectors: Vec<&str> = Vec::new();
+        for (domain, rules) in &self.custom_cosmetic {
+            let dk = HubConfig::normalize_host_key(domain);
+            if !dk.is_empty() && adblock::host_matches_domain(&key, &dk) {
+                for r in rules {
+                    let s = r.trim();
+                    if !s.is_empty()
+                        && !s.contains('{')
+                        && !s.contains('}')
+                        && !s.contains(';')
+                        && !s.contains('<')
+                        && !s.contains('@')
+                        && !s.contains("/*")
+                        && !s.contains("*/")
+                        && !s.contains('\n')
+                        && !s.contains('\r')
+                        && !selectors.contains(&s)
+                    {
+                        selectors.push(s);
+                    }
+                }
+            }
+        }
+        if selectors.is_empty() {
+            String::new()
+        } else {
+            // Emit one rule per selector so a single malformed custom selector never invalidates sibling rules!
+            let mut out = String::new();
+            for s in selectors {
+                out.push_str(s);
+                out.push_str("{display:none!important;}\n");
+            }
+            out
         }
     }
 }
@@ -249,6 +339,12 @@ pub struct WebTabSlot {
     pub doc_script_ids: Rc<RefCell<Vec<String>>>,
     pub doc_script_gen: Rc<RefCell<u32>>,
     filter_mode: Rc<RefCell<AdblockFilterMode>>,
+    pub app_origin_host: Rc<RefCell<String>>,
+    pub current_host: Rc<RefCell<String>>,
+    pub blocked_count: Arc<AtomicU32>,
+    pub recent_blocked: Arc<Mutex<VecDeque<String>>>,
+    pub last_block_notify_ms: Arc<AtomicU64>,
+    pub picker_armed: Arc<AtomicBool>,
     pub pending_live_opts: RefCell<Option<WebOptConfig>>,
     pub is_suspended: Arc<AtomicBool>,
     pub suspend_pending: Arc<AtomicBool>,
@@ -660,6 +756,7 @@ impl WebTabSlot {
         let wv = {
             let mut b = slot.borrow_mut();
             b.url = url.to_string();
+            *b.app_origin_host.borrow_mut() = extract_http_host(url);
             b.webview.clone()
         };
         if let Some(wv) = wv {
@@ -702,11 +799,283 @@ impl WebTabSlot {
         }
     }
 
+    /// Non-COM snapshot of this tab's live AdBlock state: (current_host, blocked_count, recent_blocked_items, filter_mode_label).
+    pub fn adblock_snapshot_rc(slot: &Rc<RefCell<WebTabSlot>>) -> (String, u32, Vec<String>, &'static str) {
+        let b = slot.borrow();
+        let host = {
+            let h = b.current_host.borrow().clone();
+            if h.is_empty() {
+                extract_http_host(&b.url)
+            } else {
+                h
+            }
+        };
+        let count = b.blocked_count.load(Ordering::Relaxed);
+        let recent = b
+            .recent_blocked
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        let mode = match *b.filter_mode.borrow() {
+            AdblockFilterMode::Off => "Tạm tắt",
+            AdblockFilterMode::FastTargeted => "FastTargeted · 0 IPC Media",
+            AdblockFilterMode::FullAbp => "FullAbp · 6 bộ lọc",
+        };
+        (host, count, recent, mode)
+    }
+
+    /// Launches interactive Element Picker inside the active WebView2 tab (hover highlight + click to hide permanently; ESC/right-click cancels).
+    pub fn start_element_picker_rc(slot: &Rc<RefCell<WebTabSlot>>) {
+        let (wv, picker_armed) = {
+            let b = slot.borrow();
+            if b.closed || b.is_suspended.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(wv) = b.webview.clone() else {
+                return;
+            };
+            (wv, b.picker_armed.clone())
+        };
+        picker_armed.store(true, Ordering::SeqCst);
+        let js = r#"(function(){
+          try {
+            if (window.__rhStopPicker) { window.__rhStopPicker(false); }
+            var shield = document.createElement('div');
+            shield.id = '__rh_picker_shield';
+            shield.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483645;background:transparent;cursor:crosshair;';
+            var box = document.createElement('div');
+            box.id = '__rh_picker_box';
+            box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #f43f5e;background:rgba(244,63,94,0.16);border-radius:4px;box-sizing:border-box;display:none;transition:all 40ms ease;';
+            var bar = document.createElement('div');
+            bar.id = '__rh_picker_bar';
+            bar.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:8px 14px;border-radius:10px;background:rgba(16,18,24,0.95);color:#f3f4f6;border:1px solid rgba(244,63,94,0.55);font:500 12.5px "Segoe UI",sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.55);max-width:86vw;';
+            var lbl = document.createElement('span');
+            lbl.textContent = 'RustHub Element Picker · Di chuột và click phần tử muốn ẩn (ESC để hủy)';
+            lbl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:66vw;';
+            var cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.textContent = 'Hủy (ESC)';
+            cancelBtn.style.cssText = 'padding:3px 9px;border-radius:6px;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.1);color:#fff;cursor:pointer;font:600 11.5px "Segoe UI",sans-serif;flex-shrink:0;';
+            bar.appendChild(lbl);
+            bar.appendChild(cancelBtn);
+            var rootEl = document.body || document.documentElement;
+            rootEl.appendChild(shield);
+            rootEl.appendChild(box);
+            rootEl.appendChild(bar);
+            var curEl = null;
+
+            function elementUnder(x, y) {
+              shield.style.pointerEvents = 'none';
+              var el = document.elementFromPoint(x, y);
+              shield.style.pointerEvents = 'auto';
+              return el;
+            }
+
+            function isSafeIdent(s) {
+              return typeof s === 'string'
+                && s.length >= 1
+                && s.length <= 48
+                && /^(?:[A-Za-z_]|-[A-Za-z_-])[A-Za-z0-9_-]*$/.test(s);
+            }
+            function nthOfType(el) {
+              if (!el || !el.parentElement) return 1;
+              var tag = el.tagName;
+              var idx = 0;
+              var kids = el.parentElement.children;
+              for (var i = 0; i < kids.length; i++) {
+                if (kids[i].tagName === tag) {
+                  idx++;
+                  if (kids[i] === el) return idx;
+                }
+              }
+              return 1;
+            }
+            function buildPart(el) {
+              if (!el || el.nodeType !== 1) return '';
+              var tag = el.tagName.toLowerCase();
+              if (el.id && isSafeIdent(el.id)) {
+                return '#' + el.id;
+              }
+              var cls = [];
+              if (el.classList && el.classList.length) {
+                for (var i = 0; i < el.classList.length && cls.length < 2; i++) {
+                  var c = el.classList[i];
+                  if (isSafeIdent(c) && c.length >= 2 && c.length <= 36 && c.indexOf('__rh_') !== 0) {
+                    cls.push('.' + c);
+                  }
+                }
+              }
+              if (cls.length) return tag + cls.join('');
+              return tag + ':nth-of-type(' + nthOfType(el) + ')';
+            }
+            function buildSelector(el) {
+              var parts = [];
+              var node = el;
+              var anchoredId = false;
+              for (var depth = 0; node && node.nodeType === 1 && depth < 8; depth++) {
+                var tag = node.tagName.toLowerCase();
+                if (tag === 'html') break;
+                if (tag === 'body') {
+                  parts.unshift('body');
+                  break;
+                }
+                var p = buildPart(node);
+                if (!p) break;
+                parts.unshift(p);
+                if (p.charAt(0) === '#') {
+                  anchoredId = true;
+                  break;
+                }
+                node = node.parentElement;
+              }
+              if (!anchoredId && parts.length && parts[0] !== 'body' && parts.length < 4 && node && node.tagName && node.tagName.toLowerCase() === 'body') {
+                parts.unshift('body');
+              }
+              var sel = parts.join(' > ');
+              if (sel.length > 220) {
+                while (parts.length > 1 && parts.join(' > ').length > 220) { parts.shift(); }
+                sel = parts.join(' > ');
+              }
+              if (!/[#.\[:]/.test(sel)) return '';
+              return sel;
+            }
+            function updateBox(el) {
+              if (!el || !el.isConnected) { box.style.display = 'none'; return; }
+              var r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) { box.style.display = 'none'; return; }
+              box.style.display = 'block';
+              box.style.left = r.left + 'px';
+              box.style.top = r.top + 'px';
+              box.style.width = Math.max(2, r.width) + 'px';
+              box.style.height = Math.max(2, r.height) + 'px';
+            }
+            function stop(notifyCancel) {
+              document.removeEventListener('mousemove', onMove, true);
+              document.removeEventListener('pointerdown', onSwallow, true);
+              document.removeEventListener('mousedown', onSwallow, true);
+              document.removeEventListener('pointerup', onSwallow, true);
+              document.removeEventListener('mouseup', onSwallow, true);
+              document.removeEventListener('click', onClick, true);
+              document.removeEventListener('contextmenu', onCancel, true);
+              document.removeEventListener('keydown', onKey, true);
+              window.removeEventListener('scroll', onScrollOrResize, true);
+              window.removeEventListener('resize', onScrollOrResize, true);
+              if (shield.parentNode) shield.remove();
+              if (box.parentNode) box.remove();
+              if (bar.parentNode) bar.remove();
+              delete window.__rhStopPicker;
+              if (notifyCancel && window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                try { window.chrome.webview.postMessage({ type: 'custom_cosmetic_cancel' }); } catch(e) {}
+              }
+            }
+            function onScrollOrResize() {
+              if (curEl) updateBox(curEl);
+            }
+            function onSwallow(ev) {
+              if (bar.contains(ev.target)) return;
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+            }
+            function onMove(ev) {
+              if (bar.contains(ev.target)) return;
+              var el = elementUnder(ev.clientX, ev.clientY);
+              if (!el || el === shield || el === box || el === bar || bar.contains(el)) return;
+              var tag = el.tagName.toLowerCase();
+              if (tag === 'html' || tag === 'body') { curEl = null; box.style.display = 'none'; return; }
+              curEl = el;
+              updateBox(el);
+              var sel = buildSelector(el);
+              lbl.textContent = 'Ẩn: ' + (sel || tag);
+            }
+            function onClick(ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+              if (bar.contains(ev.target)) { stop(true); return; }
+              var target = curEl || elementUnder(ev.clientX, ev.clientY);
+              if (!target || target.nodeType !== 1) { stop(true); return; }
+              var tag = target.tagName.toLowerCase();
+              if (tag === 'html' || tag === 'body') { stop(true); return; }
+              var sel = buildSelector(target);
+              if (!sel) { stop(true); return; }
+              try {
+                if (!target.matches || !target.matches(sel)) { stop(true); return; }
+                // Guard against overly broad selectors lacking #id/.class that could blank an entire site!
+                if (sel.indexOf('#') === -1 && sel.indexOf('.') === -1 && document.querySelectorAll(sel).length > 24) {
+                  stop(true);
+                  return;
+                }
+              } catch(e) { stop(true); return; }
+              stop(false);
+              try {
+                var st = document.getElementById('__rh_custom_css');
+                if (!st) {
+                  st = document.createElement('style');
+                  st.id = '__rh_custom_css';
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                st.textContent = (st.textContent ? st.textContent + '\n' : '') + sel + '{display:none!important;}';
+              } catch(e) {}
+              if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                try {
+                  window.chrome.webview.postMessage({ type: 'custom_cosmetic_add', selector: sel });
+                } catch(e) {}
+              }
+            }
+            function onCancel(ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+              stop(true);
+            }
+            function onKey(ev) {
+              if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+                stop(true);
+              }
+            }
+            cancelBtn.onclick = function(ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              stop(true);
+            };
+            window.__rhStopPicker = stop;
+            document.addEventListener('mousemove', onMove, true);
+            document.addEventListener('pointerdown', onSwallow, true);
+            document.addEventListener('mousedown', onSwallow, true);
+            document.addEventListener('pointerup', onSwallow, true);
+            document.addEventListener('mouseup', onSwallow, true);
+            document.addEventListener('click', onClick, true);
+            document.addEventListener('contextmenu', onCancel, true);
+            document.addEventListener('keydown', onKey, true);
+            window.addEventListener('scroll', onScrollOrResize, true);
+            window.addEventListener('resize', onScrollOrResize, true);
+          } catch(e) {}
+        })();"#;
+        let wjs = to_wide(js);
+        unsafe {
+            let _ = wv.ExecuteScript(PCWSTR(wjs.as_ptr()), None);
+        }
+    }
+
     /// Push updated adblock / sponsorblock / codec / media optimization settings to an already-open WebView2 tab
     /// AND re-register the document-start script so Ctrl+R reload preserves the new settings!
     /// Drops RefCell borrow BEFORE calling COM; defers application while suspended so sleeping tabs never wake!
     pub fn apply_live_options_rc(slot: &Rc<RefCell<WebTabSlot>>, opt: &WebOptConfig) {
-        let (wv, doc_ids, doc_gen, filter_mode) = {
+        Self::apply_live_options_rc_with_reload(slot, opt, false);
+    }
+
+    /// Same as `apply_live_options_rc`, optionally invoking `wv.Reload()` strictly INSIDE
+    /// `AddScriptToExecuteOnDocumentCreatedCompletedHandler` so reloaded pages never race script registration!
+    pub fn apply_live_options_rc_with_reload(
+        slot: &Rc<RefCell<WebTabSlot>>,
+        opt: &WebOptConfig,
+        reload_after: bool,
+    ) {
+        let (wv, doc_ids, doc_gen, filter_mode, host_cell) = {
             let b = slot.borrow();
             if b.closed {
                 return;
@@ -723,22 +1092,66 @@ impl WebTabSlot {
                 b.doc_script_ids.clone(),
                 b.doc_script_gen.clone(),
                 b.filter_mode.clone(),
+                b.current_host.clone(),
             )
         };
-        let host = current_webview_host(&wv);
+        let host = {
+            let live = current_webview_host(&wv);
+            if !live.is_empty() {
+                *host_cell.borrow_mut() = live.clone();
+                live
+            } else {
+                host_cell.borrow().clone()
+            }
+        };
+        let site_adblock_on = opt.is_adblock_active_for_host(&host);
+        let post_action = if reload_after {
+            PostScriptAction::Reload
+        } else {
+            PostScriptAction::None
+        };
         unsafe {
-            sync_web_resource_filters(&wv, &filter_mode, opt.adblock_enabled, &host);
-            register_document_start_script(&wv, opt, doc_ids, doc_gen, None);
+            sync_web_resource_filters(&wv, &filter_mode, site_adblock_on, &host);
+            register_document_start_script(&wv, opt, doc_ids, doc_gen, post_action);
         }
-        let js = format!(
-            "window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
-            opt.adblock_enabled, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media
-        );
-        let wjs = to_wide(&js);
-        unsafe {
-            let _ = wv.ExecuteScript(PCWSTR(wjs.as_ptr()), None);
+        if !reload_after {
+            let wl_json = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
+            let js = format!(
+                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
+                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media
+            );
+            let wjs = to_wide(&js);
+            unsafe {
+                let _ = wv.ExecuteScript(PCWSTR(wjs.as_ptr()), None);
+            }
+            inject_cosmetic_css(&wv, &host, opt);
         }
-        inject_cosmetic_css(&wv, &host, opt.adblock_enabled);
+    }
+
+    /// Lightweight cosmetic-CSS-only refresh called when the background 6-list AdBlock engine finishes compiling!
+    pub fn refresh_cosmetic_only_rc(slot: &Rc<RefCell<WebTabSlot>>, opt: &WebOptConfig) {
+        let (wv, host) = {
+            let b = slot.borrow();
+            if b.closed {
+                return;
+            }
+            if b.is_suspended.load(Ordering::Relaxed) || b.suspend_pending.load(Ordering::Relaxed) {
+                // Defer to wake-up so sleeping tabs also pick up newly compiled/updated 6-list cosmetic CSS!
+                *b.pending_live_opts.borrow_mut() = Some(opt.clone());
+                return;
+            }
+            let Some(wv) = b.webview.clone() else {
+                return;
+            };
+            let h = b.current_host.borrow().clone();
+            (wv, h)
+        };
+        let eff_host = if host.is_empty() {
+            current_webview_host(&wv)
+        } else {
+            host
+        };
+        inject_cosmetic_css(&wv, &eff_host, opt);
     }
 
     pub fn close_rc(slot: &Rc<RefCell<WebTabSlot>>) {
@@ -799,6 +1212,7 @@ impl WebTabSlot {
 /// - Shares ONE single `ICoreWebView2Environment` across all Web tabs (saves ~400-800 MB RAM).
 /// - Dedicated WebView2-only AdBlock (ABPVN + uBlock Origin + EasyList), SponsorBlock (k-anonymity),
 ///   YouTube Codec controller, Ambient Mode killer, off-screen social feed video pauser, and HTML5 Fullscreen.
+#[derive(Clone)]
 pub struct SharedWebEngine {
     hub_hwnd: HWND,
     env: Rc<RefCell<Option<ICoreWebView2Environment>>>,
@@ -811,6 +1225,7 @@ pub struct SharedWebEngine {
     pending_slots: Rc<RefCell<Vec<Rc<RefCell<WebTabSlot>>>>>,
     opts: Rc<RefCell<WebOptConfig>>,
     sb_queue: Arc<Mutex<VecDeque<(String, String)>>>,
+    cosmetic_queue: Arc<Mutex<VecDeque<(String, String)>>>,
 }
 
 impl SharedWebEngine {
@@ -827,6 +1242,7 @@ impl SharedWebEngine {
             pending_slots: Rc::new(RefCell::new(Vec::new())),
             opts: Rc::new(RefCell::new(WebOptConfig::from_hub_config(cfg))),
             sb_queue: Arc::new(Mutex::new(VecDeque::new())),
+            cosmetic_queue: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -861,7 +1277,12 @@ impl SharedWebEngine {
         if *self.last_released_pid.borrow() == pid {
             *self.last_released_pid.borrow_mut() = 0;
         }
-        self.pending_slots.borrow_mut().retain(|s| !s.borrow().closed);
+        self.pending_slots
+            .borrow_mut()
+            .retain(|s| {
+                let b = s.borrow();
+                !b.closed && b.error.is_none()
+            });
         if !self.pending_slots.borrow().is_empty() {
             self.ensure_env_started();
         }
@@ -877,9 +1298,19 @@ impl SharedWebEngine {
         out
     }
 
+    pub fn take_pending_cosmetic_picks(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.cosmetic_queue.lock() {
+            while let Some(item) = q.pop_front() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     pub fn update_options(&self, cfg: &HubConfig) {
         *self.opts.borrow_mut() = WebOptConfig::from_hub_config(cfg);
-        ensure_adblock_warmed_if_enabled(cfg.web_adblock_enabled);
+        ensure_adblock_warmed_if_enabled(cfg.web_adblock_enabled, self.hub_hwnd);
     }
 
     pub fn current_options(&self) -> WebOptConfig {
@@ -911,6 +1342,7 @@ impl SharedWebEngine {
         if prev != 0 {
             *self.last_released_pid.borrow_mut() = prev;
         }
+        self.pending_slots.borrow_mut().clear();
         *self.env.borrow_mut() = None;
         *self.browser_pid.borrow_mut() = 0;
         *self.initializing.borrow_mut() = false;
@@ -960,6 +1392,7 @@ impl SharedWebEngine {
         };
 
         let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+        let init_host = extract_http_host(url);
         let slot = Rc::new(RefCell::new(WebTabSlot {
             slot_id,
             tab_id: tab_id.to_string(),
@@ -971,6 +1404,12 @@ impl SharedWebEngine {
             doc_script_ids: Rc::new(RefCell::new(Vec::new())),
             doc_script_gen: Rc::new(RefCell::new(0)),
             filter_mode: Rc::new(RefCell::new(AdblockFilterMode::Off)),
+            app_origin_host: Rc::new(RefCell::new(init_host.clone())),
+            current_host: Rc::new(RefCell::new(init_host)),
+            blocked_count: Arc::new(AtomicU32::new(0)),
+            recent_blocked: Arc::new(Mutex::new(VecDeque::new())),
+            last_block_notify_ms: Arc::new(AtomicU64::new(0)),
+            picker_armed: Arc::new(AtomicBool::new(false)),
             pending_live_opts: RefCell::new(None),
             is_suspended: Arc::new(AtomicBool::new(false)),
             suspend_pending: Arc::new(AtomicBool::new(false)),
@@ -1000,7 +1439,7 @@ impl SharedWebEngine {
 
         // Kick off non-blocking AdBlock warmup AFTER ensure_env_started() so msedgewebview2.exe boot
         // overlaps the off-thread 6-list parse with 0 ms UI stall!
-        ensure_adblock_warmed_if_enabled(self.opts.borrow().adblock_enabled);
+        ensure_adblock_warmed_if_enabled(self.opts.borrow().adblock_enabled, self.hub_hwnd);
         slot
     }
 
@@ -1009,7 +1448,11 @@ impl SharedWebEngine {
         let maybe_err = self.last_error.borrow().clone();
         let slots: Vec<_> = self.pending_slots.borrow_mut().drain(..).collect();
         for slot in slots {
-            if slot.borrow().closed {
+            let skip = {
+                let b = slot.borrow();
+                b.closed || b.error.is_some()
+            };
+            if skip {
                 continue;
             }
             if let Some(ref env) = maybe_env {
@@ -1142,6 +1585,7 @@ impl SharedWebEngine {
         let opts_cb = self.opts.clone();
         let env_cb = env.clone();
         let sb_queue_cb = self.sb_queue.clone();
+        let cosmetic_queue_cb = self.cosmetic_queue.clone();
         let bpid_cb = self.browser_pid.clone();
 
         let handler: ICoreWebView2CreateCoreWebView2ControllerCompletedHandler =
@@ -1156,6 +1600,12 @@ impl SharedWebEngine {
                         b.doc_script_ids.clone(),
                         b.doc_script_gen.clone(),
                         b.filter_mode.clone(),
+                        b.app_origin_host.clone(),
+                        b.current_host.clone(),
+                        b.blocked_count.clone(),
+                        b.recent_blocked.clone(),
+                        b.last_block_notify_ms.clone(),
+                        b.picker_armed.clone(),
                     )
                 };
                 if snap.0 {
@@ -1183,6 +1633,12 @@ impl SharedWebEngine {
                     let doc_ids = snap.3;
                     let doc_gen = snap.4;
                     let filter_mode = snap.5;
+                    let origin_host_cell = snap.6;
+                    let cached_host = snap.7;
+                    let blocked_count = snap.8;
+                    let recent_blocked = snap.9;
+                    let last_block_notify_ms = snap.10;
+                    let picker_armed = snap.11;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -1222,19 +1678,25 @@ impl SharedWebEngine {
                                 }
                             }
 
-                            let init_host = adblock::extract_host(&init_url.to_ascii_lowercase()).to_string();
-                            let cached_host = Rc::new(RefCell::new(init_host.clone()));
+                            let init_host = extract_http_host(&init_url);
+                            *cached_host.borrow_mut() = init_host.clone();
                             let top_nav_url = Rc::new(RefCell::new(init_url.clone()));
 
                             // 1. Layer-1 Native Rust Network AdBlock (dual-mode: FastTargeted on YT/Meta = 0 IPC on video chunks; FullAbp on other sites!)
                             let cur_opt = opts_cb.borrow().clone();
-                            sync_web_resource_filters(&wv, &filter_mode, cur_opt.adblock_enabled, &init_host);
+                            let init_ab_on = cur_opt.is_adblock_active_for_host(&init_host);
+                            sync_web_resource_filters(&wv, &filter_mode, init_ab_on, &init_host);
                             attach_network_adblocker(
                                 &wv,
                                 &env_cb,
                                 opts_cb.clone(),
                                 cached_host.clone(),
                                 top_nav_url.clone(),
+                                blocked_count.clone(),
+                                recent_blocked.clone(),
+                                last_block_notify_ms.clone(),
+                                slot_id,
+                                hub,
                             );
 
                             // 2. Layer-3 Per-Host Cosmetic CSS Injection + Navigation/SPA SourceChanged + Dynamic Filter Mode Sync
@@ -1244,33 +1706,57 @@ impl SharedWebEngine {
                                 cached_host.clone(),
                                 top_nav_url,
                                 filter_mode,
+                                blocked_count.clone(),
+                                recent_blocked.clone(),
+                                picker_armed.clone(),
+                                slot_id,
+                                hub,
                             );
 
                             // 3. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
-                            attach_new_window_handler(&wv, opts_cb.clone(), cached_host.clone());
-
-                            // 4. Privacy-preserving Rust SponsorBlock IPC bridge for YouTube
-                            attach_sponsorblock_bridge(
+                            attach_new_window_handler(
                                 &wv,
-                                tab_id_cb.clone(),
-                                hub,
                                 opts_cb.clone(),
-                                sb_queue_cb.clone(),
+                                cached_host.clone(),
+                                blocked_count.clone(),
+                                recent_blocked.clone(),
+                                last_block_notify_ms.clone(),
+                                slot_id,
+                                hub,
                             );
 
-                            // 5. Native browser HTML5 Fullscreen (carries exact slot_id!)
+                            // 4. Unified WebMessage bridge (SponsorBlock k-anonymity + AdBlock telemetry + Element Picker + Notification focus)
+                            attach_web_message_bridge(
+                                &wv,
+                                tab_id_cb.clone(),
+                                slot_id,
+                                hub,
+                                opts_cb.clone(),
+                                cached_host.clone(),
+                                sb_queue_cb.clone(),
+                                cosmetic_queue_cb.clone(),
+                                picker_armed,
+                                blocked_count,
+                                recent_blocked,
+                                last_block_notify_ms,
+                            );
+
+                            // 5. Same-site HTTPS notification (app origin only) / autoplay / user-gesture clipboard permission handler
+                            attach_permission_handler(&wv, origin_host_cell.clone(), cached_host.clone());
+
+                            // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
 
-                            // 6. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
-                            attach_favicon_handler(&wv, init_host, cached_host, hub);
+                            // 7. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
+                            attach_favicon_handler(&wv, slot_cb.clone(), origin_host_cell, cached_host, hub);
 
-                            // 7. Push-based DocumentTitle / PlayingAudio / Muted events (ZERO 1.6s polling COM IPC!)
+                            // 8. Push-based DocumentTitle / PlayingAudio / Muted events (ZERO 1.6s polling COM IPC!)
                             attach_tab_state_handlers(&wv, slot_cb.clone(), slot_id, hub);
 
-                            // 8. Renderer & BrowserProcessExited crash recovery -> clean error + working Retry button
+                            // 9. Renderer & BrowserProcessExited crash recovery -> clean error + working Retry button
                             attach_process_failed_handler(&wv, slot_cb.clone(), slot_id, hub);
 
-                            // 9. Register Layer-2 Document-Start Script and invoke initial Navigate() strictly INSIDE
+                            // 10. Register Layer-2 Document-Start Script and invoke initial Navigate() strictly INSIDE
                             // its completion handler so codec hooks, ad JSON scrubber, and SponsorBlock ALWAYS execute
                             // before the first document byte parses!
                             register_document_start_script(
@@ -1278,7 +1764,7 @@ impl SharedWebEngine {
                                 &cur_opt,
                                 doc_ids,
                                 doc_gen,
-                                Some(slot_cb.clone()),
+                                PostScriptAction::Navigate(slot_cb.clone()),
                             );
                             let mut pid = 0u32;
                             if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
@@ -1341,12 +1827,19 @@ impl SharedWebEngine {
     }
 }
 
+#[derive(Clone)]
+enum PostScriptAction {
+    None,
+    Navigate(Rc<RefCell<WebTabSlot>>),
+    Reload,
+}
+
 unsafe fn register_document_start_script(
     wv: &ICoreWebView2,
     opt: &WebOptConfig,
     script_ids_cell: Rc<RefCell<Vec<String>>>,
     gen_cell: Rc<RefCell<u32>>,
-    navigate_after: Option<Rc<RefCell<WebTabSlot>>>,
+    post_action: PostScriptAction,
 ) {
     let my_gen = {
         let mut g = gen_cell.borrow_mut();
@@ -1363,7 +1856,7 @@ unsafe fn register_document_start_script(
     let ids_cb = script_ids_cell;
     let gen_cb = gen_cell;
     let wv_cb = wv.clone();
-    let nav_cb = navigate_after.clone();
+    let act_cb = post_action.clone();
     let handler: ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler =
         AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id_str| {
             if hr.is_ok() && !id_str.is_empty() {
@@ -1375,7 +1868,35 @@ unsafe fn register_document_start_script(
                     ids_cb.borrow_mut().push(id_str);
                 }
             }
-            if let Some(ref slot_rc) = nav_cb {
+            match &act_cb {
+                PostScriptAction::None => {}
+                PostScriptAction::Navigate(slot_rc) => {
+                    let target_url = {
+                        let b = slot_rc.borrow();
+                        if b.closed || b.url.is_empty() {
+                            None
+                        } else {
+                            Some(b.url.clone())
+                        }
+                    };
+                    if let Some(u) = target_url {
+                        let w = to_wide(&u);
+                        let _ = wv_cb.Navigate(PCWSTR(w.as_ptr()));
+                    }
+                }
+                PostScriptAction::Reload => {
+                    let _ = wv_cb.Reload();
+                }
+            }
+            Ok(())
+        }));
+    if wv
+        .AddScriptToExecuteOnDocumentCreated(PCWSTR(boot_w.as_ptr()), &handler)
+        .is_err()
+    {
+        match post_action {
+            PostScriptAction::None => {}
+            PostScriptAction::Navigate(slot_rc) => {
                 let target_url = {
                     let b = slot_rc.borrow();
                     if b.closed || b.url.is_empty() {
@@ -1386,27 +1907,11 @@ unsafe fn register_document_start_script(
                 };
                 if let Some(u) = target_url {
                     let w = to_wide(&u);
-                    let _ = wv_cb.Navigate(PCWSTR(w.as_ptr()));
+                    let _ = wv.Navigate(PCWSTR(w.as_ptr()));
                 }
             }
-            Ok(())
-        }));
-    if wv
-        .AddScriptToExecuteOnDocumentCreated(PCWSTR(boot_w.as_ptr()), &handler)
-        .is_err()
-    {
-        if let Some(slot_rc) = navigate_after {
-            let target_url = {
-                let b = slot_rc.borrow();
-                if b.closed || b.url.is_empty() {
-                    None
-                } else {
-                    Some(b.url.clone())
-                }
-            };
-            if let Some(u) = target_url {
-                let w = to_wide(&u);
-                let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+            PostScriptAction::Reload => {
+                let _ = wv.Reload();
             }
         }
     }
@@ -1436,17 +1941,100 @@ fn map_resource_context_bit(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> u16 {
     }
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn summarize_blocked_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    if let Some(after) = clean
+        .strip_prefix("https://")
+        .or_else(|| clean.strip_prefix("http://"))
+    {
+        let no_query = after.split('?').next().unwrap_or(after);
+        if no_query.chars().count() > 54 {
+            let mut s: String = no_query.chars().take(51).collect();
+            s.push_str("...");
+            s
+        } else {
+            no_query.to_string()
+        }
+    } else if clean.chars().count() > 54 {
+        let mut s: String = clean.chars().take(51).collect();
+        s.push_str("...");
+        s
+    } else {
+        clean
+    }
+}
+
+fn record_tab_block_hit(
+    blocked_count: &Arc<AtomicU32>,
+    recent_blocked: &Arc<Mutex<VecDeque<String>>>,
+    last_notify_ms: &Arc<AtomicU64>,
+    slot_id: u32,
+    hub_hwnd: HWND,
+    raw_label: &str,
+) {
+    adblock::record_blocked_hit();
+    let count = blocked_count.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let label = summarize_blocked_label(raw_label);
+    if !label.is_empty() {
+        if let Ok(mut q) = recent_blocked.lock() {
+            if let Some(pos) = q.iter().position(|x| x == &label) {
+                q.remove(pos);
+            }
+            q.push_front(label);
+            while q.len() > 24 {
+                q.pop_back();
+            }
+        }
+    }
+    // Always post immediately on the first blocked item (0 -> 1); coalesce rapid bursts to 250ms!
+    let now = now_epoch_ms();
+    let prev = last_notify_ms.load(Ordering::Relaxed);
+    if count == 1 || now.saturating_sub(prev) >= 250 {
+        last_notify_ms.store(now, Ordering::Relaxed);
+        unsafe {
+            let _ = PostMessageW(
+                hub_hwnd,
+                WM_WEBVIEW_TAB_STATE,
+                WPARAM(slot_id as usize),
+                LPARAM(3),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn attach_network_adblocker(
     wv: &ICoreWebView2,
     env: &ICoreWebView2Environment,
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
+    blocked_count: Arc<AtomicU32>,
+    recent_blocked: Arc<Mutex<VecDeque<String>>>,
+    last_notify_ms: Arc<AtomicU64>,
+    slot_id: u32,
+    hub_hwnd: HWND,
 ) {
     let env_for_req = env.clone();
     let handler: ICoreWebView2WebResourceRequestedEventHandler =
         WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
-            if !opts.borrow().adblock_enabled {
+            let doc_host = cached_host.borrow().clone();
+            if !opts.borrow().is_adblock_active_for_host(&doc_host) {
                 return Ok(());
             }
             let Some(args) = args else {
@@ -1481,11 +2069,16 @@ unsafe fn attach_network_adblocker(
             }
 
             let res_bit = map_resource_context_bit(ctx);
-            // Clone doc_host and drop cached_host RefCell guard BEFORE CreateWebResourceResponse / SetResponse COM calls!
-            let doc_host = cached_host.borrow().clone();
             let eng = adblock::get_or_load_engine();
             if eng.should_block(&uri, doc_host.as_str(), res_bit, false) {
-                adblock::record_blocked_hit();
+                record_tab_block_hit(
+                    &blocked_count,
+                    &recent_blocked,
+                    &last_notify_ms,
+                    slot_id,
+                    hub_hwnd,
+                    &uri,
+                );
                 let reason = to_wide("No Content");
                 let hdrs = to_wide("Access-Control-Allow-Origin: *\r\nContent-Type: text/plain");
                 if let Ok(resp) = env_for_req.CreateWebResourceResponse(
@@ -1504,18 +2097,27 @@ unsafe fn attach_network_adblocker(
     let _ = wv.add_WebResourceRequested(&handler, &mut token);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn attach_cosmetic_and_source_tracker(
     wv: &ICoreWebView2,
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
     filter_mode: Rc<RefCell<AdblockFilterMode>>,
+    blocked_count: Arc<AtomicU32>,
+    recent_blocked: Arc<Mutex<VecDeque<String>>>,
+    picker_armed: Arc<AtomicBool>,
+    slot_id: u32,
+    hub_hwnd: HWND,
 ) {
     // Capture top-level document navigation URL & dynamically switch FastTargeted <-> FullAbp filter mode
     let nav_start_url = top_nav_url.clone();
     let nav_start_host = cached_host.clone();
     let nav_start_opts = opts.clone();
     let nav_start_mode = filter_mode.clone();
+    let nav_start_cnt = blocked_count;
+    let nav_start_rec = recent_blocked;
+    let nav_start_picker = picker_armed;
     let start_handler: ICoreWebView2NavigationStartingEventHandler =
         NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             if let Some(args) = args {
@@ -1524,15 +2126,31 @@ unsafe fn attach_cosmetic_and_source_tracker(
                     let u = raw.to_string().unwrap_or_default();
                     CoTaskMemFree(Some(raw.0 as *const _));
                     if !u.is_empty() {
-                        let lower = u.to_ascii_lowercase();
-                        let h = adblock::extract_host(&lower).to_string();
+                        // Ignore non-HTTP(S) navigations (mailto:, tel:, tg://, about:blank, javascript:)
+                        // so external protocol clicks NEVER corrupt cached_host, downgrade FastTargeted, or wipe blocked_count!
+                        let h = extract_http_host(&u);
+                        if h.is_empty() {
+                            return Ok(());
+                        }
+                        nav_start_picker.store(false, Ordering::SeqCst);
                         *nav_start_url.borrow_mut() = u;
-                        if !h.is_empty() {
-                            *nav_start_host.borrow_mut() = h.clone();
-                            if let Some(wv_cb) = sender {
-                                let ab_on = nav_start_opts.borrow().adblock_enabled;
-                                sync_web_resource_filters(&wv_cb, &nav_start_mode, ab_on, &h);
-                            }
+                        // Reset per-page counter on top-level document navigation so badge reflects current page cleanly!
+                        let had = nav_start_cnt.swap(0, Ordering::Relaxed);
+                        if let Ok(mut q) = nav_start_rec.lock() {
+                            q.clear();
+                        }
+                        *nav_start_host.borrow_mut() = h.clone();
+                        if let Some(wv_cb) = sender {
+                            let ab_on = nav_start_opts.borrow().is_adblock_active_for_host(&h);
+                            sync_web_resource_filters(&wv_cb, &nav_start_mode, ab_on, &h);
+                        }
+                        if had > 0 {
+                            let _ = PostMessageW(
+                                hub_hwnd,
+                                WM_WEBVIEW_TAB_STATE,
+                                WPARAM(slot_id as usize),
+                                LPARAM(3),
+                            );
                         }
                     }
                 }
@@ -1563,9 +2181,16 @@ unsafe fn attach_cosmetic_and_source_tracker(
                     }
                 };
                 if changed {
-                    let ab_enabled = opts_src.borrow().adblock_enabled;
+                    let cur_opt = opts_src.borrow().clone();
+                    let ab_enabled = cur_opt.is_adblock_active_for_host(&new_host);
                     sync_web_resource_filters(&wv, &mode_src, ab_enabled, &new_host);
-                    inject_cosmetic_css(&wv, &new_host, ab_enabled);
+                    inject_cosmetic_css(&wv, &new_host, &cur_opt);
+                    let _ = PostMessageW(
+                        hub_hwnd,
+                        WM_WEBVIEW_TAB_STATE,
+                        WPARAM(slot_id as usize),
+                        LPARAM(3),
+                    );
                 }
             }
             Ok(())
@@ -1573,20 +2198,51 @@ unsafe fn attach_cosmetic_and_source_tracker(
     let mut tok1 = EventRegistrationToken::default();
     let _ = wv.add_SourceChanged(&src_handler, &mut tok1);
 
-    // Apply per-host ABPVN + uBO + EasyList cosmetic stylesheet AND re-sync filter mode (heals canceled/download navigations!)
+    // Inject ABPVN + uBO + EasyList + custom cosmetic stylesheet EARLY on DOMContentLoaded (zero multi-second ad FOUC!)
+    if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+        let opts_dcl = opts.clone();
+        let host_dcl = cached_host.clone();
+        let dcl_handler: ICoreWebView2DOMContentLoadedEventHandler =
+            DOMContentLoadedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv) = sender else {
+                    return Ok(());
+                };
+                let cur_opt = opts_dcl.borrow().clone();
+                let live_host = current_webview_host(&wv);
+                let host = if !live_host.is_empty() {
+                    *host_dcl.borrow_mut() = live_host.clone();
+                    live_host
+                } else {
+                    host_dcl.borrow().clone()
+                };
+                inject_cosmetic_css(&wv, &host, &cur_opt);
+                Ok(())
+            }));
+        let mut tok_dcl = EventRegistrationToken::default();
+        let _ = wv2.add_DOMContentLoaded(&dcl_handler, &mut tok_dcl);
+    }
+
+    // Apply per-host ABPVN + uBO + EasyList + custom cosmetic stylesheet AND re-sync filter mode (heals canceled/download navigations!)
     let mode_nav = filter_mode;
     let nav_handler: ICoreWebView2NavigationCompletedEventHandler =
         NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
                 return Ok(());
             };
-            let enabled = opts.borrow().adblock_enabled;
+            let cur_opt = opts.borrow().clone();
             let host = current_webview_host(&wv);
             if !host.is_empty() {
                 *cached_host.borrow_mut() = host.clone();
+                let enabled = cur_opt.is_adblock_active_for_host(&host);
                 sync_web_resource_filters(&wv, &mode_nav, enabled, &host);
             }
-            inject_cosmetic_css(&wv, &host, enabled);
+            inject_cosmetic_css(&wv, &host, &cur_opt);
+            let _ = PostMessageW(
+                hub_hwnd,
+                WM_WEBVIEW_TAB_STATE,
+                WPARAM(slot_id as usize),
+                LPARAM(3),
+            );
             Ok(())
         }));
     let mut tok2 = EventRegistrationToken::default();
@@ -1595,7 +2251,8 @@ unsafe fn attach_cosmetic_and_source_tracker(
 
 unsafe fn attach_favicon_handler(
     wv: &ICoreWebView2,
-    init_host: String,
+    slot: Rc<RefCell<WebTabSlot>>,
+    origin_host_cell: Rc<RefCell<String>>,
     cached_host: Rc<RefCell<String>>,
     hub_hwnd: HWND,
 ) {
@@ -1611,7 +2268,37 @@ unsafe fn attach_favicon_handler(
                 return Ok(());
             };
             let cur_host = cached_host.borrow().clone();
-            let orig_host = init_host.clone();
+            if cur_host.is_empty() {
+                return Ok(());
+            }
+            let init_host = origin_host_cell.borrow().clone();
+            let mut targets = Vec::with_capacity(2);
+            if !favicon::is_live_host_settled(&cur_host) {
+                targets.push(cur_host.clone());
+            }
+            // Only mirror favicon onto apex/www./m./web. aliases of the EXACT same host so multi-service
+            // subdomains (mail.google.com vs accounts.google.com, music.youtube.com vs www.youtube.com) NEVER overwrite each other!
+            if !init_host.is_empty()
+                && init_host != cur_host
+                && canonical_favicon_alias_host(&init_host)
+                    .eq_ignore_ascii_case(canonical_favicon_alias_host(&cur_host))
+                && !favicon::is_live_host_settled(&init_host)
+            {
+                targets.push(init_host);
+            }
+            if targets.is_empty() {
+                // Already have a settled clean cached icon for this host -> 0 COM IPC, 0 disk I/O on unread-dot flashes!
+                return Ok(());
+            }
+            // Never capture transient unread-dot / "(3)" badge favicons when the page title shows unread activity!
+            let title = slot
+                .try_borrow()
+                .map(|b| b.last_title.clone())
+                .unwrap_or_default();
+            let (unread_cnt, unread_dot) = crate::dock::parse_unread_from_title(&title, true);
+            if unread_cnt > 0 || unread_dot {
+                return Ok(());
+            }
             let get_cb = GetFaviconCompletedHandler::create(Box::new(move |hr, stream_opt| {
                 if hr.is_err() {
                     return Ok(());
@@ -1639,18 +2326,7 @@ unsafe fn attach_favicon_handler(
                     bytes.extend_from_slice(&chunk[..n]);
                 }
                 if favicon::is_valid_wic_image(&bytes) {
-                    if !cur_host.is_empty() {
-                        favicon::save_favicon_bytes(&cur_host, &bytes, hub_hwnd);
-                    }
-                    // Only mirror favicon onto apex/www./m./web. aliases of the EXACT same host so multi-service
-                    // subdomains (mail.google.com vs accounts.google.com, music.youtube.com vs www.youtube.com) NEVER overwrite each other!
-                    if !orig_host.is_empty()
-                        && orig_host != cur_host
-                        && canonical_favicon_alias_host(&orig_host)
-                            .eq_ignore_ascii_case(canonical_favicon_alias_host(&cur_host))
-                    {
-                        favicon::save_favicon_bytes(&orig_host, &bytes, hub_hwnd);
-                    }
+                    favicon::save_favicon_if_missing_async(targets, bytes, hub_hwnd);
                 }
                 Ok(())
             }));
@@ -1854,10 +2530,16 @@ unsafe fn attach_process_failed_handler(
 
 /// Keep normal `target="_blank"` clicks cleanly inside the Hub tab (preserving Alt+Left & ABPVN AdBlock),
 /// silently drop ad-domain popups via the AdBlock engine, and let OAuth sign-in / Messenger call windows open natively.
+#[allow(clippy::too_many_arguments)]
 unsafe fn attach_new_window_handler(
     wv: &ICoreWebView2,
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
+    blocked_count: Arc<AtomicU32>,
+    recent_blocked: Arc<Mutex<VecDeque<String>>>,
+    last_notify_ms: Arc<AtomicU64>,
+    slot_id: u32,
+    hub_hwnd: HWND,
 ) {
     let handler: ICoreWebView2NewWindowRequestedEventHandler =
         NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
@@ -1901,19 +2583,34 @@ unsafe fn attach_new_window_handler(
                     || lower.contains("instagram.com/call");
 
             if !allow_native_popup {
+                let doc_host = cached_host.borrow().clone();
+                let ab_active = opts.borrow().is_adblock_active_for_host(&doc_host);
                 // Silently drop unsolicited script-triggered popups/popunders without hijacking the active tab!
                 if !user_initiated {
                     let _ = args.SetHandled(true);
-                    adblock::record_blocked_hit();
+                    if ab_active {
+                        let lbl = if uri.is_empty() {
+                            "popup:about:blank".to_string()
+                        } else {
+                            format!("popup:{uri}")
+                        };
+                        record_tab_block_hit(
+                            &blocked_count,
+                            &recent_blocked,
+                            &last_notify_ms,
+                            slot_id,
+                            hub_hwnd,
+                            &lbl,
+                        );
+                    }
                     return Ok(());
                 }
                 if lower.starts_with("http://") || lower.starts_with("https://") {
-                    let block_popup = if opts.borrow().adblock_enabled {
-                        let doc_host = cached_host.borrow().clone();
+                    let block_popup = if ab_active {
                         adblock::get_or_load_engine().should_block(
                             &uri,
                             &doc_host,
-                            adblock::RES_SUBDOCUMENT,
+                            adblock::RES_POPUP,
                             false,
                         )
                     } else {
@@ -1921,7 +2618,14 @@ unsafe fn attach_new_window_handler(
                     };
                     if block_popup {
                         let _ = args.SetHandled(true);
-                        adblock::record_blocked_hit();
+                        record_tab_block_hit(
+                            &blocked_count,
+                            &recent_blocked,
+                            &last_notify_ms,
+                            slot_id,
+                            hub_hwnd,
+                            &format!("popup:{uri}"),
+                        );
                     } else {
                         // Preserve window.opener for explicit user-initiated sized dialogs (e.g. window.open(..., "width=500,height=700")),
                         // while keeping regular target="_blank" link clicks inside the Hub tab!
@@ -1943,29 +2647,103 @@ unsafe fn attach_new_window_handler(
     let _ = wv.add_NewWindowRequested(&handler, &mut token);
 }
 
-static SB_ACTIVE_FETCHES: AtomicUsize = AtomicUsize::new(0);
+/// Grants smooth same-site HTTPS Autoplay and user-initiated Clipboard permissions,
+/// while restricting silent Notification auto-grant strictly to the tab's configured app site
+/// (so external links clicked inside Messenger/Facebook/YouTube still prompt cleanly via WebView2!).
+unsafe fn attach_permission_handler(
+    wv: &ICoreWebView2,
+    origin_host_cell: Rc<RefCell<String>>,
+    cached_host: Rc<RefCell<String>>,
+) {
+    let handler: ICoreWebView2PermissionRequestedEventHandler =
+        PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+            if args.PermissionKind(&mut kind).is_err() {
+                return Ok(());
+            }
+            let mut raw = PWSTR::null();
+            if args.Uri(&mut raw).is_err() || raw.0.is_null() {
+                return Ok(());
+            }
+            let uri = raw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw.0 as *const _));
+
+            let lower = uri.to_ascii_lowercase();
+            if !lower.starts_with("https://") {
+                return Ok(());
+            }
+            let req_host = HubConfig::normalize_host_key(adblock::extract_host(&lower));
+            let doc_host = HubConfig::normalize_host_key(&cached_host.borrow());
+            let same_site = !req_host.is_empty()
+                && (doc_host.is_empty()
+                    || adblock::host_matches_domain(&req_host, &doc_host)
+                    || adblock::host_matches_domain(&doc_host, &req_host));
+            if !same_site {
+                return Ok(());
+            }
+            let app_origin_host = HubConfig::normalize_host_key(&origin_host_cell.borrow());
+            let is_configured_app_site = !app_origin_host.is_empty()
+                && adblock::same_registrable_site(&req_host, &app_origin_host);
+            let mut is_user = BOOL(0);
+            let _ = args.IsUserInitiated(&mut is_user);
+            let allow = (kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS && is_configured_app_site)
+                || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+                || (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ && is_user.as_bool());
+            if allow {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+            }
+            Ok(())
+        }));
+    let mut token = EventRegistrationToken::default();
+    let _ = wv.add_PermissionRequested(&handler, &mut token);
+}
+
 const SB_MAX_CONCURRENT_FETCHES: usize = 4;
 
-struct SbFetchSlotGuard;
+type SbPendingEntry = (String, Arc<Mutex<VecDeque<(String, String)>>>, isize);
+
+/// Single synchronized state for SponsorBlock active worker count + per-tab coalesced latest pending video.
+/// Guarantees zero dropped videos on rapid Shorts swipes while capping background HTTP threads strictly at 4!
+static SB_FETCH_POOL: OnceLock<Mutex<(usize, HashMap<String, SbPendingEntry>)>> = OnceLock::new();
+
+fn sb_fetch_pool() -> &'static Mutex<(usize, HashMap<String, SbPendingEntry>)> {
+    SB_FETCH_POOL.get_or_init(|| Mutex::new((0, HashMap::new())))
+}
+
+struct SbFetchSlotGuard {
+    released: bool,
+}
 impl Drop for SbFetchSlotGuard {
     fn drop(&mut self) {
-        SB_ACTIVE_FETCHES.fetch_sub(1, Ordering::AcqRel);
+        if !self.released {
+            let mut st = sb_fetch_pool().lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = st.0.saturating_sub(1);
+        }
     }
 }
 
-unsafe fn attach_sponsorblock_bridge(
+#[allow(clippy::too_many_arguments)]
+unsafe fn attach_web_message_bridge(
     wv: &ICoreWebView2,
     tab_id: String,
+    slot_id: u32,
     hub_hwnd: HWND,
     opts: Rc<RefCell<WebOptConfig>>,
+    cached_host: Rc<RefCell<String>>,
     sb_queue: Arc<Mutex<VecDeque<(String, String)>>>,
+    cosmetic_queue: Arc<Mutex<VecDeque<(String, String)>>>,
+    picker_armed: Arc<AtomicBool>,
+    blocked_count: Arc<AtomicU32>,
+    recent_blocked: Arc<Mutex<VecDeque<String>>>,
+    last_notify_ms: Arc<AtomicU64>,
 ) {
     let hub_raw = hub_hwnd.0 as isize;
+    let last_focus_ms = Arc::new(AtomicU64::new(0));
     let handler: ICoreWebView2WebMessageReceivedEventHandler =
         WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
-            if !opts.borrow().sponsorblock_enabled {
-                return Ok(());
-            }
             let Some(args) = args else {
                 return Ok(());
             };
@@ -1979,54 +2757,181 @@ unsafe fn attach_sponsorblock_bridge(
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg_str) else {
                 return Ok(());
             };
-            if val.get("type").and_then(|v| v.as_str()) != Some("sb_fetch") {
-                return Ok(());
-            }
-            let Some(vid) = val.get("videoId").and_then(|v| v.as_str()) else {
+            let Some(mtype) = val.get("type").and_then(|v| v.as_str()) else {
                 return Ok(());
             };
-            if !sponsorblock::is_valid_youtube_video_id(vid) {
-                return Ok(());
-            }
-            // Bound concurrent SponsorBlock HTTP threads (cap 4) so rapid Shorts scrolling never spawns unbounded threads!
-            let mut cur = SB_ACTIVE_FETCHES.load(Ordering::Acquire);
-            loop {
-                if cur >= SB_MAX_CONCURRENT_FETCHES {
-                    return Ok(());
-                }
-                match SB_ACTIVE_FETCHES.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
+            match mtype {
+                "sb_fetch" => {
+                    if !opts.borrow().sponsorblock_enabled {
+                        return Ok(());
+                    }
+                    let Some(vid) = val.get("videoId").and_then(|v| v.as_str()) else {
+                        return Ok(());
+                    };
+                    if !sponsorblock::is_valid_youtube_video_id(vid) {
+                        return Ok(());
+                    }
+                    // 1. Instant zero-thread in-memory LRU cache reply (never blocked by in-flight network requests!)
+                    if let Some(json) = sponsorblock::get_cached_segments_json(vid) {
+                        if let Ok(mut guard) = sb_queue.lock() {
+                            if guard.len() < 32 {
+                                guard.push_back((tab_id.clone(), json));
+                            }
+                        }
+                        let _ = PostMessageW(
+                            HWND(hub_raw as *mut _),
+                            WM_WEBVIEW_SB_RESULT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        return Ok(());
+                    }
 
-            let vid_owned = vid.to_string();
-            let tid = tab_id.clone();
-            let q = sb_queue.clone();
-            std::thread::spawn(move || {
-                let _guard = SbFetchSlotGuard;
-                let json = sponsorblock::fetch_segments_json(&vid_owned);
-                if let Ok(mut guard) = q.lock() {
-                    if guard.len() < 32 {
-                        guard.push_back((tid, json));
+                    // 2. Acquire one of 4 worker slots OR coalesce into per-tab latest pending slot (never drops!)
+                    let should_spawn = {
+                        let mut pool = sb_fetch_pool().lock().unwrap_or_else(|e| e.into_inner());
+                        if pool.0 < SB_MAX_CONCURRENT_FETCHES {
+                            pool.0 += 1;
+                            true
+                        } else {
+                            pool.1
+                                .insert(tab_id.clone(), (vid.to_string(), sb_queue.clone(), hub_raw));
+                            false
+                        }
+                    };
+                    if !should_spawn {
+                        return Ok(());
+                    }
+
+                    let mut cur_tid = tab_id.clone();
+                    let mut cur_vid = vid.to_string();
+                    let mut cur_q = sb_queue.clone();
+                    let mut cur_hub = hub_raw;
+                    std::thread::spawn(move || {
+                        let mut guard = SbFetchSlotGuard { released: false };
+                        loop {
+                            let json = sponsorblock::fetch_segments_json(&cur_vid);
+                            if let Ok(mut qg) = cur_q.lock() {
+                                if qg.len() < 32 {
+                                    qg.push_back((cur_tid.clone(), json));
+                                }
+                            }
+                            let _ = PostMessageW(
+                                HWND(cur_hub as *mut _),
+                                WM_WEBVIEW_SB_RESULT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            // Atomically drain any coalesced pending video before releasing our worker slot!
+                            let next_item = {
+                                let mut pool = sb_fetch_pool().lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(k) = pool.1.keys().next().cloned() {
+                                    pool.1.remove(&k).map(|(v, q, h)| (k, v, q, h))
+                                } else {
+                                    pool.0 = pool.0.saturating_sub(1);
+                                    guard.released = true;
+                                    None
+                                }
+                            };
+                            match next_item {
+                                Some((nt, nv, nq, nh)) => {
+                                    cur_tid = nt;
+                                    cur_vid = nv;
+                                    cur_q = nq;
+                                    cur_hub = nh;
+                                }
+                                None => break,
+                            }
+                        }
+                    });
+                }
+                "ad_hit" => {
+                    let doc_host = cached_host.borrow().clone();
+                    if !opts.borrow().is_adblock_active_for_host(&doc_host) {
+                        return Ok(());
+                    }
+                    let detail = val
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("dom-ad");
+                    record_tab_block_hit(
+                        &blocked_count,
+                        &recent_blocked,
+                        &last_notify_ms,
+                        slot_id,
+                        hub_hwnd,
+                        detail,
+                    );
+                }
+                "custom_cosmetic_cancel" => {
+                    picker_armed.store(false, Ordering::SeqCst);
+                }
+                "custom_cosmetic_add" => {
+                    // One-shot authorization gate: untrusted page scripts can NEVER persist cosmetic rules unless
+                    // the user explicitly invoked RustHub's Element Picker, AND host is derived strictly from WebView2 Source!
+                    if !picker_armed.swap(false, Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let mut src_raw = PWSTR::null();
+                    let src_host = if args.Source(&mut src_raw).is_ok() && !src_raw.0.is_null() {
+                        let s = src_raw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(src_raw.0 as *const _));
+                        extract_http_host(&s)
+                    } else {
+                        String::new()
+                    };
+                    let verified_host = if !src_host.is_empty() {
+                        src_host
+                    } else {
+                        cached_host.borrow().clone()
+                    };
+                    let host_key = HubConfig::normalize_host_key(&verified_host);
+                    let sel = val
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !host_key.is_empty() && !sel.is_empty() && sel.len() <= 256 {
+                        if let Ok(mut q) = cosmetic_queue.lock() {
+                            if q.len() < 32 {
+                                q.push_back((host_key, sel.to_string()));
+                            }
+                        }
+                        let _ = PostMessageW(
+                            hub_hwnd,
+                            WM_WEBVIEW_COSMETIC_PICKED,
+                            WPARAM(slot_id as usize),
+                            LPARAM(0),
+                        );
                     }
                 }
-                let _ = PostMessageW(
-                    HWND(hub_raw as *mut _),
-                    WM_WEBVIEW_SB_RESULT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            });
+                "focus_tab" => {
+                    let now = now_epoch_ms();
+                    let prev = last_focus_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 500 {
+                        last_focus_ms.store(now, Ordering::Relaxed);
+                        let _ = PostMessageW(
+                            hub_hwnd,
+                            WM_WEBVIEW_FOCUS_TAB,
+                            WPARAM(slot_id as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                _ => {}
+            }
             Ok(())
         }));
     let mut token = EventRegistrationToken::default();
     let _ = wv.add_WebMessageReceived(&handler, &mut token);
+}
+
+fn extract_http_host(url: &str) -> String {
+    let lower = url.trim().to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return String::new();
+    }
+    adblock::extract_host(&lower).to_string()
 }
 
 fn current_webview_host(wv: &ICoreWebView2) -> String {
@@ -2035,24 +2940,23 @@ fn current_webview_host(wv: &ICoreWebView2) -> String {
         if wv.Source(&mut raw).is_ok() && !raw.0.is_null() {
             let src = raw.to_string().unwrap_or_default();
             CoTaskMemFree(Some(raw.0 as *const _));
-            let lower = src.to_ascii_lowercase();
-            return adblock::extract_host(&lower).to_string();
+            return extract_http_host(&src);
         }
     }
     String::new()
 }
 
-fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, enabled: bool) {
-    let js = if !enabled || host.is_empty() {
-        "try{var s=document.getElementById('__rh_abp_css');if(s)s.remove();}catch(e){}".to_string()
+fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, opt: &WebOptConfig) {
+    let active = opt.is_adblock_active_for_host(host) && !host.is_empty();
+    let js = if !active {
+        "try{var s=document.getElementById('__rh_abp_css');if(s)s.remove();var c=document.getElementById('__rh_custom_css');if(c)c.remove();}catch(e){}".to_string()
     } else {
         let css = adblock::get_or_load_engine().cosmetic_css_for_host(host);
-        if css.is_empty() {
-            return;
-        }
+        let custom_css = opt.custom_cosmetic_css_for_host(host);
         let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into());
+        let custom_json = serde_json::to_string(&custom_css).unwrap_or_else(|_| "\"\"".into());
         format!(
-            "(function(){{try{{var s=document.getElementById('__rh_abp_css');if(!s){{s=document.createElement('style');s.id='__rh_abp_css';(document.head||document.documentElement).appendChild(s);}}s.textContent={css_json};}}catch(e){{}}}})();"
+            "(function(){{try{{var c1={css_json};var s=document.getElementById('__rh_abp_css');if(c1){{if(!s){{s=document.createElement('style');s.id='__rh_abp_css';(document.head||document.documentElement).appendChild(s);}}s.textContent=c1;}}else if(s){{s.remove();}}var c2={custom_json};var u=document.getElementById('__rh_custom_css');if(c2){{if(!u){{u=document.createElement('style');u.id='__rh_custom_css';(document.head||document.documentElement).appendChild(u);}}u.textContent=c2;}}else if(u){{u.remove();}}}}catch(e){{}}}})();"
         )
     };
     let wjs = to_wide(&js);
@@ -2063,9 +2967,20 @@ fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, enabled: bool) {
 
 fn build_document_start_script(opt: &WebOptConfig) -> String {
     let codec_lit = serde_json::to_string(&opt.yt_codec_mode).unwrap_or_else(|_| "\"BlockAv1\"".into());
+    let wl_lit = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
     format!(
         r#"(function(){{
-  window.__RH_OPT = {{ adblock: {adblock}, sponsorblock: {sponsorblock}, codec: {codec}, optMedia: {opt_media} }};
+  window.__RH_WHITELIST = {whitelist};
+  function __rhIsSitePaused() {{
+    var h = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+    var wl = window.__RH_WHITELIST || [];
+    for (var i = 0; i < wl.length; i++) {{
+      var w = wl[i];
+      if (w && (h === w || (h.length > w.length && h.endsWith('.' + w)))) return true;
+    }}
+    return false;
+  }}
+  window.__RH_OPT = {{ adblock: ({adblock} && !__rhIsSitePaused()), sponsorblock: {sponsorblock}, codec: {codec}, optMedia: {opt_media} }};
   if (window.__RH_BOOTSTRAPPED) {{
     if (window.__rhApplyOpt) window.__rhApplyOpt();
     return;
@@ -2082,6 +2997,41 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
   if (isYT && path.indexOf('/live_chat') === 0) return;
   var isTop = (window === window.top);
   var isYtEmbed = isYT && path.indexOf('/embed/') === 0;
+
+  var _rhLastHitTs = 0;
+  function reportAdHit(detail) {{
+    if (!isTop || !window.__RH_OPT || !window.__RH_OPT.adblock) return;
+    var now = Date.now();
+    if (now - _rhLastHitTs < 120) return;
+    _rhLastHitTs = now;
+    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {{
+      try {{ window.chrome.webview.postMessage({{ type: 'ad_hit', detail: String(detail || 'dom-ad') }}); }} catch(e) {{}}
+    }}
+  }}
+
+  // Click on Web Notification automatically focuses RustHub & activates this tab (Messenger/Facebook/Instagram/Threads/Slack)
+  if (isTop && typeof window.Notification === 'function' && !window.__RH_NOTIF_WRAPPED) {{
+    window.__RH_NOTIF_WRAPPED = true;
+    try {{
+      var OrigNotif = window.Notification;
+      var WrappedNotif = function(title, options) {{
+        var n = new OrigNotif(title, options);
+        try {{
+          n.addEventListener('click', function() {{
+            if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {{
+              try {{ window.chrome.webview.postMessage({{ type: 'focus_tab' }}); }} catch(e) {{}}
+            }}
+          }});
+        }} catch(e) {{}}
+        return n;
+      }};
+      WrappedNotif.prototype = OrigNotif.prototype;
+      Object.defineProperty(WrappedNotif, 'permission', {{ get: function() {{ return OrigNotif.permission; }} }});
+      if (OrigNotif.requestPermission) WrappedNotif.requestPermission = OrigNotif.requestPermission.bind(OrigNotif);
+      if ('maxActions' in OrigNotif) Object.defineProperty(WrappedNotif, 'maxActions', {{ get: function() {{ return OrigNotif.maxActions; }} }});
+      window.Notification = WrappedNotif;
+    }} catch(e) {{}}
+  }}
 
   // 1. YouTube Video Codec Controller (runs synchronously before player boot on top-level & /embed/ players)
   if (isYT && (isTop || isYtEmbed)) {{
@@ -2137,9 +3087,11 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           }}
           return obj;
         }}
-        if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
-        if (Array.isArray(obj.playerAds)) obj.playerAds = [];
-        if (Array.isArray(obj.adSlots)) obj.adSlots = [];
+        var scrubbed = 0;
+        if (Array.isArray(obj.adPlacements) && obj.adPlacements.length) {{ scrubbed += obj.adPlacements.length; obj.adPlacements = []; }}
+        if (Array.isArray(obj.playerAds) && obj.playerAds.length) {{ scrubbed += obj.playerAds.length; obj.playerAds = []; }}
+        if (Array.isArray(obj.adSlots) && obj.adSlots.length) {{ scrubbed += obj.adSlots.length; obj.adSlots = []; }}
+        if (scrubbed > 0) reportAdHit('youtube:player-ad-slot (' + scrubbed + ')');
         if (obj.playerResponse && typeof obj.playerResponse === 'object') {{
           scrubAds(obj.playerResponse);
         }}
@@ -2301,6 +3253,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           if (savedMuteBeforeAd === null) {{
             savedMuteBeforeAd = !!v.muted;
             mutedAdVideo = v;
+            reportAdHit('youtube:ssai-ad-skipped');
           }}
           v.muted = true;
           if (isFinite(v.duration) && v.duration > 0) {{
@@ -2320,6 +3273,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         ytTimer = setTimeout(function() {{
           ytTimer = 0;
           checkYtAd();
+          if (window.__rhSbCheckDom) window.__rhSbCheckDom();
         }}, 80);
       }});
       function attachPlayerObserver() {{
@@ -2351,7 +3305,10 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       }};
       window.addEventListener('yt-navigate-finish', onYtNav);
       window.addEventListener('yt-page-data-updated', onYtNav);
-      window.addEventListener('yt-player-updated', attachPlayerObserver);
+      window.addEventListener('yt-player-updated', function() {{
+        attachPlayerObserver();
+        if (window.__rhSbCheckDom) window.__rhSbCheckDom();
+      }});
       window.addEventListener('popstate', onYtNav);
 
       // SponsorBlock for YouTube (top-level document only: k-anonymity Rust IPC proxy + timeline markers + Undo toast)
@@ -2365,6 +3322,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
           preview:     {{ label: 'Tóm tắt/Preview', color: '#008fd6' }}
         }};
         var curVid = '';
+        var lastHref = '';
         var segments = [];
         var skipped = Object.create(null);
         var toastTimer = 0;
@@ -2471,12 +3429,17 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         }}
 
         function onTimeUpdate(ev) {{
-          if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock || !segments.length) return;
-          var liveVid = extractVideoId();
-          if (!liveVid || liveVid !== curVid) {{
-            requestForCurrentVideo(false);
-            return;
+          if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock) return;
+          // Detect URL/video changes BEFORE `!segments.length` early-return (fixes 0-segment -> segmented video & Shorts swipes!)
+          if (location.href !== lastHref) {{
+            lastHref = location.href;
+            var liveVid = extractVideoId();
+            if (liveVid !== curVid) {{
+              requestForCurrentVideo(false);
+              return;
+            }}
           }}
+          if (!segments.length) return;
           var v = ev.target;
           if (!v || v.paused || !isFinite(v.currentTime)) return;
           var player = document.querySelector('.html5-video-player.ad-showing');
@@ -2523,6 +3486,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
             return;
           }}
           var vid = extractVideoId();
+          lastHref = location.href;
           if (!force && vid === curVid) {{ bindVideo(); return; }}
           curVid = vid;
           segments = [];
@@ -2538,7 +3502,9 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         // Piggyback on the debounced YouTube DOM observer (0% idle CPU) to catch late Polymer hydration & Shorts swipes!
         window.__rhSbCheckDom = function() {{
           if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock) return;
+          if (location.href === lastHref && curVid && boundVideo === getActiveYtVideo()) return;
           var vid = extractVideoId();
+          lastHref = location.href;
           if (vid !== curVid) {{
             requestForCurrentVideo(false);
           }} else if (vid) {{
@@ -2576,6 +3542,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
 
         window.addEventListener('yt-navigate-start', function() {{
           curVid = '';
+          lastHref = '';
           segments = [];
           skipped = Object.create(null);
           clearBarMarkers();
@@ -2586,6 +3553,40 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         window.addEventListener('popstate', function() {{ setTimeout(function(){{ requestForCurrentVideo(false); }}, 150); }});
         setTimeout(function(){{ requestForCurrentVideo(false); }}, 350);
       }})();
+
+      // Pause off-screen YouTube hover-preview <video> decoders on Home/Subscriptions/Search feeds
+      // (strictly excludes #movie_player, #shorts-player, and Picture-in-Picture!)
+      if (isTop && ('IntersectionObserver' in window)) {{
+        var ytPrevIo = new IntersectionObserver(function(entries) {{
+          if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+          for (var i = 0; i < entries.length; i++) {{
+            var e = entries[i];
+            var vid = e.target;
+            if (!e.isIntersecting && vid && !vid.paused && !vid.srcObject && vid !== document.pictureInPictureElement) {{
+              if (!vid.closest('#movie_player, #shorts-player')) {{
+                try {{ vid.pause(); }} catch(err) {{}}
+              }}
+            }}
+          }}
+        }}, {{ threshold: 0.05 }});
+        var ytPrevSeen = new WeakSet();
+        var scanYtPreviews = function() {{
+          if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+          var pvs = document.querySelectorAll('ytd-video-preview video, #inline-preview-player video');
+          for (var i = 0; i < pvs.length; i++) {{
+            if (!ytPrevSeen.has(pvs[i])) {{
+              ytPrevSeen.add(pvs[i]);
+              ytPrevIo.observe(pvs[i]);
+            }}
+          }}
+        }};
+        window.addEventListener('yt-navigate-finish', function() {{ setTimeout(scanYtPreviews, 400); }});
+        document.addEventListener('mouseover', function(ev) {{
+          if (ev.target && ev.target.closest && ev.target.closest('ytd-video-preview, #inline-preview-player')) {{
+            scanYtPreviews();
+          }}
+        }}, {{ passive: true }});
+      }}
     }}
 
     if (isMeta && isTop) {{
@@ -2624,6 +3625,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
             var selfCard = root.closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
             if (selfCard && !selfCard.classList.contains('__rh_meta_ad_hidden')) {{
               selfCard.classList.add('__rh_meta_ad_hidden');
+              reportAdHit(host + ':sponsored-card');
             }}
           }}
           var adLinks = root.querySelectorAll(AD_LINK_SEL);
@@ -2631,6 +3633,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
             var card = adLinks[j].closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
             if (card && !card.classList.contains('__rh_meta_ad_hidden')) {{
               card.classList.add('__rh_meta_ad_hidden');
+              reportAdHit(host + ':sponsored-card');
             }}
           }}
         }}
@@ -2681,6 +3684,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
     }}
   }});
 }})();"#,
+        whitelist = wl_lit,
         adblock = opt.adblock_enabled,
         sponsorblock = opt.sponsorblock_enabled,
         codec = codec_lit,

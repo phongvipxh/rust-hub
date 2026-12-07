@@ -109,7 +109,12 @@ pub const RES_FONT: u16 = 1 << 5;
 pub const RES_MEDIA: u16 = 1 << 6;
 pub const RES_PING: u16 = 1 << 7;
 pub const RES_OTHER: u16 = 1 << 8;
+pub const RES_POPUP: u16 = 1 << 9;
 pub const RES_ALL: u16 = 0xFFFF;
+/// Per ABP/uBO filter spec, `popup` is strictly opt-in (`$popup` / `$popunder` / `$all`):
+/// untyped rules (`||domain^`, `||domain^$third-party`, ...) match standard subresources only and MUST NOT
+/// silently drop user-initiated `target="_blank"` navigation popups.
+pub const RES_SUBRESOURCE_DEFAULT: u16 = RES_ALL & !RES_POPUP;
 
 #[derive(Debug, Clone)]
 struct UrlRule {
@@ -417,6 +422,7 @@ impl AdblockEngine {
         let mut saw_positive_domain = false;
         let mut include_types: u16 = 0;
         let mut exclude_types: u16 = 0;
+        let mut is_all = false;
 
         if let Some(opts) = opts_raw {
             for opt in opts.split(',') {
@@ -439,8 +445,6 @@ impl AdblockEngine {
                     || o.starts_with("header=")
                     || o.starts_with("method=")
                     || o == "badfilter"
-                    || o == "popup"
-                    || o == "popunder"
                     || o == "document"
                     || o == "doc"
                     || o == "generichide"
@@ -458,7 +462,11 @@ impl AdblockEngine {
                 {
                     return;
                 }
-                if o == "important" || o == "all" || o == "match-case" || o == "empty" || o == "mp4" {
+                if o == "all" {
+                    is_all = true;
+                    continue;
+                }
+                if o == "important" || o == "match-case" || o == "empty" || o == "mp4" {
                     continue;
                 }
                 if o == "third-party" || o == "3p" || o == "~first-party" || o == "~1p" {
@@ -495,10 +503,12 @@ impl AdblockEngine {
         if saw_positive_domain && include_domains.is_empty() {
             return;
         }
-        let res_mask = if include_types != 0 {
+        let res_mask = if is_all {
+            RES_ALL & !exclude_types
+        } else if include_types != 0 {
             include_types & !exclude_types
         } else {
-            RES_ALL & !exclude_types
+            RES_SUBRESOURCE_DEFAULT & !exclude_types
         };
         if res_mask == 0 {
             return;
@@ -508,7 +518,7 @@ impl AdblockEngine {
         if let Some(rest) = pattern.strip_prefix("||") {
             let trimmed = rest.trim_end_matches('^').trim_end_matches('|');
             if is_pure_domain(trimmed)
-                && res_mask == RES_ALL
+                && res_mask == RES_SUBRESOURCE_DEFAULT
                 && !third_party_only
                 && !first_party_only
                 && include_domains.is_empty()
@@ -658,7 +668,8 @@ impl AdblockEngine {
         }
 
         // 3. O(1) Pure domain blocklist (`||adserver.com^` from ABPVN / Peter Lowe / EasyList / uBO)
-        if self.any_suffix_in(req_host, &self.blocked_domains) {
+        // Untyped domain rules do NOT apply to `RES_POPUP` (opt-in via `$popup` / `$popunder` / `$all` only).
+        if res_bit != RES_POPUP && self.any_suffix_in(req_host, &self.blocked_domains) {
             return true;
         }
 
@@ -738,10 +749,11 @@ impl AdblockEngine {
             return String::new();
         }
 
-        // Emit in batches of 40 selectors per CSS rule so one invalid selector never breaks the whole sheet
-        let mut css = String::with_capacity(selectors.len() * 32);
-        for chunk in selectors.chunks(40) {
-            css.push_str(&chunk.join(","));
+        // Emit one rule per selector so even an unsupported CSS Level 4/5 pseudo-class from upstream lists
+        // can NEVER invalidate sibling rules in the stylesheet!
+        let mut css = String::with_capacity(selectors.len() * 64);
+        for s in selectors {
+            css.push_str(s);
             css.push_str("{display:none!important;visibility:hidden!important;}\n");
         }
         css
@@ -809,7 +821,12 @@ fn global_slot() -> &'static RwLock<Option<Arc<AdblockEngine>>> {
 
 /// Non-blocking UI-thread warmup: seeds core AdBlock rules in <0.5 ms so first WebView2 tab creation NEVER stalls,
 /// and compiles the 6 full cached filter lists (~3 MB / 100k lines) asynchronously in parallel with `msedgewebview2.exe` startup!
+#[allow(dead_code)]
 pub fn warm_engine_async() {
+    warm_engine_async_notify(None);
+}
+
+pub fn warm_engine_async_notify(on_ready: Option<Box<dyn FnOnce() + Send>>) {
     let already_loaded = global_slot()
         .read()
         .ok()
@@ -824,13 +841,20 @@ pub fn warm_engine_async() {
         }
     }
     if has_cached_lists_on_disk() && !DISK_LOAD_STARTED.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             let full = Arc::new(AdblockEngine::load_from_disk_or_core());
+            let mut upgraded = false;
             if let Ok(mut guard) = global_slot().write() {
                 // Never overwrite a newer full engine already loaded by manual update_all_filter_lists()
                 let cur_sources = guard.as_ref().map(|e| e.cached_sources_loaded).unwrap_or(0);
                 if cur_sources == 0 {
                     *guard = Some(full);
+                    upgraded = true;
+                }
+            }
+            if upgraded {
+                if let Some(cb) = on_ready {
+                    cb();
                 }
             }
         });
@@ -1034,6 +1058,7 @@ fn parse_resource_type_opt(o: &str) -> Option<(bool, u16)> {
         "media" => RES_MEDIA,
         "ping" | "beacon" => RES_PING,
         "other" | "object" | "object-subrequest" => RES_OTHER,
+        "popup" | "popunder" => RES_POPUP,
         _ => return None,
     };
     Some((neg, bit))
@@ -1150,31 +1175,48 @@ fn is_valid_native_css_selector(sel: &str) -> bool {
             return false;
         }
     }
-    // Verify balanced parentheses, brackets, and quotes so a malformed rule never invalidates sibling selectors
+    // Verify balanced parentheses, brackets, and quotes AND reject nested `:has(:has(...))` (invalid in CSS Selectors Level 4)
     let mut paren = 0i32;
     let mut bracket = 0i32;
+    let mut has_start_paren: Option<i32> = None;
     let mut in_sq = false;
     let mut in_dq = false;
     let mut esc = false;
-    for ch in sel.chars() {
+    let bytes = lower.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let ch = bytes[idx] as char;
         if esc {
             esc = false;
+            idx += 1;
             continue;
         }
         if ch == '\\' {
             esc = true;
+            idx += 1;
             continue;
         }
         if in_sq {
             if ch == '\'' {
                 in_sq = false;
             }
+            idx += 1;
             continue;
         }
         if in_dq {
             if ch == '"' {
                 in_dq = false;
             }
+            idx += 1;
+            continue;
+        }
+        if bytes[idx..].starts_with(b":has(") {
+            if has_start_paren.is_some() {
+                return false; // Nested :has() is forbidden by CSS Selectors Level 4
+            }
+            has_start_paren = Some(paren);
+            paren += 1;
+            idx += 5;
             continue;
         }
         match ch {
@@ -1186,6 +1228,9 @@ fn is_valid_native_css_selector(sel: &str) -> bool {
                 if paren < 0 {
                     return false;
                 }
+                if has_start_paren == Some(paren) {
+                    has_start_paren = None;
+                }
             }
             '[' => bracket += 1,
             ']' => {
@@ -1196,6 +1241,7 @@ fn is_valid_native_css_selector(sel: &str) -> bool {
             }
             _ => {}
         }
+        idx += 1;
     }
     paren == 0 && bracket == 0 && !in_sq && !in_dq
 }
@@ -1502,6 +1548,46 @@ mod tests {
         println!("COSMETIC_BYTES yt={} vnexpress={}", yt_css.len(), vne_css.len());
         assert!(!yt_css.is_empty(), "YouTube cosmetic CSS should not be empty");
         assert!(!vne_css.is_empty(), "ABPVN vnexpress.net cosmetic CSS should not be empty");
+
+        // Popup rules MUST be opt-in (`$popup` / `$popunder` / `$all`): untyped/subresource rules must NOT
+        // silently kill user-initiated `target="_blank"` navigations (e.g. `||meta.vn^$third-party` in ABPVN).
+        assert!(
+            !eng.should_block("https://meta.vn/product/123", "www.facebook.com", RES_POPUP, false),
+            "live ABPVN non-popup rule must NOT drop user target=_blank navigation to meta.vn"
+        );
+        let mut popup_eng = AdblockEngine::from_core_only();
+        let badfilters = HashSet::new();
+        let mut seen_g = HashSet::new();
+        popup_eng.parse_filter_text(
+            "||meta.vn^$third-party\n||adserver.example^\n||betpopup.example^$popup\n||fullblock.example^$all\n",
+            &badfilters,
+            &mut seen_g,
+        );
+        assert!(
+            !popup_eng.should_block("https://meta.vn/product/123", "www.facebook.com", RES_POPUP, false),
+            "non-popup $third-party rule must NOT drop target=_blank popup navigation"
+        );
+        assert!(
+            popup_eng.should_block("https://meta.vn/tracker.js", "www.facebook.com", RES_SCRIPT, false),
+            "$third-party rule must still block subresource scripts"
+        );
+        assert!(
+            !popup_eng.should_block("https://adserver.example/landing", "vnexpress.net", RES_POPUP, false),
+            "untyped ||domain^ rule must NOT drop popup navigation"
+        );
+        assert!(
+            popup_eng.should_block("https://betpopup.example/offer", "vnexpress.net", RES_POPUP, false),
+            "$popup rule MUST block popup navigation"
+        );
+        assert!(
+            !popup_eng.should_block("https://betpopup.example/app.js", "vnexpress.net", RES_SCRIPT, false),
+            "$popup rule must NOT block unrelated script subresource"
+        );
+        assert!(
+            popup_eng.should_block("https://fullblock.example/offer", "vnexpress.net", RES_POPUP, false)
+                && popup_eng.should_block("https://fullblock.example/a.js", "vnexpress.net", RES_SCRIPT, false),
+            "$all rule MUST block both popup and subresources"
+        );
 
         // Micro-benchmark: 10,000 subresource checks
         let tb = Instant::now();

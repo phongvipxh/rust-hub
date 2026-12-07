@@ -153,7 +153,7 @@ const WM_ADBLOCK_UI: u32 = WM_USER + 290;
 
 enum AdblockUiMsg {
     Progress(String),
-    Done(String),
+    Done(bool, String),
 }
 
 struct SettingRowDef {
@@ -206,10 +206,12 @@ fn yt_codec_desc(mode: &str) -> &'static str {
 
 struct SettingsD2dState {
     hwnd: HWND,
+    owner: HWND,
     values: [bool; 8], // 0..5 general, 5 = web_adblock, 6 = web_sponsorblock, 7 = web_optimize_media
     yt_codec_idx: usize,
     adblock_status: String,
     updating_filters: bool,
+    filters_updated: bool,
     adblock_rx: Option<Receiver<AdblockUiMsg>>,
     hover_row: Option<usize>, // 0..9 (0..8 toggles, 8 = yt_codec selector)
     focused_row: Option<usize>,
@@ -343,6 +345,7 @@ impl SettingsD2dState {
         let (tx, rx) = mpsc::channel();
         self.adblock_rx = Some(rx);
         let hwnd_raw = self.hwnd.0 as isize;
+        let owner_raw = self.owner.0 as isize;
         std::thread::spawn(move || {
             let tx_p = tx.clone();
             let res = adblock::update_all_filter_lists(move |cur, total, name| {
@@ -353,11 +356,22 @@ impl SettingsD2dState {
                     let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_ADBLOCK_UI, WPARAM(0), LPARAM(0));
                 }
             });
-            let msg = match res {
-                Ok(_) => adblock::format_status_line(),
-                Err(e) => e,
+            let (ok, msg) = match res {
+                Ok(_) => (true, adblock::format_status_line()),
+                Err(e) => (false, e),
             };
-            let _ = tx.send(AdblockUiMsg::Done(msg));
+            if ok && owner_raw != 0 {
+                // Notify Hub directly so open/sleeping WebView2 tabs refresh even if Settings was closed mid-download!
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(owner_raw as *mut _),
+                        crate::webview::WM_ADBLOCK_ENGINE_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            let _ = tx.send(AdblockUiMsg::Done(ok, msg));
             unsafe {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_ADBLOCK_UI, WPARAM(0), LPARAM(0));
             }
@@ -375,9 +389,12 @@ impl SettingsD2dState {
                     AdblockUiMsg::Progress(s) => {
                         self.adblock_status = s;
                     }
-                    AdblockUiMsg::Done(s) => {
+                    AdblockUiMsg::Done(ok, s) => {
                         self.adblock_status = s;
                         self.updating_filters = false;
+                        if ok {
+                            self.filters_updated = true;
+                        }
                         clear_rx = true;
                     }
                 }
@@ -694,7 +711,7 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + giới hạn V8 512 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc). Đổi Codec YouTube có hiệu lực khi tải lại trang (Ctrl+R).",
+                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + giới hạn V8 384 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc & chat luôn bật). Đổi Codec YouTube có hiệu lực khi tải lại trang (Ctrl+R).",
                             fmt,
                             note_r,
                             D2dTheme::TEXT_MUTED,
@@ -921,10 +938,10 @@ unsafe fn draw_d2d_txt(
 static SETTINGS_CLS_ONCE: std::sync::Once = std::sync::Once::new();
 const SETTINGS_CLS: &str = "RustHubSettingsD2dV6";
 
-pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
+pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
     unsafe {
         let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
-            return false;
+            return (false, false);
         };
         let cls_w = to_wide(SETTINGS_CLS);
         SETTINGS_CLS_ONCE.call_once(|| {
@@ -976,7 +993,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
             hinst,
             None,
         ) else {
-            return false;
+            return (false, false);
         };
 
         apply_dwm_dark_chrome(dlg, DWMWCP_ROUND, Some(0x003E_3636));
@@ -988,6 +1005,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
 
         let st = Box::new(RefCell::new(SettingsD2dState {
             hwnd: dlg,
+            owner,
             values: [
                 cfg.close_to_tray,
                 cfg.close_children_on_quit,
@@ -1001,6 +1019,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
             yt_codec_idx,
             adblock_status: adblock::format_status_line(),
             updating_filters: false,
+            filters_updated: false,
             adblock_rx: None,
             hover_row: None,
             focused_row: None,
@@ -1058,14 +1077,17 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
             PostQuitMessage(code);
         }
 
-        let accepted = (*ptr).borrow().accepted;
+        let accepted = quit_code.is_none() && (*ptr).borrow().accepted;
+        let filters_updated = quit_code.is_none() && (*ptr).borrow().filters_updated;
         let vals = (*ptr).borrow().values;
         let codec_idx = (*ptr).borrow().yt_codec_idx;
 
         let _ = EnableWindow(owner, true);
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = DestroyWindow(dlg);
-        let _ = SetForegroundWindow(owner);
+        if quit_code.is_none() {
+            let _ = SetForegroundWindow(owner);
+        }
         drop(Box::from_raw(ptr));
 
         if accepted {
@@ -1078,9 +1100,9 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> bool {
             cfg.web_sponsorblock_enabled = vals[6];
             cfg.web_optimize_media = vals[7];
             cfg.yt_codec_mode = YT_CODEC_MODES[codec_idx % YT_CODEC_MODES.len()].to_string();
-            true
+            (true, filters_updated)
         } else {
-            false
+            (false, filters_updated)
         }
     }
 }
@@ -1314,6 +1336,9 @@ struct ModalState {
     input_brush: HBRUSH,
     font: HFONT,
     dpi_scale: f32,
+    client_w_dip: i32,
+    client_h_dip: i32,
+    child_layouts: Vec<(HWND, i32, i32, i32, i32)>,
     done: bool,
     accepted: bool,
     primary_ids: Vec<u16>,
@@ -1337,6 +1362,19 @@ unsafe fn modal_scale(dlg: HWND) -> f32 {
         }
     }
     window_dpi_scale(dlg)
+}
+
+unsafe fn record_modal_child(parent: HWND, ctl: HWND, x: i32, y: i32, w: i32, h: i32) {
+    if ctl.0.is_null() {
+        return;
+    }
+    let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA);
+    if ptr != 0 {
+        let cell = &*(ptr as *const RefCell<ModalState>);
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.child_layouts.push((ctl, x, y, w, h));
+        }
+    }
 }
 
 unsafe fn focused_class_eq(hwnd: HWND, expected: &str) -> bool {
@@ -1471,6 +1509,9 @@ where
             input_brush,
             font,
             dpi_scale: scale,
+            client_w_dip,
+            client_h_dip,
+            child_layouts: Vec::new(),
             done: false,
             accepted: false,
             primary_ids,
@@ -1539,12 +1580,14 @@ where
             PostQuitMessage(code);
         }
 
-        let accepted = (*state_ptr).borrow().accepted;
+        let accepted = quit_code.is_none() && (*state_ptr).borrow().accepted;
         let final_toggles = (*state_ptr).borrow().toggle_states.clone();
         let _ = EnableWindow(owner, true);
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = DestroyWindow(dlg);
-        let _ = SetForegroundWindow(owner);
+        if quit_code.is_none() {
+            let _ = SetForegroundWindow(owner);
+        }
 
         let boxed = Box::from_raw(state_ptr);
         let st = boxed.into_inner();
@@ -1743,6 +1786,100 @@ unsafe extern "system" fn modal_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let sug = &*(lparam.0 as *const RECT);
+            if new_dpi > 0.0 {
+                let (new_scale, nx, ny, ow, oh, new_font, old_font, layouts) = {
+                    let mut st = cell.borrow_mut();
+                    let raw_scale = (new_dpi / 96.0).max(0.5);
+                    let wa = monitor_work_area_for_rect(*sug);
+                    let wa_w = (wa.right - wa.left - 32).max(360);
+                    let wa_h = (wa.bottom - wa.top - 48).max(240);
+                    let max_sx = (wa_w as f32) / (st.client_w_dip as f32);
+                    let max_sy = ((wa_h - 40).max(180) as f32) / (st.client_h_dip as f32);
+                    let new_scale = raw_scale.min(max_sx).min(max_sy).clamp(0.85, 2.5);
+
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: sc_px(st.client_w_dip, new_scale),
+                        bottom: sc_px(st.client_h_dip, new_scale),
+                    };
+                    adjust_window_rect_for_dpi(
+                        &mut rc,
+                        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                        WS_EX_DLGMODALFRAME,
+                        new_dpi as u32,
+                    );
+                    let ow = rc.right - rc.left;
+                    let oh = rc.bottom - rc.top;
+                    let nx = sug.left.clamp(wa.left + 8, (wa.right - ow - 8).max(wa.left + 8));
+                    let ny = sug.top.clamp(wa.top + 8, (wa.bottom - oh - 8).max(wa.top + 8));
+
+                    let face = to_wide("Segoe UI");
+                    let nf = CreateFontW(
+                        -sc_px(14, new_scale).max(11),
+                        0,
+                        0,
+                        0,
+                        400,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        PCWSTR(face.as_ptr()),
+                    );
+                    let old_f = st.font;
+                    if !nf.0.is_null() {
+                        st.font = nf;
+                    }
+                    st.dpi_scale = new_scale;
+                    (
+                        new_scale,
+                        nx,
+                        ny,
+                        ow,
+                        oh,
+                        st.font,
+                        if !nf.0.is_null() { old_f } else { HFONT::default() },
+                        st.child_layouts.clone(),
+                    )
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    nx,
+                    ny,
+                    ow,
+                    oh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                for (ctl, x, y, w, h) in layouts {
+                    if !ctl.0.is_null() {
+                        let _ = SendMessageW(ctl, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(0));
+                        let _ = SetWindowPos(
+                            ctl,
+                            HWND::default(),
+                            sc_px(x, new_scale),
+                            sc_px(y, new_scale),
+                            sc_px(w, new_scale),
+                            sc_px(h, new_scale),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if !old_font.0.is_null() && old_font != new_font {
+                    let _ = DeleteObject(old_font);
+                }
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             cell.borrow_mut().done = true;
             return LRESULT(0);
@@ -1771,6 +1908,7 @@ unsafe fn mk_label(parent: HWND, font: HFONT, text: &str, x: i32, y: i32, w: i32
         None,
     ) {
         let _ = SendMessageW(ctl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        record_modal_child(parent, ctl, x, y, w, h);
     }
 }
 
@@ -1803,6 +1941,7 @@ unsafe fn mk_edit(
     )
     .unwrap_or_default();
     let _ = SendMessageW(ctl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    record_modal_child(parent, ctl, x, y, w, h);
     ctl
 }
 
@@ -1835,6 +1974,7 @@ unsafe fn mk_owner_btn(
     )
     .unwrap_or_default();
     let _ = SendMessageW(ctl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    record_modal_child(parent, ctl, x, y, w, h);
     ctl
 }
 
@@ -1870,6 +2010,7 @@ unsafe fn mk_combo(
     )
     .unwrap_or_default();
     let _ = SendMessageW(ctl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    record_modal_child(parent, ctl, x, y, w, 160);
     for item in items {
         let w = to_wide(item);
         let _ = SendMessageW(ctl, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
@@ -2127,6 +2268,7 @@ pub fn show_attach_window_dialog(owner: HWND, windows_list: &[RunningWindowInfo]
             )
             .unwrap_or_default();
             let _ = SendMessageW(lb, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lb, 18, 42, 506, 228);
             for l in &labels {
                 let w = to_wide(l);
                 let _ = SendMessageW(lb, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
@@ -2211,4 +2353,1054 @@ pub fn show_github_install_dialog(owner: HWND) -> Option<String> {
         }
     }
     None
+}
+
+// ============================================================================
+// 3. Direct2D Software AdBlock Shield Control Panel (0 MB GPU VRAM, PerMonitorV2)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct AdblockPanelInfo {
+    pub host: String,
+    pub tab_blocked: u32,
+    pub session_blocked: u64,
+    pub total_rules: usize,
+    pub filter_mode: String,
+    pub recent_blocked: Vec<String>,
+    pub custom_rules_count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdblockPanelResult {
+    pub changed: bool,
+    pub reload_tab: bool,
+    pub start_picker: bool,
+    pub open_full_settings: bool,
+}
+
+struct AdblockPanelState {
+    hwnd: HWND,
+    owner: HWND,
+    host: String,
+    tab_blocked: u32,
+    session_blocked: u64,
+    total_rules: usize,
+    filter_mode: String,
+    recent_blocked: Vec<String>,
+    custom_rules_count: usize,
+    clear_custom_requested: bool,
+
+    site_enabled: bool,
+    global_adblock: bool,
+    sponsorblock: bool,
+    initial_site_enabled: bool,
+    initial_global_adblock: bool,
+    initial_sponsorblock: bool,
+
+    status_line: String,
+    updating_filters: bool,
+    filters_updated: bool,
+    update_rx: Option<Receiver<AdblockUiMsg>>,
+
+    log_scroll: i32,
+    max_log_scroll: i32,
+    hover_toggle: Option<usize>, // 0=site, 1=global, 2=sponsorblock
+    hover_btn: Option<usize>,    // 0=picker, 1=clear_custom, 2=update, 3=settings, 4=close
+    tracking_mouse: bool,
+    done: bool,
+    start_picker: bool,
+    open_full_settings: bool,
+
+    toggle_rects: [RECT; 3],
+    cards_top: i32,
+    cards_h: i32,
+    status_y: i32,
+    btn_picker: RECT,
+    btn_clear_custom: RECT,
+    btn_update: RECT,
+    log_rect: RECT,
+    btn_settings: RECT,
+    btn_close: RECT,
+
+    dpi: f32,
+    _d2d: Option<ID2D1Factory>,
+    _dwrite: Option<IDWriteFactory>,
+    rt: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    fmt_head: Option<IDWriteTextFormat>,
+    fmt_stat_val: Option<IDWriteTextFormat>,
+    fmt_stat_lbl: Option<IDWriteTextFormat>,
+    fmt_title: Option<IDWriteTextFormat>,
+    fmt_sub: Option<IDWriteTextFormat>,
+    fmt_btn: Option<IDWriteTextFormat>,
+    fmt_log: Option<IDWriteTextFormat>,
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bmp_w: i32,
+    bmp_h: i32,
+}
+
+impl AdblockPanelState {
+    fn release_backbuffer(&mut self) {
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                    self.old_bmp = HGDIOBJ::default();
+                }
+                if !self.mem_bmp.0.is_null() {
+                    let _ = DeleteObject(self.mem_bmp);
+                    self.mem_bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            self.bmp_w = 0;
+            self.bmp_h = 0;
+        }
+    }
+
+    fn init_d2d(&mut self) {
+        unsafe {
+            let Ok(d2d) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+                return;
+            };
+            let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+                return;
+            };
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let Ok(rt) = d2d.CreateDCRenderTarget(&props) else {
+                return;
+            };
+            let dpi = window_dpi(self.hwnd);
+            self.dpi = dpi;
+            rt.SetDpi(dpi, dpi);
+            let Ok(brush) = rt.CreateSolidColorBrush(&D2dTheme::TEXT_PRIMARY, None) else {
+                return;
+            };
+            self.fmt_head = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0, false, false);
+            self.fmt_stat_val = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0, true, false);
+            self.fmt_stat_lbl = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 10.8, true, false);
+            self.fmt_title = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.6, false, false);
+            self.fmt_sub = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.2, false, false);
+            self.fmt_btn = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.8, true, false);
+            self.fmt_log = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.2, false, false);
+            self._d2d = Some(d2d);
+            self._dwrite = Some(dwrite);
+            self.rt = Some(rt);
+            self.brush = Some(brush);
+        }
+    }
+
+    fn update_layout(&mut self, w: i32, h: i32) {
+        let pad = 18;
+        let cw = (w - pad * 2).max(260);
+        let compact = h < 480;
+        let cards_top = if compact { 54 } else { 64 };
+        let cards_h = if compact { 52 } else { 60 };
+        let toggle_h = if compact { 40 } else { 44 };
+        let toggle_step = if compact { 44 } else { 50 };
+        let tool_h = if compact { 30 } else { 32 };
+        let footer_h = if compact { 42 } else { 48 };
+        self.cards_top = cards_top;
+        self.cards_h = cards_h;
+
+        let mut y = cards_top + cards_h + if compact { 8 } else { 12 };
+        for i in 0..3 {
+            self.toggle_rects[i] = mk_rect(pad, y, cw, toggle_h);
+            y += toggle_step;
+        }
+        // Tools row (3 proportional buttons)
+        let ty = y + if compact { 2 } else { 4 };
+        let gap = 8;
+        let w_pick = ((cw - gap * 2) * 38) / 100;
+        let w_clr = ((cw - gap * 2) * 32) / 100;
+        let w_upd = (cw - gap * 2 - w_pick - w_clr).max(80);
+        self.btn_picker = mk_rect(pad, ty, w_pick, tool_h);
+        self.btn_clear_custom = mk_rect(self.btn_picker.right + gap, ty, w_clr, tool_h);
+        self.btn_update = mk_rect(self.btn_clear_custom.right + gap, ty, w_upd, tool_h);
+
+        self.status_y = self.btn_picker.bottom + 4;
+        let log_top = self.status_y + 20;
+        // Pin footer strictly inside the visible client height so buttons NEVER clip off-screen on 1366x768@150% / 1080p@200%!
+        let footer_y = (h - footer_h).max(self.status_y + 22);
+        let log_h = footer_y - log_top - 10;
+        if log_h >= 48 {
+            self.log_rect = mk_rect(pad, log_top, cw, log_h);
+            let item_h = 20;
+            let content_h = (self.recent_blocked.len() as i32) * item_h + 10;
+            let inner_h = (log_h - 28).max(16);
+            self.max_log_scroll = (content_h - inner_h).max(0);
+            self.log_scroll = self.log_scroll.clamp(0, self.max_log_scroll);
+        } else {
+            self.log_rect = RECT::default();
+            self.max_log_scroll = 0;
+            self.log_scroll = 0;
+        }
+
+        self.btn_settings = mk_rect(pad, footer_y, 136, tool_h);
+        let close_w = if self.needs_reload() { 148 } else { 96 };
+        self.btn_close = mk_rect(w - pad - close_w, footer_y, close_w, tool_h);
+    }
+
+    fn needs_reload(&self) -> bool {
+        self.site_enabled != self.initial_site_enabled
+            || self.global_adblock != self.initial_global_adblock
+    }
+
+    fn effective_site_active(&self) -> bool {
+        self.global_adblock && self.site_enabled
+    }
+
+    fn start_filter_update(&mut self) {
+        if self.updating_filters {
+            return;
+        }
+        self.updating_filters = true;
+        self.status_line = "Đang tải 6 bộ lọc (ABPVN, uBO, EasyList, EasyPrivacy)...".into();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let owner_raw = self.owner.0 as isize;
+        std::thread::spawn(move || {
+            let res = adblock::update_all_filter_lists(|idx, total, name| {
+                let _ = tx.send(AdblockUiMsg::Progress(format!(
+                    "Đang cập nhật ({idx}/{total}): {name}..."
+                )));
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_ADBLOCK_UI, WPARAM(0), LPARAM(0));
+                }
+            });
+            let (ok, summary) = match res {
+                Ok(meta) => (
+                    true,
+                    format!(
+                        "Cập nhật xong {}/{} nguồn ({} mạng · {} ẩn QC · {}).",
+                        meta.sources_ok,
+                        meta.sources_total,
+                        meta.network_rules,
+                        meta.cosmetic_rules,
+                        meta.updated_display
+                    ),
+                ),
+                Err(err) => (false, format!("Lỗi cập nhật: {err}")),
+            };
+            if ok && owner_raw != 0 {
+                // Refresh open/sleeping WebView2 tabs even if user closed the panel mid-download!
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(owner_raw as *mut _),
+                        crate::webview::WM_ADBLOCK_ENGINE_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            let _ = tx.send(AdblockUiMsg::Done(ok, summary));
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_ADBLOCK_UI, WPARAM(0), LPARAM(0));
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn drain_update_msgs(&mut self) {
+        let mut finished = false;
+        if let Some(ref rx) = self.update_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    AdblockUiMsg::Progress(s) => self.status_line = s,
+                    AdblockUiMsg::Done(ok, s) => {
+                        self.status_line = s;
+                        self.updating_filters = false;
+                        if ok {
+                            self.filters_updated = true;
+                        }
+                        let eng = adblock::get_or_load_engine();
+                        self.total_rules = eng.network_rule_count + eng.cosmetic_rule_count;
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.update_rx = None;
+        }
+    }
+
+    fn paint(&mut self) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let mut cr = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut cr);
+            let phys_w = (cr.right - cr.left).max(1);
+            let phys_h = (cr.bottom - cr.top).max(1);
+            let scale = (self.dpi / 96.0).max(1.0);
+            let w = ((phys_w as f32) / scale).round() as i32;
+            let h = ((phys_h as f32) / scale).round() as i32;
+            self.update_layout(w, h);
+
+            if self.bmp_w != phys_w || self.bmp_h != phys_h || self.mem_dc.0.is_null() {
+                self.release_backbuffer();
+                self.mem_dc = CreateCompatibleDC(hdc);
+                self.mem_bmp = CreateCompatibleBitmap(hdc, phys_w, phys_h);
+                self.old_bmp = SelectObject(self.mem_dc, self.mem_bmp);
+                self.bmp_w = phys_w;
+                self.bmp_h = phys_h;
+            }
+
+            if let (Some(ref rt), Some(ref br)) = (&self.rt, &self.brush) {
+                let bind_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: phys_w,
+                    bottom: phys_h,
+                };
+                if rt.BindDC(self.mem_dc, &bind_rc).is_ok() {
+                    rt.BeginDraw();
+                    rt.Clear(Some(&D2dTheme::BG_CANVAS));
+
+                    let active_now = self.effective_site_active();
+                    let pad = 18.0f32;
+                    let cw = (w as f32 - pad * 2.0).max(260.0);
+
+                    // 1. Header (tightens smoothly in compact mode so zero overlap with stat cards!)
+                    let compact_hdr = self.cards_top < 60;
+                    let hdr_t = if compact_hdr { 8.0 } else { 14.0 };
+                    let dot_col = if active_now {
+                        D2dTheme::DOT_LIVE
+                    } else {
+                        D2dTheme::DOT_ERROR
+                    };
+                    br.SetColor(&dot_col);
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: pad + 6.0, y: hdr_t + 12.0 },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        br,
+                    );
+                    let host_disp = if self.host.is_empty() {
+                        "Tab WebView2".to_string()
+                    } else {
+                        self.host.clone()
+                    };
+                    if let Some(ref fmt) = self.fmt_head {
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            &format!("Khiên AdBlock · {host_disp}"),
+                            fmt,
+                            frect(pad + 18.0, hdr_t, w as f32 - pad, hdr_t + 22.0),
+                            D2dTheme::TEXT_PRIMARY,
+                        );
+                    }
+                    if let Some(ref fmt) = self.fmt_sub {
+                        let mode_txt = if !active_now {
+                            "Trạng thái: Đang tạm tắt trên trang này".to_string()
+                        } else {
+                            format!("Chế độ lọc: {}", self.filter_mode)
+                        };
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            &mode_txt,
+                            fmt,
+                            frect(pad + 18.0, hdr_t + 22.0, w as f32 - pad, hdr_t + 40.0),
+                            if active_now { D2dTheme::DOT_LIVE } else { D2dTheme::TEXT_MUTED },
+                        );
+                    }
+
+                    // 2. 3-column live telemetry cards
+                    let card_gap = 8.0;
+                    let card_w = (cw - card_gap * 2.0) / 3.0;
+                    let rules_str = if self.total_rules >= 1000 {
+                        format!("{:.1}K", (self.total_rules as f64) / 1000.0)
+                    } else {
+                        self.total_rules.to_string()
+                    };
+                    let cards = [
+                        (
+                            self.tab_blocked.to_string(),
+                            "Chặn trên tab này",
+                            if active_now { D2dTheme::DOT_LIVE } else { D2dTheme::TEXT_MUTED },
+                        ),
+                        (
+                            self.session_blocked.to_string(),
+                            "Tổng phiên này",
+                            D2dTheme::TEXT_PRIMARY,
+                        ),
+                        (rules_str, "Luật lọc đang nạp", D2dTheme::DOT_WEB),
+                    ];
+                    let cards_t = self.cards_top as f32;
+                    let cards_b = (self.cards_top + self.cards_h) as f32;
+                    let stat_mid = cards_t + (self.cards_h as f32) * 0.56;
+                    for (ci, (val, lbl, col)) in cards.iter().enumerate() {
+                        let x0 = pad + (ci as f32) * (card_w + card_gap);
+                        let cr_f = frect(x0, cards_t, x0 + card_w, cards_b);
+                        br.SetColor(&D2dTheme::BG_SURFACE);
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: cr_f, radiusX: 8.0, radiusY: 8.0 },
+                            br,
+                        );
+                        br.SetColor(&D2dTheme::BORDER_HAIRLINE);
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: cr_f, radiusX: 8.0, radiusY: 8.0 },
+                            br,
+                            1.0,
+                            None,
+                        );
+                        if let Some(ref fmt) = self.fmt_stat_val {
+                            draw_d2d_txt(rt, br, val, fmt, frect(cr_f.left + 6.0, cr_f.top + 5.0, cr_f.right - 6.0, stat_mid), *col);
+                        }
+                        if let Some(ref fmt) = self.fmt_stat_lbl {
+                            draw_d2d_txt(rt, br, lbl, fmt, frect(cr_f.left + 6.0, stat_mid, cr_f.right - 6.0, cr_f.bottom - 4.0), D2dTheme::TEXT_SECONDARY);
+                        }
+                    }
+
+                    // 3. 3 Toggle rows
+                    let site_title = if self.host.is_empty() {
+                        "Bảo vệ trang hiện tại".to_string()
+                    } else {
+                        format!("Bảo vệ trang {}", self.host)
+                    };
+                    let site_sub = if !self.global_adblock {
+                        "Đang tạm tắt do Chặn quảng cáo toàn cục đang tắt — bấm để bật lại."
+                    } else if self.site_enabled {
+                        "Đang bật chặn quảng cáo & tracker riêng cho tên miền này."
+                    } else {
+                        "Đã đưa vào danh sách ngoại lệ (Whitelist) — bấm để bật lại."
+                    };
+                    let rows: [(&str, &str, bool); 3] = [
+                        (&site_title, site_sub, self.site_enabled && self.global_adblock),
+                        (
+                            "Chặn quảng cáo toàn cục (6 bộ lọc ABPVN/uBO/EasyList)",
+                            "Bật hoặc tạm tắt bộ lọc mạng + ẩn phần tử cho toàn bộ tab web.",
+                            self.global_adblock,
+                        ),
+                        (
+                            "YouTube SponsorBlock (tự bỏ qua đoạn tài trợ)",
+                            "Bỏ qua tài trợ, tự quảng bá, nhắc tương tác, intro/outro + Hoàn tác.",
+                            self.sponsorblock,
+                        ),
+                    ];
+                    for (i, (title, sub, on)) in rows.iter().enumerate() {
+                        let rr = r2f(self.toggle_rects[i]);
+                        let hov = self.hover_toggle == Some(i);
+                        br.SetColor(&if hov { D2dTheme::BG_SURFACE_HOVER } else { D2dTheme::BG_SURFACE });
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: rr, radiusX: 8.0, radiusY: 8.0 },
+                            br,
+                        );
+                        br.SetColor(&if hov { D2dTheme::BORDER_HOVER } else { D2dTheme::BORDER_HAIRLINE });
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: rr, radiusX: 8.0, radiusY: 8.0 },
+                            br,
+                            1.0,
+                            None,
+                        );
+                        let tr = rr.right - 64.0;
+                        if let Some(ref fmt) = self.fmt_title {
+                            draw_d2d_txt(rt, br, title, fmt, frect(rr.left + 12.0, rr.top + 4.0, tr, rr.top + 22.0), D2dTheme::TEXT_PRIMARY);
+                        }
+                        if let Some(ref fmt) = self.fmt_sub {
+                            draw_d2d_txt(rt, br, sub, fmt, frect(rr.left + 12.0, rr.top + 22.0, tr, rr.bottom - 4.0), D2dTheme::TEXT_SECONDARY);
+                        }
+                        let sw_w = 40.0;
+                        let sw_h = 22.0;
+                        let sw_l = rr.right - 12.0 - sw_w;
+                        let sw_t = rr.top + (rr.bottom - rr.top - sw_h) * 0.5;
+                        let sw_r = frect(sw_l, sw_t, sw_l + sw_w, sw_t + sw_h);
+                        br.SetColor(&if *on { D2dTheme::DOT_LIVE } else { D2dTheme::rgb(56, 56, 66) });
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: 11.0, radiusY: 11.0 }, br);
+                        let kx = if *on { sw_r.right - 11.0 } else { sw_r.left + 11.0 };
+                        br.SetColor(&D2dTheme::PRIMARY_BG_HOVER);
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: sw_r.top + 11.0 }, radiusX: 7.5, radiusY: 7.5 }, br);
+                    }
+
+                    // 4. Tool buttons (Element Picker, Clear Custom, Update Filters)
+                    let clear_lbl = format!("Xóa luật tự ẩn ({})", self.custom_rules_count);
+                    let upd_lbl = if self.updating_filters { "Đang tải..." } else { "Cập nhật bộ lọc" };
+                    let tool_defs: [(usize, RECT, &str, bool, bool); 3] = [
+                        (0, self.btn_picker, "Chọn & ẩn phần tử", !self.host.is_empty(), false),
+                        (1, self.btn_clear_custom, &clear_lbl, self.custom_rules_count > 0, false),
+                        (2, self.btn_update, upd_lbl, !self.updating_filters, self.updating_filters),
+                    ];
+                    if let Some(ref fmt) = self.fmt_btn {
+                        for (bi, r, lbl, enabled, busy) in tool_defs {
+                            let rf = r2f(r);
+                            let hov = self.hover_btn == Some(bi) && enabled;
+                            br.SetColor(&if busy {
+                                D2dTheme::rgb(32, 46, 62)
+                            } else if hov {
+                                D2dTheme::BG_SURFACE_HOVER
+                            } else {
+                                D2dTheme::BG_SURFACE
+                            });
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rf, radiusX: 7.0, radiusY: 7.0 }, br);
+                            br.SetColor(&if busy || hov { D2dTheme::DOT_WEB } else { D2dTheme::BORDER_HAIRLINE });
+                            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rf, radiusX: 7.0, radiusY: 7.0 }, br, 1.0, None);
+                            let col = if busy {
+                                D2dTheme::DOT_WEB
+                            } else if enabled {
+                                D2dTheme::TEXT_PRIMARY
+                            } else {
+                                D2dTheme::TEXT_MUTED
+                            };
+                            draw_d2d_txt(rt, br, lbl, fmt, rf, col);
+                        }
+                    }
+
+                    // Status line
+                    if let Some(ref fmt) = self.fmt_sub {
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            &self.status_line,
+                            fmt,
+                            frect(pad, self.status_y as f32, w as f32 - pad, (self.status_y + 18) as f32),
+                            if self.updating_filters { D2dTheme::DOT_WEB } else { D2dTheme::TEXT_MUTED },
+                        );
+                    }
+
+                    // 5. Recent Blocked Log Box (auto-collapsed cleanly on ultra-compact heights so footer stays visible!)
+                    if self.log_rect.bottom > self.log_rect.top {
+                        let lr = r2f(self.log_rect);
+                        br.SetColor(&D2dTheme::BG_CHROME);
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: lr, radiusX: 8.0, radiusY: 8.0 }, br);
+                        br.SetColor(&D2dTheme::BORDER_HAIRLINE);
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: lr, radiusX: 8.0, radiusY: 8.0 }, br, 1.0, None);
+                        if let Some(ref fmt) = self.fmt_title {
+                            draw_d2d_txt(
+                                rt,
+                                br,
+                                &format!("Nhật ký chặn gần đây ({} mục)", self.recent_blocked.len()),
+                                fmt,
+                                frect(lr.left + 12.0, lr.top + 4.0, lr.right - 12.0, lr.top + 24.0),
+                                D2dTheme::TEXT_SECONDARY,
+                            );
+                        }
+                        let list_clip = frect(lr.left + 4.0, lr.top + 26.0, lr.right - 4.0, lr.bottom - 4.0);
+                        rt.PushAxisAlignedClip(&list_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        if let Some(ref fmt) = self.fmt_log {
+                            if self.recent_blocked.is_empty() {
+                                draw_d2d_txt(
+                                    rt,
+                                    br,
+                                    "Chưa có yêu cầu quảng cáo hoặc tracker nào bị chặn trên trang này.",
+                                    fmt,
+                                    frect(lr.left + 12.0, lr.top + 30.0, lr.right - 12.0, lr.top + 52.0),
+                                    D2dTheme::TEXT_MUTED,
+                                );
+                            } else {
+                                for (idx, item) in self.recent_blocked.iter().enumerate() {
+                                    let iy = lr.top + 28.0 + (idx as f32) * 20.0 - (self.log_scroll as f32);
+                                    if iy + 20.0 < list_clip.top || iy > list_clip.bottom {
+                                        continue;
+                                    }
+                                    br.SetColor(&D2dTheme::DOT_ERROR);
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: D2D_POINT_2F { x: lr.left + 14.0, y: iy + 10.0 },
+                                            radiusX: 2.5,
+                                            radiusY: 2.5,
+                                        },
+                                        br,
+                                    );
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        item,
+                                        fmt,
+                                        frect(lr.left + 23.0, iy, lr.right - 14.0, iy + 20.0),
+                                        D2dTheme::TEXT_PRIMARY,
+                                    );
+                                }
+                            }
+                        }
+                        rt.PopAxisAlignedClip();
+                    }
+
+                    // 6. Footer buttons
+                    if let Some(ref fmt) = self.fmt_btn {
+                        // Settings ghost button
+                        let sr = r2f(self.btn_settings);
+                        br.SetColor(&if self.hover_btn == Some(3) { D2dTheme::BG_SURFACE_HOVER } else { D2dTheme::BG_SURFACE });
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 7.0, radiusY: 7.0 }, br);
+                        br.SetColor(&D2dTheme::BORDER_HAIRLINE);
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 7.0, radiusY: 7.0 }, br, 1.0, None);
+                        draw_d2d_txt(rt, br, "Cài đặt đầy đủ...", fmt, sr, D2dTheme::TEXT_PRIMARY);
+
+                        // Close / Apply & Reload primary button
+                        let cr_b = r2f(self.btn_close);
+                        br.SetColor(&if self.hover_btn == Some(4) { D2dTheme::PRIMARY_BG_HOVER } else { D2dTheme::PRIMARY_BG });
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr_b, radiusX: 7.0, radiusY: 7.0 }, br);
+                        let close_txt = if self.needs_reload() { "Áp dụng & Tải lại" } else { "Đóng" };
+                        draw_d2d_txt(rt, br, close_txt, fmt, cr_b, D2dTheme::PRIMARY_FG);
+                    }
+
+                    let _ = rt.EndDraw(None, None);
+                    let _ = BitBlt(hdc, 0, 0, phys_w, phys_h, self.mem_dc, 0, 0, SRCCOPY);
+                }
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+}
+
+impl Drop for AdblockPanelState {
+    fn drop(&mut self) {
+        self.release_backbuffer();
+    }
+}
+
+static ADBLOCK_PANEL_CLS_ONCE: std::sync::Once = std::sync::Once::new();
+const ADBLOCK_PANEL_CLS: &str = "RustHubAdblockPanelD2dV1";
+
+pub fn show_adblock_panel(
+    owner: HWND,
+    info: &AdblockPanelInfo,
+    cfg: &mut HubConfig,
+) -> AdblockPanelResult {
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
+            return AdblockPanelResult::default();
+        };
+        let cls_w = to_wide(ADBLOCK_PANEL_CLS);
+        ADBLOCK_PANEL_CLS_ONCE.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(adblock_panel_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: CreateSolidBrush(COLORREF(BG_DARK_BGR)),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        });
+
+        let dpi = window_dpi(owner);
+        let scale = dpi / 96.0;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_DLGMODALFRAME;
+        let wa = monitor_work_area_for_window(owner);
+        let max_win_h = (wa.bottom - wa.top - 24).max(380);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: (504.0 * scale).round() as i32,
+            bottom: (556.0 * scale).round() as i32,
+        };
+        adjust_window_rect_for_dpi(&mut rc, style, ex_style, dpi as u32);
+        let ow = (rc.right - rc.left).min((wa.right - wa.left - 16).max(380));
+        let oh = (rc.bottom - rc.top).min(max_win_h);
+        let mut pr = RECT::default();
+        let _ = GetWindowRect(owner, &mut pr);
+        let x = (pr.left + ((pr.right - pr.left) - ow) / 2)
+            .clamp(wa.left + 8, (wa.right - ow - 8).max(wa.left + 8));
+        let y = (pr.top + ((pr.bottom - pr.top) - oh) / 2)
+            .clamp(wa.top + 8, (wa.bottom - oh - 8).max(wa.top + 8));
+
+        let title_w = to_wide("Khiên Chặn Quảng Cáo · RustHub");
+        let Ok(dlg) = CreateWindowExW(
+            ex_style,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            style,
+            x,
+            y,
+            ow,
+            oh,
+            owner,
+            None,
+            hinst,
+            None,
+        ) else {
+            return AdblockPanelResult::default();
+        };
+
+        apply_dwm_dark_chrome(dlg, DWMWCP_ROUND, Some(0x003E_3636));
+
+        let host_norm = HubConfig::normalize_host_key(&info.host);
+        let site_enabled = !cfg.is_host_adblock_whitelisted(&host_norm);
+        let st = Box::new(RefCell::new(AdblockPanelState {
+            hwnd: dlg,
+            owner,
+            host: host_norm,
+            tab_blocked: info.tab_blocked,
+            session_blocked: info.session_blocked,
+            total_rules: info.total_rules,
+            filter_mode: info.filter_mode.clone(),
+            recent_blocked: info.recent_blocked.clone(),
+            custom_rules_count: info.custom_rules_count,
+            clear_custom_requested: false,
+            site_enabled,
+            global_adblock: cfg.web_adblock_enabled,
+            sponsorblock: cfg.web_sponsorblock_enabled,
+            initial_site_enabled: site_enabled,
+            initial_global_adblock: cfg.web_adblock_enabled,
+            initial_sponsorblock: cfg.web_sponsorblock_enabled,
+            status_line: "6 bộ lọc: ABPVN · uBlock Origin · EasyList · EasyPrivacy · Peter Lowe".into(),
+            updating_filters: false,
+            filters_updated: false,
+            update_rx: None,
+            log_scroll: 0,
+            max_log_scroll: 0,
+            hover_toggle: None,
+            hover_btn: None,
+            tracking_mouse: false,
+            done: false,
+            start_picker: false,
+            open_full_settings: false,
+            toggle_rects: [RECT::default(); 3],
+            cards_top: 64,
+            cards_h: 60,
+            status_y: 324,
+            btn_picker: RECT::default(),
+            btn_clear_custom: RECT::default(),
+            btn_update: RECT::default(),
+            log_rect: RECT::default(),
+            btn_settings: RECT::default(),
+            btn_close: RECT::default(),
+            dpi,
+            _d2d: None,
+            _dwrite: None,
+            rt: None,
+            brush: None,
+            fmt_head: None,
+            fmt_stat_val: None,
+            fmt_stat_lbl: None,
+            fmt_title: None,
+            fmt_sub: None,
+            fmt_btn: None,
+            fmt_log: None,
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            bmp_w: 0,
+            bmp_h: 0,
+        }));
+        st.borrow_mut().init_d2d();
+        let st_ptr = Box::into_raw(st);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, st_ptr as isize);
+
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetForegroundWindow(dlg);
+
+        let mut msg = MSG::default();
+        let mut quit_code: Option<i32> = None;
+        while !(*st_ptr).borrow().done {
+            let gm = GetMessageW(&mut msg, None, 0, 0).0;
+            if gm == 0 {
+                quit_code = Some(msg.wParam.0 as i32);
+                break;
+            } else if gm < 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
+        }
+
+        let final_state = {
+            let s = (*st_ptr).borrow();
+            (
+                s.host.clone(),
+                s.site_enabled,
+                s.initial_site_enabled,
+                s.global_adblock,
+                s.initial_global_adblock,
+                s.sponsorblock,
+                s.initial_sponsorblock,
+                s.clear_custom_requested,
+                s.filters_updated,
+                s.start_picker,
+                s.open_full_settings,
+            )
+        };
+
+        let _ = EnableWindow(owner, true);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(dlg);
+        if quit_code.is_none() {
+            let _ = SetForegroundWindow(owner);
+        }
+        drop(Box::from_raw(st_ptr));
+
+        if quit_code.is_some() {
+            return AdblockPanelResult::default();
+        }
+
+        let (
+            host,
+            site_en,
+            init_site_en,
+            glob_ab,
+            init_glob_ab,
+            sb,
+            init_sb,
+            clear_custom,
+            filters_updated,
+            start_picker,
+            open_full_settings,
+        ) = final_state;
+
+        let mut res = AdblockPanelResult {
+            changed: filters_updated,
+            reload_tab: false,
+            start_picker,
+            open_full_settings,
+        };
+        if site_en != init_site_en && !host.is_empty() {
+            let currently_wl = cfg.is_host_adblock_whitelisted(&host);
+            let want_wl = !site_en;
+            if currently_wl != want_wl {
+                cfg.toggle_host_adblock_whitelist(&host);
+            }
+            res.changed = true;
+            if !start_picker {
+                res.reload_tab = true;
+            }
+        }
+        if glob_ab != init_glob_ab {
+            cfg.web_adblock_enabled = glob_ab;
+            res.changed = true;
+            if !start_picker {
+                res.reload_tab = true;
+            }
+        }
+        if sb != init_sb {
+            cfg.web_sponsorblock_enabled = sb;
+            res.changed = true;
+        }
+        if clear_custom && !host.is_empty() {
+            if cfg.clear_custom_cosmetic_for_host(&host) > 0 {
+                res.changed = true;
+            }
+        }
+        res
+    }
+}
+
+unsafe extern "system" fn adblock_panel_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*(ptr as *const RefCell<AdblockPanelState>);
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_ADBLOCK_UI => {
+            cell.borrow_mut().drain_update_msgs();
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let suggested = *(lparam.0 as *const RECT);
+            let wa = monitor_work_area_for_rect(suggested);
+            let max_w = (wa.right - wa.left - 16).max(360);
+            let max_h = (wa.bottom - wa.top - 16).max(360);
+            let sw = (suggested.right - suggested.left).min(max_w);
+            let sh = (suggested.bottom - suggested.top).min(max_h);
+            let sx = suggested.left.clamp(wa.left + 8, (wa.right - sw - 8).max(wa.left + 8));
+            let sy = suggested.top.clamp(wa.top + 8, (wa.bottom - sh - 8).max(wa.top + 8));
+            {
+                let mut st = cell.borrow_mut();
+                if new_dpi > 10.0 {
+                    st.dpi = new_dpi;
+                    if let Some(ref rt) = st.rt {
+                        rt.SetDpi(new_dpi, new_dpi);
+                    }
+                    st.release_backbuffer();
+                }
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                sx,
+                sy,
+                sw,
+                sh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            cell.borrow_mut().paint();
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            let mut st = cell.borrow_mut();
+            if st.max_log_scroll > 0 && delta != 0 {
+                // Smooth sub-detent Precision Touchpad scrolling (never truncates |delta| < 120 to 0!)
+                let step = {
+                    let s = (delta * 32) / 120;
+                    if s == 0 { delta.signum() * 4 } else { s }
+                };
+                let next = (st.log_scroll - step).clamp(0, st.max_log_scroll);
+                if next != st.log_scroll {
+                    st.log_scroll = next;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut st = cell.borrow_mut();
+            let scale = (st.dpi / 96.0).max(1.0);
+            let x = (px / scale).round() as i32;
+            let y = (py / scale).round() as i32;
+            if !st.tracking_mouse {
+                st.tracking_mouse = true;
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            let mut ht = None;
+            for i in 0..3 {
+                if pt_in_rect(st.toggle_rects[i], x, y) {
+                    ht = Some(i);
+                    break;
+                }
+            }
+            let hb = if pt_in_rect(st.btn_picker, x, y) {
+                Some(0)
+            } else if pt_in_rect(st.btn_clear_custom, x, y) {
+                Some(1)
+            } else if pt_in_rect(st.btn_update, x, y) {
+                Some(2)
+            } else if pt_in_rect(st.btn_settings, x, y) {
+                Some(3)
+            } else if pt_in_rect(st.btn_close, x, y) {
+                Some(4)
+            } else {
+                None
+            };
+            if ht != st.hover_toggle || hb != st.hover_btn {
+                st.hover_toggle = ht;
+                st.hover_btn = hb;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            let mut st = cell.borrow_mut();
+            st.tracking_mouse = false;
+            if st.hover_toggle.is_some() || st.hover_btn.is_some() {
+                st.hover_toggle = None;
+                st.hover_btn = None;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut st = cell.borrow_mut();
+            let scale = (st.dpi / 96.0).max(1.0);
+            let x = (px / scale).round() as i32;
+            let y = (py / scale).round() as i32;
+            for i in 0..3 {
+                if pt_in_rect(st.toggle_rects[i], x, y) {
+                    match i {
+                        0 => {
+                            if !st.host.is_empty() {
+                                if !st.global_adblock {
+                                    st.global_adblock = true;
+                                    st.site_enabled = true;
+                                } else {
+                                    st.site_enabled = !st.site_enabled;
+                                }
+                            }
+                        }
+                        1 => st.global_adblock = !st.global_adblock,
+                        2 => st.sponsorblock = !st.sponsorblock,
+                        _ => {}
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
+            if pt_in_rect(st.btn_picker, x, y) && !st.host.is_empty() {
+                // Ensure AdBlock is active on this site if the user explicitly picks an element to hide
+                if !st.global_adblock {
+                    st.global_adblock = true;
+                }
+                if !st.site_enabled {
+                    st.site_enabled = true;
+                }
+                st.start_picker = true;
+                st.done = true;
+                return LRESULT(0);
+            }
+            if pt_in_rect(st.btn_clear_custom, x, y) && st.custom_rules_count > 0 {
+                st.custom_rules_count = 0;
+                st.clear_custom_requested = true;
+                st.status_line = "Đã xóa toàn bộ luật tự ẩn phần tử cho trang này.".into();
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if pt_in_rect(st.btn_update, x, y) {
+                st.start_filter_update();
+                return LRESULT(0);
+            }
+            if pt_in_rect(st.btn_settings, x, y) {
+                st.open_full_settings = true;
+                st.done = true;
+                return LRESULT(0);
+            }
+            if pt_in_rect(st.btn_close, x, y) {
+                st.done = true;
+                return LRESULT(0);
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
+                cell.borrow_mut().done = true;
+                return LRESULT(0);
+            }
+        }
+        WM_CLOSE => {
+            cell.borrow_mut().done = true;
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }

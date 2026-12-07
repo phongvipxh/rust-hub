@@ -1,77 +1,85 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 22 Vòng Blind Audit & Tối Ưu Độc Lập (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 33 Vòng Blind Audit & Tối Ưu Độc Lập (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-07
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2`)
-- **Quy mô mã nguồn:** 16 file Rust (`build.rs` + 15 module dưới `src/`) · **19,875 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **22 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo một sub-agent kiểm định độc lập từ con số 0, **không gợi ý, không truyền lịch sử lỗi cũ** — chạy liên tục đến khi vòng độc lập mới nhất xác nhận **`AUDIT_CLEAN: 0 real issues found`**).
+- **Quy mô mã nguồn:** 16 file Rust (`build.rs` + 15 module dưới `src/`) · **23,552 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **33 vòng Blind Independent QA & Performance Audit** chia làm 3 đợt (mỗi vòng khởi tạo một sub-agent kiểm định độc lập từ con số 0, **không gợi ý, không truyền lịch sử lỗi cũ** — chạy liên tục đến khi vòng độc lập mới nhất xác nhận **`AUDIT_CLEAN: 0 real issues found`**).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 2 đợt kiểm định mù độc lập (Đợt 1: Round 1–9 với **140 lỗi**; Đợt 2: Round 11–22 với **91 lỗi** và kết thúc sạch tại **Round 22 = `0` lỗi thực tế**), tổng cộng **231 lỗi / nút thắt thực tế** (`11 CRITICAL`, `49 HIGH`, `96 MEDIUM`, `75 LOW`) đã được phát hiện, vá triệt để và xác minh bằng `cargo test --release`, `cargo build --release` (`0 warnings · 0 errors`), chạy thực tế (`--multi` smoke test) và Windows Defender deep scan.
+Qua 3 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 với `140` lỗi; **Đợt 2:** Round 11–22 với `91` lỗi -> `AUDIT_CLEAN` tại Round 22; **Đợt 3:** Round 23–33 với `47` lỗi -> `AUDIT_CLEAN` tại Round 33), tổng cộng **278 lỗi / nút thắt thực tế** đã được phát hiện, vá triệt để và xác minh bằng `cargo test --release` (**6/6 pass**), `cargo build --release` (**0 warnings · 0 errors**), chạy thực tế (`--multi` smoke test) và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (có icon 16..256px + PE manifest)** | **`1,072,640 bytes` (`1.02 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **Kích thước `RustHub.exe` (có icon 16..256px + PE manifest)** | **`1,185,792 bytes` (`1.13 MB`)** (stripped, LTO, `opt-level = "s"`) |
 | **Kích thước `WebView2Loader.dll` đi kèm** | **`165,968 bytes`** (tự động copy bởi `build.rs`) |
-| **Kích thước `assets/rusthub.ico` (PNG 256×256 nén LZ77)** | **`28,824 bytes` (`28.1 KB`)** (giảm từ `296 KB`) |
-| **SHA-256 (`RustHub.exe`)** | `555B981951F151705289766D85D8E0B167B5FABB5B840C91CAAA2CD831D703BB` |
-| **Embedded PE Metadata** | Icon `32×32`/`256×256` OK · `Common-Controls v6` · `PerMonitorV2` · `Win10/11` |
+| **SHA-256 (`RustHub.exe`)** | `DDB90A59C4878A5909E00003FDF51A6A539AC34D4586999C1C165CA0B90C06F7` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`3/3 passed`** (`Job Object detach`, `SponsorBlock live`, `AdBlock 6/6 lists + 0 $ leak`) |
-| **RAM Idle thực tế (`--multi` 3s smoke test)** | **`10.34 MB` Private · `17.29 MB` Working Set** (`396` Handles, `17` Threads, `0 MB` GPU VRAM host) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn, 20,000 checks)** | **`0.347 µs / check`** (`56,371` network + `18,702` cosmetic rules, `0` rule rác `$options` ở cả 4 bảng) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`6/6 passed`** (AdBlock whitelist/cosmetic, Unread parser, UNC normalization, Job Object detach, SponsorBlock live, AdBlock 6/6 lists + opt-in `$popup` + 0 `$` leak) |
+| **RAM Idle thực tế (`--multi` 3s smoke test)** | **`10.26 MB` Private · `13.99 MB` Working Set** (`0.109s` CPU, `0 MB` host GPU VRAM) |
+| **Tốc độ bộ lọc AdBlock (6 nguồn, 20,000 checks)** | **`0.346 µs / check`** (`59,104` network + `18,709` cosmetic = `77,813` rules) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** (`DEFENDER_EXIT=0`) |
-| **Kết quả Blind Audit Vòng 22 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Blind Audit Vòng 33 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
-## 2. Diễn Tiến Đợt 2: 12 Vòng Blind Audit Độc Lập Liên Tiếp (Round 11 → Round 22 · 91 Lỗi Đã Vá)
+## 2. Tính Năng Mới & Tối Ưu Hóa Đợt 3 (AdBlock Shield + fMess/Social + RAM/CPU)
 
-| Vòng | Tổng lỗi | CRITICAL | HIGH | MEDIUM | LOW | Trọng tâm các lỗi & nút thắt đã xử lý triệt để |
-| :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| **Round 11** | **24** | 0 | 6 | 9 | 9 | Xóa code DWM thumbnail chết ở `preview.rs`; cache `load_webview2_loader_fn` & auto-copy `WebView2Loader.dll`; chống ghi đè `config.json` khi lock đọc (`save_passive`); fix race `TrySuspend` chờ `ExecuteScript` xong mới suspend; fix nút Skip quảng cáo YouTube & Shorts; giải phóng `SharedWebEngine` khi đóng tab Web cuối; đổi polling WebView2 sang push events (`WM_WEBVIEW_TAB_STATE`); tắt `EmptyWorkingSet` trên app nhạc; bảo vệ `IsHungAppWindow` & `MOD_NOREPEAT`; thêm gzip/HTTPS redirect WinHTTP; theo dõi `pending_spawned_pid`; nén PNG `rusthub.ico` (`296 KB → 28.8 KB`) + nhúng `RT_MANIFEST` |
-| **Round 12** | **16** | 0 | 3 | 7 | 6 | Thêm `hub_visible` cho auto-sleep & EcoQoS khi Hub thu nhỏ/ẩn khay; bộ đếm `env_gen` chống callback khởi tạo WebView2 cũ ghi đè; gọi `Navigate()` sau khi `AddScriptToExecuteOnDocumentCreated` hoàn tất (đảm bảo hook codec/AdBlock chạy trước byte HTML đầu tiên); gom luồng quét WASAPI vào 1 `PersistentAudioWorker` duy nhất; xử lý `WM_QUERYENDSESSION`/`WM_ENDSESSION`; giới hạn 4 luồng SponsorBlock; bảo vệ `pictureInPictureElement`; tự chữa favicon lỗi & dedup byte; thêm sliding tab bar & ellipsis DirectWrite; nâng V8 heap về 512 MB; thêm `Win10/11` + `PerMonitorV2` vào manifest |
-| **Round 13** | **8** | 0 | 1 | 4 | 3 | Thêm 12s idle grace + chờ async `last_released_pid` (`WM_WEBVIEW_PREV_EXITED`) loại bỏ hoàn toàn race khóa UDF `0x8007139F` khi đóng-mở tab Web nhanh; chặn popup không do người dùng bấm (`IsUserInitiated`); tăng viền resize frameless lên `4 DIP` theo DPI; retry `WM_RUN_MODAL` khi COM STA đang borrow & drop borrow trước `DestroyWindow`; diff Settings giữ nguyên trạng thái Undo SponsorBlock; strip `WS_VISIBLE` lúc dock + `SWP_FRAMECHANGED`; quét DOM Meta theo subtree AddedNodes; dùng cây owner `GW_OWNER`/`GA_ROOTOWNER` thay cho `fg_pid` tránh cướp hotkey cửa sổ rời cùng PID |
-| **Round 14** | **8** | 0 | 1 | 4 | 3 | Dò cả MSVC static `WebView2LoaderStatic.lib` (UTF-16LE/ASCII) & env `WEBVIEW2_USER_DATA_FOLDER` ngoài luồng UI cho `share_child_webview2_data`; dùng `ShowWindow` đồng bộ cho cửa sổ không treo trước `SetForegroundWindow` (hết mất focus khi `Ctrl+Tab`); xác thực `GetProcessTimes` trong `ProcessTreeMap` chống đụng PID tái sử dụng của Windows; warmup AdBlock async (`<0.5 ms` core seed + parse 6 file ngoài luồng song song boot WebView2); đánh thức & gửi `WM_CLOSE` mềm cho app đang ngủ khi thoát Hub; xóa badge update cũ sau `EditApp`; cập nhật Job CPU cap cả lúc đang ngủ & re-apply khi wake; chuẩn hóa Threads sang `threads.com` |
-| **Round 15** | **4** | 0 | 1 | 2 | 1 | Đổi `WM_NCCALCSIZE` sang `MonitorFromRect(&params.rgrc[0])` sửa lệch tọa độ khi chuyển màn hình ở trạng thái Maximize (`Win+Shift+←/→`); sửa `WM_DPICHANGED` không cắt 8–16 px viền khi Maximize & giữ full `rcMonitor` khi HTML5 Fullscreen; tự động hoãn auto-sleep khi đang xem video Picture-in-Picture tắt tiếng; đồng bộ `same_catalog_web_url` trong Discover tránh tạo card trùng |
-| **Round 16** | **4** | 0 | 0 | 1 | 3 | Chặn SponsorBlock skip nhầm sang video mới khi SPA chuyển trang (`yt-navigate-start` + check `extractVideoId() === curVid`); cho phép "Ngủ tab" thủ công bỏ qua backoff 60s; warmup AdBlock async & auto-bootstrap ngay khi bật lại từ Settings; cache `exists_cache` & kiểm tra `icon_cache` trước `Path::is_file()` (0 disk syscall trên mỗi khung vẽ/hover) |
-| **Round 17** | **6** | 0 | 0 | 2 | 4 | Khóa tuần tự `eff_lock` mỗi tab chống race EcoQoS/priority khi chuyển tab nhanh hoặc `detach()`; xóa sạch cờ audio/mute/sleep khi WebView2 crash (`ProcessFailed`/`BROWSER_PROCESS_EXITED`); giữ trạng thái thu nhỏ `IsIconic` (`SW_SHOWMINNOACTIVE`) khi thoát fullscreen; giữ nguyên Windows Aero Snap trong `restore_from_tray()`; quét đủ toàn bộ phần tử mảng `/youtubei/v1/get_watch`; khóa popunder `about:blank` theo `IsUserInitiated` |
-| **Round 18** | **6** | 0 | 0 | 3 | 3 | Sửa race `detach()` với `wake_now()` khiến app đang ngủ bị giáng về EcoQoS vĩnh viễn sau khi tách; tự trả focus bàn phím về tab đang mở sau khi đóng Settings/menu chuột phải; tự khôi phục app native con tự gọi `SW_MINIMIZE`/`SW_MAXIMIZE`; xóa `curVid` trong `yt-navigate-start`; thêm cooldown 5s cho favicon miss tránh lặp disk stat/mutex; mở rộng vùng chữ trạng thái card khi không có pill update |
-| **Round 19** | **5** | 0 | 0 | 2 | 3 | Mở rộng whitelist `/oauth` & giữ popup có kích thước (`WindowFeatures::HasSize`) để đăng nhập SSO `window.opener` luôn hoạt động; truyền `share_child_wv2` vào `attach_existing_window`; bảo toàn `WPF_RESTORETOMAXIMIZED` khi lưu vị trí lúc đang thu nhỏ; kiểm tra `root.matches(AD_LINK_SEL)` trong bộ quét quảng cáo Meta; check hủy `launch_gen` ngay trước `cmd.spawn()` |
-| **Round 20** | **5** | 0 | 0 | 3 | 2 | Thoát PiP (`exitPictureInPicture`) & thêm retry `WM_WEBVIEW_TAB_SUSPEND_RETRY` chờ audio monitor của Chromium dừng hẳn khi ngủ tab thủ công/media tắt tiếng; đăng ký hủy `PENDING_CLOSE_PIDS` giúp mở lại nhanh Spotifast trong 1.1s không bị kill oan; tự reset `SharedWebEngine.env` khi async controller lỗi trên browser process đã thoát; giới hạn mirror favicon trên alias cùng host (`www.`/`m.`/`web.`) bảo vệ icon Gmail/Drive/YT Music Web; không nhân đôi DPI khi khôi phục kích thước vật lý sau khi rút màn hình rời |
-| **Round 21** | **5** | 0 | 1 | 1 | 3 | Sửa triệt để `split_network_rule_options` cho rule bắt đầu bằng `/` có `$options` — **khôi phục 662 rule thật** (ABPVN `cafef.vn`, `kenh14.vn`, `tuoitre.vn`, `thanhnien.vn`, `vast.js`...) và **dọn sạch 327/400 slot rác** trong `generic_path_rules` (bổ sung assert 0 `$` leak cả 4 bảng vào test); sửa SponsorBlock Undo đánh dấu hết đoạn trùng lặp & tự `play()` lại khi hoàn tác `outro`; chuyển `base_domain` sang `rsplit('.')` zero-allocation; thêm cuộn chuột ngang thanh tab khi mở nhiều tab + chỉ báo tràn; sửa nhãn hover preview tab Web đang lỗi/mở; giải phóng backbuffer GDI ngay khi minimize xuống taskbar |
-| **Round 22** | **0** | **0** | **0** | **0** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ 4 trụ cột (Correctness/COM STA, Tài nguyên RAM/CPU/GPU/Handles, Mượt mà Media/AdBlock/SponsorBlock/PiP, UX/DPI/SSO/Icons) |
-| **Tổng Đợt 2** | **91** | **0** | **13** | **38** | **40** | **Hội tụ sạch về 0 lỗi sau 12 vòng kiểm định mù liên tiếp** |
+### 2.1. Biểu Tượng Khiên Chặn Quảng Cáo (AdBlock Shield), Bộ Đếm & Bảng Công Cụ Chuyên Sâu
+- **Biểu tượng Khiên vector trên TabBar (`src/d2d.rs`):** Hiện trực tiếp cho tab WebView2 đang mở với màu xanh ngọc + số lượng quảng cáo/tracker đã chặn trên tab (`0..99+`), tự chuyển trạng thái gạch chéo `Tắt` khi tên miền nằm trong Whitelist hoặc AdBlock toàn cục đang tắt; tích hợp trailing-edge repaint flush (`TIMER_ADBLOCK_BADGE`, `280 ms`) bảo đảm số đếm không bao giờ kẹt sau các đợt chặn dồn dập.
+- **Bảng Công Cụ AdBlock Software Direct2D (`src/dialogs.rs`, `0 MB` GPU VRAM, `PerMonitorV2`):**
+  - Thống kê trực quan: số QC đã chặn trên **tab hiện tại**, tổng **phiên chạy**, và tổng **số luật bộ lọc (`77,813`)** + chế độ lọc (`FastTargeted` / `FullAbp`).
+  - Công tắc **Bật/Tắt riêng cho tên miền hiện tại (Whitelist theo subdomain)**, **Chặn quảng cáo toàn cục**, và **YouTube SponsorBlock**.
+  - **Chọn ẩn phần tử (Element Picker):** Tấm chắn tương tác hỗ trợ cả `<iframe>` quảng cáo khác nguồn, tạo CSS selector chặt + lọc chống CSS injection + kiểm tra `args.Source()` & cờ one-shot `picker_armed` chống script trang web tự chèn rule, hủy nhanh bằng `Esc` hoặc chuột phải.
+  - **Xóa quy tắc tự ẩn của trang**, **Cập nhật 6 bộ lọc trực tiếp** (tự động phát `WM_ADBLOCK_ENGINE_READY` áp luật mới ngay cả khi đóng bảng giữa chừng), **Nhật ký mục vừa chặn** cuộn mượt Precision Touchpad, và lối tắt mở **Cài đặt đầy đủ**.
+- **Chặn sớm & chuẩn đặc tả ABP/uBO (`src/adblock.rs`, `src/webview.rs`):** Tiêm CSS ẩn phần tử ngay từ `ICoreWebView2_2::add_DOMContentLoaded` (loại bỏ nhấp nháy quảng cáo nhiều giây khi tải trang), phát từng rule CSS độc lập tránh hỏng cả gói khi một selector lỗi, từ chối `:has(:has(...))` lồng nhau, và chuẩn hóa `$popup`/`$popunder`/`$all` opt-in để không bao giờ chặn nhầm link `target="_blank"` hợp lệ do người dùng bấm (như `||meta.vn^$third-party`).
 
-*(Đợt 1 — Round 1 đến Round 9 trước đó đã xử lý **140 lỗi**: `11 CRITICAL, 36 HIGH, 58 MEDIUM, 35 LOW`; tổng lũy kế toàn dự án: **231 lỗi đã vá** qua 22 vòng).*
+### 2.2. Tối Ưu Đặc Biệt Cho `fMess`, App Chat/Social & Thông Báo Đa Nền Tảng
+- **Bảo vệ độ mượt `fMess` & app `Social` (`sleep_policy == "Never"`):** Miễn giới hạn CPU nền 15% và miễn `EmptyWorkingSet` cho `fMess`/app chat luôn thức, giúp nhận tin nhắn, gõ phím, cuộn hội thoại tức thì không khựng hay trễ push.
+- **Thông báo & Huy hiệu tin chưa đọc đồng bộ toàn Hub (`src/dock.rs`, `src/d2d.rs`, `src/tray.rs`, `src/sys.rs`, `src/webview.rs`):**
+  - Bộ phân tích tiêu đề hỗ trợ Unicode (`.to_lowercase()`) nhận diện `(N)` và cụm từ thông báo chưa đọc (`fMess`, Messenger, Facebook, Instagram, Threads...) -> hiển thị **huy hiệu đỏ (`1..9+`) / chấm đỏ** ngay trên tab, tự động cập nhật **tooltip System Tray**, và nhấp nháy nhẹ thanh tác vụ Windows (`FLASHW_TRAY | FLASHW_TIMERNOFG`) khi Hub đang ở nền.
+  - **Bấm thông báo tự mở đúng tab:**
+    - App native (`fMess`...): Ẩn đồng bộ `SW_HIDE` trước khi ẩn khay + `check_self_unhidden` + `WM_FG_CHANGED` bắt chính xác khoảnh khắc app con tự hiện lại khi người dùng bấm Windows Toast, lập tức khôi phục RustHub và chuyển đúng sang tab `fMess`.
+    - App WebView2 (`Messenger`, `Facebook`, `YouTube`...): Tự động cấp quyền Notification HTTPS giới hạn chặt theo đúng `app_origin_host` của tab (cập nhật động khi đổi URL trong Edit App) + wrapper `Notification.onclick` gửi `WM_WEBVIEW_FOCUS_TAB` mở ngay tab phát thông báo.
+
+### 2.3. Cải Thiện RAM & CPU Cho Shared WebView2 (YouTube) & Child WebView2 (`fMess`)
+- **Mốc đo thực tế trước tối ưu (khi đang xem YouTube trực tiếp trên máy người dùng):**
+  - `RustHub.exe` (host): `0.00% CPU`, `12.6 MB` WS / `29.0 MB` Private.
+  - `msedgewebview2.exe` (YouTube đang phát): `browser` `46.3 MB` WS · `gpu-process` `5.47%` 1-core (`34.6 MB` WS / `249.3 MB` Private) · `renderer` `8.59%` 1-core (`393.9 MB` WS / `470.5 MB` Private) — trước đây dùng `--num-raster-threads=4`, `--js-flags=--max-old-space-size=512`, không giới hạn media cache và vẫn bật nhiều tính năng Edge thừa.
+- **Tối ưu đã áp dụng cho Shared WebView2 & Child Tauri/WebView2 (`fMess`, `Spotifast`):**
+  - Tắt triệt để các module Edge thừa (`msEdgeReadAloud`, `msEdgeWorkspaces`, `msEdgeSplitScreen`, `msEdgeDrop`, `msEdgeWallet`, `msEdgeHubApps`, `msWebOOUI`, `msPdfOOUI`, `LensOverlay`) + `--disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run`.
+  - Giới hạn hợp lý raster/cache/V8 heap: `--num-raster-threads=2`, `--disk-cache-size=160 MB`, `--media-cache-size=64 MB` (`48 MB` cho child WebView2), `--js-flags=--max-old-space-size=384` (trần V8 nhẹ hơn 25% mà vẫn giữ mượt YouTube 4K60/SPA).
+  - Thêm `IntersectionObserver` tự động tạm dừng các `<video>` preview tự phát khi cuộn ngoài màn hình trên YouTube Home/Feed/Search (không đụng `#movie_player`, `#shorts-player`, hay PiP).
+  - Chuyển toàn bộ lưu favicon WebView2 sang nền (0 disk I/O trên UI thread), chống ghi đè icon sạch bằng chấm đỏ unread, và chỉ xóa đúng khóa `web:{host}` thay vì xóa toàn bộ cache D2D.
+  - **Host `RustHub.exe` sau tối ưu (`--multi` 3s):** giảm còn **`10.26 MB` Private / `13.99 MB` Working Set** (`0 MB` GPU VRAM host).
 
 ---
 
-## 3. Hiện Trạng Tối Ưu Hóa Tài Nguyên & Trải Nghiệm Media
+## 3. Diễn Tiến Đợt 3: 11 Vòng Blind Audit Độc Lập Liên Tiếp (Round 23 → Round 33 · 47 Lỗi Đã Vá)
 
-### 3.1. Shared WebView2 (YouTube, Facebook, Messenger, Instagram, Threads & Web tùy chỉnh)
-- **Tốc độ tải & phát video ngang trình duyệt gốc:**
-  - Chế độ lọc 2 tầng (`FastTargeted` cho YT/FB/Messenger/IG/Threads = **0 lời gọi Mojo IPC** trên `googlevideo.com`, `ytimg.com`, `fbcdn.net`; `FullAbp` loại trừ `MEDIA`/`FONT`/`STYLESHEET` trên web khác).
-  - Warmup AdBlock bất đồng bộ `<0.5 ms` trên UI thread, parse 6 danh sách (`56,371` network + `18,702` cosmetic rules) ngoài luồng song song tiến trình khởi động `msedgewebview2.exe`, `base_domain` zero-allocation (`0.347 µs/check`).
-  - Mặc định `yt_codec_mode = "Auto"` giữ nguyên giải mã phần cứng AV1/VP9/H.264 (NVDEC RTX 3070), hỗ trợ chuyển đổi `BlockAv1` / `H264Only` / `H264_30fps` đồng bộ trước byte HTML đầu tiên.
-- **Tiết kiệm RAM / CPU tối đa không làm gián đoạn trải nghiệm:**
-  - Dùng chung 1 `ICoreWebView2Environment` duy nhất (giảm `400–800 MB` RAM), khóa `--js-flags=--max-old-space-size=512`, tắt `SpareRendererForSitePerProcess`, `BackForwardCache` và bloat Edge.
-  - `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)` cho tab ẩn/khi thu nhỏ khay; `TrySuspend` có kiểm tra Picture-in-Picture (`document.pictureInPictureElement`) và audio settle retry; tự giải phóng toàn bộ tiến trình `msedgewebview2.exe` về `~0 MB` sau 12 giây không còn tab Web nào mở.
-  - Push-event hoàn toàn cho title/audio/mute (`WM_WEBVIEW_TAB_STATE` — 0 COM polling IPC).
-- **Cookie & Đăng nhập SSO mượt mà:** `TrackingPrevention=NONE`, tắt `3PCD`/`ThirdPartyStoragePartitioning`, bật OS Primary Account SSO, bảo toàn popup `/oauth` và cửa sổ có kích thước (`HasSize`) để `window.opener` hoạt động chuẩn.
-- **YouTube SponsorBlock & Chặn quảng cáo:** k-anonymity 4 ký tự SHA-256, marker khớp chương `.ytp-chapters-container`, reset tức thì trên `yt-navigate-start`, Undo xử lý chuẩn đoạn chồng lấn & tự `play()` lại từ `outro`.
+| Vòng | Tổng lỗi | P0 | P1 | P2 | Trọng tâm các lỗi & nút thắt đã xử lý triệt để |
+| :---: | :---: | :---: | :---: | :---: | --- |
+| **Round 23** | **8** | 0 | 4 | 4 | Chặn lỗ hổng Element Picker (`picker_armed` + verify `args.Source()`); giữ `WS_VISIBLE` không lộ khi đóng/tách; tách COM call khỏi `RefCell` trong `WM_ADBLOCK_ENGINE_READY` & `WM_WEBVIEW_COSMETIC_PICKED`; bảo vệ `dialog_open` khi tab native launch xong giữa modal; cập nhật ghi chú V8 384 MB & đồng bộ `filters_updated` từ Settings; tự co vùng log AdBlock panel ở màn hình thấp (`768p@150%`/`1080p@200%`) |
+| **Round 24** | **6** | 0 | 2 | 4 | Chặn ghi đè host đang tải lúc SPA redirect; khóa đồng bộ `PostScriptAction::Reload` sau `AddScriptToExecuteOnDocumentCreated`; giữ `pending_live_opts` khi tab đang ngủ trong `refresh_cosmetic_only_rc`; cô lập hoàn toàn ngoại lệ CSS theo host + chống selector phá vỡ gốc (`html`/`body`/`*`); fix `WM_LBUTTONDBLCLK` nuốt cú click nhanh; sửa `was_minimized` sau `restore_from_tray` |
+| **Round 25** | **4** | 0 | 1 | 3 | Thêm `audio_scan_gen` chặn snapshot WASAPI cũ ghi đè thao tác Mute/Auto-Mute vừa bấm; chống race `WM_RUN_MODAL` khi chuyển tiếp từ AdBlock panel sang Settings; sửa `check_self_unhidden` khi ẩn khay bằng `SW_HIDE` đồng bộ cho cửa sổ không treo; chuẩn hóa `.to_lowercase()` Unicode & giới hạn fallback cụm từ cho tab `Social` |
+| **Round 26** | **5** | 0 | 2 | 3 | Sửa `scaled_crop_px` theo DPI màn hình đích khi chuyển màn hình; loại bỏ quét `.exe` đồng bộ trên UI thread trong `attach_existing_window`; thêm `yt-player-updated` bind SponsorBlock; nâng cấp Element Picker bằng overlay shield hỗ trợ `<iframe>` khác nguồn & nuốt pointer/mouse capture-phase; sửa `AdblockPanel` cuộn log mượt theo Precision Touchpad |
+| **Round 27** | **6** | 0 | 2 | 4 | Bảo đảm cập nhật 6 bộ lọc AdBlock vẫn bắn `WM_ADBLOCK_ENGINE_READY` về Hub khi đóng panel sớm; tự chữa `poll_health` khi tab native đang active bị ẩn nhầm; vá `is_host_adblock_whitelisted` khớp chính xác subdomain (`m.youtube.com` <-> `youtube.com`); tách từng rule CSS riêng biệt không để 1 selector hỏng vô hiệu cả gói; chặn `:has(:has(...))` lồng sâu; khóa quyền Notification đúng `app_origin_host` |
+| **Round 28** | **4** | 0 | 0 | 4 | Sửa `WM_DPICHANGED` cho `AdblockPanelState` clamp trong work-area; dọn nhân đôi `pending_slots.clear()` khi release env; bổ sung `adblock_btn` & hover tooltip cho Khiên AdBlock; đồng bộ lại `unread` badge & tray tooltip sau khi đóng/tách tab hoặc đổi cấu hình |
+| **Round 29** | **2** | 0 | 1 | 1 | Bảo toàn focus bàn phím khi Alt+Tab khôi phục từ thu nhỏ; thêm guard tránh leak/race khi đóng tab Web ngay giữa quá trình khởi tạo |
+| **Round 30** | **3** | 0 | 1 | 2 | Sửa chuẩn ABP/uBO cho `RES_POPUP` là opt-in (`$popup`/`$popunder`/`$all`, không chặn nhầm link `target="_blank"` từ rule subresource như `||meta.vn^$third-party`); bật wrap + ellipsis trimming cho body của Tab Hover Preview (`src/preview.rs`); thêm trailing-edge timer `TIMER_ADBLOCK_BADGE` (`280 ms`) bảo đảm số đếm trên Khiên không bao giờ kẹt sau burst chặn |
+| **Round 31** | **4** | 0 | 1 | 3 | Chặn `WM_CLOSE` trên Hub khi đang mở modal dialog/menu & bảo vệ `torn_down` sau modal (kèm guard `quit_code` ở 3 vòng lặp modal); chuyển lưu favicon WebView2 sang nền không ghi đè logo sạch bằng chấm đỏ unread & chỉ invalidate đúng `web:{host}`; ẩn đồng bộ app native trước khi xóa `GW_OWNER` & trả focus về Hub khi đóng tab cuối; giữ `WPF_RESTORETOMAXIMIZED` khi thoát HTML5 fullscreen lúc Hub đang thu nhỏ |
+| **Round 32** | **5** | 0 | 0 | 5 | Kiểm tra đổi video trước `!segments.length` trong SponsorBlock `onTimeUpdate` + móc vào `playerObs`; bổ sung cache fast-path 0-thread + pool 4 worker gom mới nhất (không rớt Shorts) + timeout WinHTTP 5s cho SponsorBlock; bổ sung `WM_DPICHANGED` cho 3 form modal Win32; cập nhật động `app_origin_host` khi sửa URL tab Web đang mở; chuẩn hóa đường dẫn UNC (`\\?\UNC\` -> `\\`) khi tìm/gắn cửa sổ & tiến trình |
+| **Round 33** | **0** | **0** | **0** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs` và 15 module dưới `src/` |
+| **Tổng Đợt 3** | **47** | **0** | **14** | **33** | **Hội tụ sạch về 0 lỗi thực tế sau 11 vòng kiểm định mù liên tiếp** |
 
-### 3.2. Native Docked Apps (`ytm-rs`, `Spotifast`, Tauri/Pake, cửa sổ gắn ngoài)
-- **Độ mượt & cô lập tài nguyên:** Owned borderless top-level docking 0-frame lag (`WM_WINDOWPOSCHANGING`), `TabCpuCapJob` giới hạn `15%` CPU nền ở kernel (0% polling), `eff_lock` tuần tự chống race EcoQoS, không làm giật app nhạc (`Music` / đang phát âm thanh).
-- **An toàn tiến trình:** Kiểm tra `GetProcessTimes` chống đụng PID tái sử dụng, `PENDING_CLOSE_PIDS` tránh kill nhầm app vừa mở lại nhanh (Spotifast), dò cả static-MSVC `WebView2LoaderStatic.lib` cho `ChildSharedWebView2`, thoát mềm `WM_CLOSE` cho cả app đang ngủ đông và khi tắt máy Windows (`WM_ENDSESSION`).
-- **Host siêu nhẹ:** Phần mềm Direct2D thuần (`0 MB` VRAM host), thu backbuffer còn `38 DIP` khi mở tab con, giải phóng hẳn backbuffer khi minimize hoặc ẩn xuống khay, 1 luồng `PersistentAudioWorker` dùng chung, timer thích ứng `0 ms` (0 tab) / `1600 ms` (hiện) / `4500 ms` (ẩn khay).
+*(Lũy kế toàn dự án: Đợt 1 Round 1–9 vá `140` lỗi + Đợt 2 Round 11–22 vá `91` lỗi + Đợt 3 Round 23–33 vá `47` lỗi = **278 lỗi thực tế đã vá** qua 33 vòng kiểm định độc lập).*
 
 ---
 
 ## 4. Trạng Thái Cuối Cùng
 
-- **Triển khai sạch:** `C:\Users\nctvi\RustHub\RustHub.exe` (`1.02 MB`) + `WebView2Loader.dll` (`165.9 KB`).
-- **Kiểm định bảo mật & tính toàn vẹn:** `cargo test --release` **3/3 pass**, `cargo build --release` **0 warnings / 0 errors**, Windows Defender **0 threats**, Round 22 Blind Audit **`AUDIT_CLEAN: 0 real issues found`**.
+- **Triển khai sạch:** `C:\Users\nctvi\RustHub\RustHub.exe` (`1.13 MB`, `1,185,792 bytes`) + `WebView2Loader.dll` (`165,968 bytes`).
+- **Kiểm định bảo mật & tính toàn vẹn:** `cargo test --release` **6/6 pass**, `cargo build --release` **0 warnings / 0 errors**, Windows Defender **0 threats**, Round 33 Blind Audit **`AUDIT_CLEAN: 0 real issues found`**.

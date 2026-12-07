@@ -23,6 +23,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -136,7 +137,17 @@ impl PreviewInner {
             if let Some(ref f) = fmt_sub {
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                if let Ok(el) = dwrite.CreateEllipsisTrimmingSign(f) {
+                    let _ = f.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        },
+                        &el,
+                    );
+                }
             }
 
             self.rt = Some(rt);
@@ -222,7 +233,12 @@ impl PreviewInner {
                         rt.DrawText(
                             &sw,
                             f,
-                            &frect(12.0, PREVIEW_HDR_H as f32, (w_dip - 12.0).max(24.0), h_dip),
+                            &frect(
+                                12.0,
+                                PREVIEW_HDR_H as f32 + 4.0,
+                                (w_dip - 12.0).max(24.0),
+                                (h_dip - 4.0).max(PREVIEW_HDR_H as f32 + 8.0),
+                            ),
                             br,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,

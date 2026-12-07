@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -34,6 +35,7 @@ pub struct TrayHost {
     icon_small: HICON,
     icon_big: HICON,
     added: bool,
+    last_tip: String,
 }
 
 impl TrayHost {
@@ -44,6 +46,7 @@ impl TrayHost {
             icon_small,
             icon_big,
             added: false,
+            last_tip: "RustHub".into(),
         };
         s.add();
         s
@@ -61,6 +64,24 @@ impl TrayHost {
         self.add();
     }
 
+    pub fn set_tooltip(&mut self, text: &str) {
+        if !self.added || self.last_tip == text {
+            return;
+        }
+        self.last_tip = text.to_string();
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_TIP;
+            let tip = to_wide(text);
+            let n = tip.len().min(nid.szTip.len().saturating_sub(1));
+            nid.szTip[..n].copy_from_slice(&tip[..n]);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     fn add(&mut self) {
         unsafe {
             let mut nid: NOTIFYICONDATAW = zeroed();
@@ -70,8 +91,8 @@ impl TrayHost {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
             nid.hIcon = self.icon_small;
-            let tip = to_wide("RustHub");
-            let n = tip.len().min(nid.szTip.len());
+            let tip = to_wide(&self.last_tip);
+            let n = tip.len().min(nid.szTip.len().saturating_sub(1));
             nid.szTip[..n].copy_from_slice(&tip[..n]);
             self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
         }

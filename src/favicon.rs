@@ -1,5 +1,5 @@
 use crate::sys::to_wide;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -25,9 +25,55 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// `None` = fetch currently in flight; `Some(failed_at)` = failed, retryable after 60s backoff.
 static FETCH_STATE: OnceLock<Mutex<HashMap<String, Option<Instant>>>> = OnceLock::new();
 static ACTIVE_FETCHES: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_SAVES: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// Hosts that already have a valid cached favicon on disk (or were captured cleanly this session),
+/// preventing WebView2 `FaviconChanged` unread-dot/flashing badges from causing COM IPC or disk churn.
+static LIVE_SETTLED_HOSTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 pub fn cache_generation() -> u32 {
     FAVICON_GEN.load(Ordering::Relaxed)
+}
+
+pub fn take_dirty_hosts() -> Vec<String> {
+    let Some(m) = DIRTY_HOSTS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut g) = m.lock() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut *g)
+}
+
+pub fn is_live_host_settled(host: &str) -> bool {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return true;
+    }
+    LIVE_SETTLED_HOSTS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.contains(&clean))
+        .unwrap_or(false)
+}
+
+pub fn mark_live_host_settled(host: &str) {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = LIVE_SETTLED_HOSTS.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+        g.insert(clean);
+    }
+}
+
+pub fn clear_live_host_settled(host: &str) {
+    let clean = host.trim().to_ascii_lowercase();
+    if let Some(m) = LIVE_SETTLED_HOSTS.get() {
+        if let Ok(mut g) = m.lock() {
+            g.remove(&clean);
+        }
+    }
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -117,6 +163,7 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
     let final_path = dir.join(format!("{safe}.icon"));
     // Skip redundant disk writes, FAVICON_GEN bumps, and D2D cache evictions when Chromium sends identical favicon bytes!
     if fs::read(&final_path).ok().as_deref() == Some(bytes) {
+        mark_live_host_settled(&clean_host);
         if let Some(map) = FETCH_STATE.get() {
             if let Ok(mut g) = map.lock() {
                 g.remove(&clean_host);
@@ -137,9 +184,15 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
             return false;
         }
     }
+    mark_live_host_settled(&clean_host);
     if let Some(map) = FETCH_STATE.get() {
         if let Ok(mut g) = map.lock() {
             g.remove(&clean_host);
+        }
+    }
+    if let Ok(mut dirty) = DIRTY_HOSTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        if !dirty.iter().any(|h| h == &clean_host) {
+            dirty.push(clean_host);
         }
     }
     FAVICON_GEN.fetch_add(1, Ordering::SeqCst);
@@ -149,6 +202,45 @@ pub fn save_favicon_bytes(host: &str, bytes: &[u8], hub_hwnd: HWND) -> bool {
         }
     }
     true
+}
+
+/// Persists live-captured WebView2 favicon bytes strictly off the UI STA thread and ONLY when a host
+/// does not already have a cached clean icon on disk (preventing transient unread-dot badges from
+/// overwriting permanent cached logos or causing UI-thread disk I/O stalls).
+pub fn save_favicon_if_missing_async(hosts: Vec<String>, bytes: Vec<u8>, hub_hwnd: HWND) {
+    if !is_valid_wic_image(&bytes) {
+        return;
+    }
+    let targets: Vec<String> = hosts
+        .into_iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !is_live_host_settled(h))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if ACTIVE_SAVES.load(Ordering::Relaxed) >= 4 {
+        return;
+    }
+    ACTIVE_SAVES.fetch_add(1, Ordering::Relaxed);
+    let hub_raw = hub_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        struct SaveGuard;
+        impl Drop for SaveGuard {
+            fn drop(&mut self) {
+                ACTIVE_SAVES.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _g = SaveGuard;
+        let hub = HWND(hub_raw as *mut _);
+        for host in targets {
+            if cached_icon_path_for_host(&host).is_some() {
+                mark_live_host_settled(&host);
+            } else {
+                let _ = save_favicon_bytes(&host, &bytes, hub);
+            }
+        }
+    });
 }
 
 /// Triggers a deduplicated background WinHTTP fetch for `url`'s crisp 64x64 favicon if not yet cached on disk.

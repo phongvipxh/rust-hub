@@ -678,8 +678,28 @@ fn sanitize_folder_name(name: &str) -> String {
 }
 
 pub fn winhttp_get_status_and_text(url: &str) -> Result<(u32, String), String> {
-    let (status, bytes) = winhttp_get_bytes(url, None, None::<fn(u64, u64)>)?;
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    winhttp_get_status_and_text_with_timeout(url, 10_000, 15_000, 15_000, 60_000)
+}
+
+pub fn winhttp_get_status_and_text_with_timeout(
+    url: &str,
+    resolve_ms: i32,
+    connect_ms: i32,
+    send_ms: i32,
+    recv_ms: i32,
+) -> Result<(u32, String), String> {
+    let mut out = Vec::new();
+    let status = winhttp_stream_with_timeouts(
+        url,
+        None,
+        0,
+        (resolve_ms, connect_ms, send_ms, recv_ms),
+        |chunk, _, _| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok((status, String::from_utf8_lossy(&out).into_owned()))
 }
 
 pub fn winhttp_get_text(url: &str) -> Result<String, String> {
@@ -729,6 +749,16 @@ fn winhttp_stream<F: FnMut(&[u8], u64, u64) -> Result<(), String>>(
     url: &str,
     extra_headers: Option<&str>,
     fallback_total: u64,
+    on_chunk: F,
+) -> Result<u32, String> {
+    winhttp_stream_with_timeouts(url, extra_headers, fallback_total, (10_000, 15_000, 15_000, 60_000), on_chunk)
+}
+
+fn winhttp_stream_with_timeouts<F: FnMut(&[u8], u64, u64) -> Result<(), String>>(
+    url: &str,
+    extra_headers: Option<&str>,
+    fallback_total: u64,
+    timeouts_ms: (i32, i32, i32, i32),
     mut on_chunk: F,
 ) -> Result<u32, String> {
     unsafe {
@@ -764,7 +794,13 @@ fn winhttp_stream<F: FnMut(&[u8], u64, u64) -> Result<(), String>>(
         if h_session.is_null() {
             return Err("WinHttpOpen thất bại.".into());
         }
-        let _ = WinHttpSetTimeouts(h_session, 10_000, 15_000, 15_000, 60_000);
+        let _ = WinHttpSetTimeouts(
+            h_session,
+            timeouts_ms.0,
+            timeouts_ms.1,
+            timeouts_ms.2,
+            timeouts_ms.3,
+        );
         // Never silently downgrade HTTPS -> plaintext HTTP redirects (especially for installer/filter downloads!)
         let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = WinHttpSetOption(

@@ -103,12 +103,66 @@ fn unregister_pending_close_pid(pid: u32, flag: &Arc<AtomicBool>) {
     }
 }
 
+/// Parses leading unread message/notification counts from a window or web document title.
+/// Examples: `(3) Messenger`, `(99+) fMess`, `[2] Discord`, `• Slack` -> `(count, has_badge)`.
+/// Avoids false positives on years/suffixes like `Song (2025)` by checking only leading markers.
+/// Phrase fallback (`"đã gửi"`, `"new message"`, etc.) is gated on `allow_phrase_fallback` (Social tabs only)
+/// so music/YouTube video titles never trigger false unread badges.
+pub fn parse_unread_from_title(title: &str, allow_phrase_fallback: bool) -> (u32, bool) {
+    let t = title.trim_start();
+    if t.is_empty() {
+        return (0, false);
+    }
+    let bytes = t.as_bytes();
+    if bytes[0] == b'(' || bytes[0] == b'[' {
+        let close = if bytes[0] == b'(' { b')' } else { b']' };
+        if let Some(end) = t[1..].find(close as char) {
+            let inner = t[1..1 + end].trim();
+            let rest = &t[1 + end + 1..];
+            // Must be followed by whitespace or end-of-title (not "(1)foo")
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let digits = inner.trim_end_matches('+');
+                if !digits.is_empty() && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = digits.parse::<u32>() {
+                        if n > 0 {
+                            return (n.min(999), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Bullet/dot unread prefixes used by Slack/Messenger/Discord/WhatsApp
+    if let Some(after) = t
+        .strip_prefix('\u{2022}')
+        .or_else(|| t.strip_prefix('\u{25CF}'))
+        .or_else(|| t.strip_prefix('*'))
+    {
+        if after.starts_with(char::is_whitespace) {
+            return (0, true);
+        }
+    }
+    if allow_phrase_fallback {
+        let lower = t.to_lowercase();
+        if lower.contains("sent you a message")
+            || lower.contains("new message")
+            || lower.contains("tin nhắn mới")
+            || lower.contains("đã gửi")
+        {
+            return (1, true);
+        }
+    }
+    (0, false)
+}
+
 pub struct TabInstance {
     pub uid: u64,
     pub app: HubAppEntry,
     pub state: TabState,
     pub status_message: String,
     pub live_title: String,
+    pub unread_count: u32,
+    pub has_unread_dot: bool,
     pub is_active: bool,
     pub is_sleeping: bool,
     pub has_active_audio: bool,
@@ -132,6 +186,7 @@ pub struct TabInstance {
     last_synced_w: i32,
     last_synced_h: i32,
     last_native_visible: Option<bool>,
+    pub(crate) native_hide_confirmed: bool,
     last_bg_efficiency: Option<bool>,
     last_enforced_target: Option<RECT>,
     pub(crate) uses_shared_child_wv2: bool,
@@ -161,6 +216,8 @@ impl TabInstance {
             state: TabState::Idle,
             status_message: String::new(),
             live_title: title,
+            unread_count: 0,
+            has_unread_dot: false,
             is_active: false,
             is_sleeping: false,
             has_active_audio: false,
@@ -182,6 +239,7 @@ impl TabInstance {
             last_synced_w: 0,
             last_synced_h: 0,
             last_native_visible: None,
+            native_hide_confirmed: false,
             last_bg_efficiency: None,
             last_enforced_target: None,
             uses_shared_child_wv2: false,
@@ -200,6 +258,70 @@ impl TabInstance {
 
     pub fn web_slot_id(&self) -> Option<u32> {
         self.web_slot.as_ref().map(|s| s.borrow().slot_id)
+    }
+
+    pub fn refresh_unread_from_title(&mut self) -> bool {
+        let is_social = self.app.category.eq_ignore_ascii_case("Social");
+        let (cnt, dot) = parse_unread_from_title(&self.live_title, is_social);
+        let increased = cnt > self.unread_count || (dot && !self.has_unread_dot && self.unread_count == 0);
+        self.unread_count = cnt;
+        self.has_unread_dot = dot;
+        increased
+    }
+
+    /// True when an embedded native child that RustHub expects hidden (either an inactive tab OR the active tab
+    /// while RustHub is minimized/hidden to tray) explicitly un-hid itself (e.g. fMess on Windows Toast click).
+    /// Requires `native_hide_confirmed` first so async `ShowWindowAsync(SW_HIDE)` in flight never triggers a false wake!
+    pub fn check_self_unhidden(&mut self, hub_visible: bool) -> bool {
+        if self.is_web()
+            || (self.is_active && hub_visible)
+            || self.state != TabState::Embedded
+            || self.is_sleeping
+            || self.last_native_visible != Some(false)
+            || !self.is_child_alive()
+        {
+            return false;
+        }
+        let vis_now = unsafe { IsWindowVisible(self.child_hwnd).as_bool() };
+        if !vis_now {
+            self.native_hide_confirmed = true;
+            return false;
+        }
+        self.native_hide_confirmed
+    }
+
+    /// Synchronously hides a responsive native child before Hub hides to tray so Windows never briefly
+    /// shifts foreground to the child (and `native_hide_confirmed` becomes true immediately for Toast clicks!).
+    pub fn hide_native_before_tray(&mut self) {
+        if self.is_web() || self.state != TabState::Embedded || self.is_sleeping || !self.is_child_alive() {
+            return;
+        }
+        self.last_native_visible = Some(false);
+        unsafe {
+            if !IsHungAppWindow(self.child_hwnd).as_bool() {
+                let _ = ShowWindow(self.child_hwnd, SW_HIDE);
+                self.native_hide_confirmed = !IsWindowVisible(self.child_hwnd).as_bool();
+            } else {
+                self.native_hide_confirmed = false;
+                let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Returns `(adblock_active_for_site, blocked_count_on_tab, current_host)` for a WebView2 tab.
+    pub fn web_adblock_badge(&self, cfg: &HubConfig) -> (bool, u32, String) {
+        if !self.is_web() {
+            return (false, 0, String::new());
+        }
+        let (host, count) = if let Some(ref slot) = self.web_slot {
+            let (h, c, _, _) = WebTabSlot::adblock_snapshot_rc(slot);
+            (h, c)
+        } else {
+            let h = crate::adblock::extract_host(&self.app.web_url.to_ascii_lowercase()).to_string();
+            (h, 0)
+        };
+        let active = cfg.web_adblock_enabled && !cfg.is_host_adblock_whitelisted(&host);
+        (active, count, host)
     }
 
     pub fn set_close_children_on_quit(&mut self, enable: bool) {
@@ -353,11 +475,11 @@ impl TabInstance {
                 cmd.env("RUSTHUB_HOST", "1");
                 cmd.env("RUSTHUB_NO_TRAY", "1");
                 cmd.env("RUSTHUB_NO_TITLEBAR", "1");
-                // Zero-feature-loss WebView2 / Tauri optimization
+                // Zero-feature-loss WebView2 / Tauri optimization (fMess, Spotifast, Pake, etc.)
                 if std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_err() {
                     cmd.env(
                         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,SpareRendererForSitePerProcess,BackForwardCache --renderer-process-limit=2 --disk-cache-size=104857600",
+                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget --disable-background-networking --disable-component-update --disable-sync --no-pings --enable-gpu-rasterization --enable-zero-copy --num-raster-threads=2 --renderer-process-limit=2 --disk-cache-size=104857600 --media-cache-size=50331648 --js-flags=--max-old-space-size=384",
                     );
                 }
                 if inject_shared_wv2 {
@@ -485,15 +607,14 @@ impl TabInstance {
         content_client_rect: RECT,
         content_screen_rect: RECT,
         hub_visible: bool,
-        share_child_wv2: bool,
     ) {
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
+        // Externally launched windows were NOT spawned with RustHub's ChildSharedWebView2 env var;
+        // avoid synchronous disk .exe scan on the UI thread AND keep TabCpuCapJob/EcoQoS enabled unless explicitly overridden!
         let manual_wv2_udf = self.app.environment.iter().any(|e| {
             e.key.eq_ignore_ascii_case("WEBVIEW2_USER_DATA_FOLDER") && !e.value.trim().is_empty()
         });
-        let exe = self.app.resolved_executable_path();
-        self.uses_shared_child_wv2 = manual_wv2_udf
-            || (share_child_wv2 && !exe.is_empty() && exe_can_share_child_webview2(&exe));
+        self.uses_shared_child_wv2 = manual_wv2_udf;
         self.pending_exclude_wv2
             .store(self.uses_shared_child_wv2, Ordering::SeqCst);
         self.attach_native_window(hwnd, owner_hwnd, content_client_rect, content_screen_rect, hub_visible);
@@ -537,6 +658,7 @@ impl TabInstance {
             self.last_synced_w = 0;
             self.last_synced_h = 0;
             self.last_native_visible = Some(false);
+            self.native_hide_confirmed = true;
             self.last_bg_efficiency = None;
             self.last_enforced_target = None;
             self.pending_spawned_pid.store(0, Ordering::SeqCst);
@@ -544,6 +666,7 @@ impl TabInstance {
             let title = get_window_title(hwnd);
             if !title.is_empty() {
                 self.live_title = title;
+                self.refresh_unread_from_title();
             }
 
             self.was_zoomed = IsZoomed(hwnd).as_bool();
@@ -629,10 +752,11 @@ impl TabInstance {
             set_window_aumid(hwnd, Some(APP_USER_MODEL_ID));
             set_dwm_corner_pref(hwnd, DWMWCP_DONOTROUND);
 
+            let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
             let target = self.compute_target_screen_rect(content_screen_rect);
             let tw = (target.right - target.left).max(1);
             let th = (target.bottom - target.top).max(1);
-            self.apply_top_crop_region(tw, th);
+            self.apply_top_crop_region(tw, th, crop);
             let _ = SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -674,10 +798,14 @@ impl TabInstance {
         if self.state != TabState::Embedded || pid == 0 {
             return;
         }
-        // Never throttle CPU of Music apps or active audio tabs -> zero stutter!
+        // Never throttle CPU of Music apps, active audio tabs, or always-awake Social chat apps (e.g. fMess) -> zero stutter & instant notification wake!
+        let keep_chat_warm = self.app.category.eq_ignore_ascii_case("Social")
+            && self.app.sleep_policy.eq_ignore_ascii_case("Never");
         let apply_eco_cpu = background
             && !self.has_active_audio
-            && !self.app.category.eq_ignore_ascii_case("Music");
+            && !self.app.category.eq_ignore_ascii_case("Music")
+            && !keep_chat_warm;
+        let apply_bg_trim = background && !keep_chat_warm;
 
         // Zero-polling OS kernel CPU cap (15%) via per-tab nested Job Object:
         // Safe to update even while process is suspended so Settings/Category edits never leave a stale cap on wake!
@@ -702,7 +830,7 @@ impl TabInstance {
         std::thread::spawn(move || {
             set_process_tree_background_efficiency_filtered(
                 pid,
-                background,
+                apply_bg_trim,
                 apply_eco_cpu,
                 exclude_wv2,
                 Some((&gen_arc, gen)),
@@ -835,6 +963,7 @@ impl TabInstance {
         &mut self,
         audio_snapshot: &HashMap<u32, AudioState>,
         proc_map: Option<&ProcessTreeMap>,
+        refresh_native_audio: bool,
         allow_auto_sleep: bool,
         hub_visible: bool,
     ) -> (bool, bool) {
@@ -853,12 +982,16 @@ impl TabInstance {
                 };
                 if !last_title.is_empty() && last_title != self.live_title {
                     self.live_title = last_title;
+                    self.refresh_unread_from_title();
                     changed = true;
                 }
                 (p, m)
             } else {
                 (false, false)
             }
+        } else if !refresh_native_audio {
+            // Preserve live native mute/audio state during health ticks so stale cached_audio_snap never reverts a fresh Mute/Unmute click!
+            (self.has_active_audio, self.is_audio_muted)
         } else if self.child_pid != 0 {
             if let Some(pm) = proc_map {
                 let st = audio::get_tree_audio_state_with_map(self.child_pid, audio_snapshot, pm);
@@ -996,6 +1129,7 @@ impl TabInstance {
                 || unsafe { !IsWindowVisible(self.child_hwnd).as_bool() }
             {
                 self.last_native_visible = Some(true);
+                self.native_hide_confirmed = false;
                 unsafe {
                     // Synchronous ShowWindow guarantees WS_VISIBLE is set BEFORE focus_child() calls SetForegroundWindow
                     // (eliminates intermittent focus loss on Ctrl+Tab / Ctrl+1..9 / tray restore), falling back to Async if hung!
@@ -1016,14 +1150,27 @@ impl TabInstance {
             if !self.is_sleeping && self.last_bg_efficiency != Some(true) {
                 self.apply_efficiency_for_state(true);
             }
-            // Never queue ShowWindowAsync into a kernel-suspended (sleeping) or already-hidden native child on every WM_SIZE frame!
-            if !self.is_sleeping
-                && (self.last_native_visible != Some(false)
-                    || unsafe { IsWindowVisible(self.child_hwnd).as_bool() })
-            {
-                self.last_native_visible = Some(false);
-                unsafe {
-                    let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+            // Hide responsive native children synchronously so rapid tab switches & Toast wake never hit
+            // Win32 QS_SENDMESSAGE vs QS_POSTMESSAGE queue inversion (SW_HIDE firing after SW_SHOWNOACTIVATE)!
+            if !self.is_sleeping {
+                let vis_now = unsafe { IsWindowVisible(self.child_hwnd).as_bool() };
+                if self.last_native_visible != Some(false) || vis_now {
+                    self.last_native_visible = Some(false);
+                    if vis_now {
+                        unsafe {
+                            if !IsHungAppWindow(self.child_hwnd).as_bool() {
+                                let _ = ShowWindow(self.child_hwnd, SW_HIDE);
+                                self.native_hide_confirmed = !IsWindowVisible(self.child_hwnd).as_bool();
+                            } else {
+                                self.native_hide_confirmed = false;
+                                let _ = ShowWindowAsync(self.child_hwnd, SW_HIDE);
+                            }
+                        }
+                    } else {
+                        self.native_hide_confirmed = true;
+                    }
+                } else {
+                    self.native_hide_confirmed = true;
                 }
             }
         }
@@ -1056,17 +1203,20 @@ impl TabInstance {
         self.sync_native_bounds(content_screen_rect, false);
     }
 
-    fn scaled_crop_px(&self, dip: i32) -> i32 {
+    fn scaled_crop_px(&self, dip: i32, content_screen_rect: RECT) -> i32 {
         if dip <= 0 {
             return 0;
         }
-        let ref_hwnd = if self.is_child_alive() {
-            self.child_hwnd
-        } else {
-            self.owner_hwnd
-        };
-        let scale = if !ref_hwnd.0.is_null() {
-            window_dpi_scale(ref_hwnd)
+        // Derive DPI strictly from the destination monitor of `content_screen_rect` (PerMonitorV2 physical coords)
+        // so mixed-DPI drags and DPI-unaware/System-DPI-aware children always crop accurately on the first frame!
+        let cx = content_screen_rect.left + (content_screen_rect.right - content_screen_rect.left) / 2;
+        let cy = content_screen_rect.top + (content_screen_rect.bottom - content_screen_rect.top) / 2;
+        let scale = if (content_screen_rect.right - content_screen_rect.left) > 1
+            && (content_screen_rect.bottom - content_screen_rect.top) > 1
+        {
+            crate::sys::monitor_dpi_scale_for_point(cx, cy)
+        } else if !self.owner_hwnd.0.is_null() {
+            window_dpi_scale(self.owner_hwnd)
         } else {
             1.0
         };
@@ -1074,7 +1224,7 @@ impl TabInstance {
     }
 
     fn compute_target_screen_rect(&self, content_screen_rect: RECT) -> RECT {
-        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0));
+        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
         RECT {
             left: content_screen_rect.left,
             top: content_screen_rect.top - crop,
@@ -1083,8 +1233,7 @@ impl TabInstance {
         }
     }
 
-    fn apply_top_crop_region(&mut self, w: i32, h: i32) {
-        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0));
+    fn apply_top_crop_region(&mut self, w: i32, h: i32, crop: i32) {
         if !self.is_child_alive() {
             return;
         }
@@ -1126,13 +1275,19 @@ impl TabInstance {
         if self.state != TabState::Embedded || !self.is_child_alive() || self.is_sleeping {
             return;
         }
-        let r = self.compute_target_screen_rect(content_screen_rect);
+        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
+        let r = RECT {
+            left: content_screen_rect.left,
+            top: content_screen_rect.top - crop,
+            right: content_screen_rect.right.max(content_screen_rect.left + 1),
+            bottom: content_screen_rect.bottom.max(content_screen_rect.top + 1),
+        };
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         if w <= 1 || h <= 1 {
             return;
         }
-        let same_size = !force && self.last_synced_w == w && self.last_synced_h == h;
+        let same_size = !force && self.last_synced_w == w && self.last_synced_h == h && self.last_crop_px == crop;
         if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top {
             return;
         }
@@ -1140,7 +1295,7 @@ impl TabInstance {
             let hung = IsHungAppWindow(self.child_hwnd).as_bool();
             // Never call synchronous SetWindowRgn on a hung child window (would stall RustHub UI thread!)
             if !hung {
-                self.apply_top_crop_region(w, h);
+                self.apply_top_crop_region(w, h, crop);
             }
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
             if same_size {
@@ -1225,11 +1380,14 @@ impl TabInstance {
         self.last_synced_w = 0;
         self.last_synced_h = 0;
         self.last_native_visible = None;
+        self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.has_active_audio = false;
         self.is_audio_muted = false;
+        self.unread_count = 0;
+        self.has_unread_dot = false;
         self.live_title = self.app.name.clone();
 
         unsafe {
@@ -1248,7 +1406,12 @@ impl TabInstance {
                 }
                 set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
                 if self.has_saved_styles {
-                    set_window_long(hwnd, GWL_STYLE, self.orig_style);
+                    let restored_style = if show_window {
+                        self.orig_style
+                    } else {
+                        self.orig_style & !(WS_VISIBLE.0 as isize)
+                    };
+                    set_window_long(hwnd, GWL_STYLE, restored_style);
                     set_window_long(hwnd, GWL_EXSTYLE, self.orig_exstyle);
                 }
                 let ow = self.orig_rect.right - self.orig_rect.left;
@@ -1313,6 +1476,9 @@ impl TabInstance {
             self.is_sleeping = false;
             self.has_active_audio = false;
             self.is_audio_muted = false;
+            self.unread_count = 0;
+            self.has_unread_dot = false;
+            self.live_title = self.app.name.clone();
             return;
         }
         // If the user explicitly detached this window to standalone mode, NEVER kill it when closing the tab or quitting!
@@ -1325,6 +1491,9 @@ impl TabInstance {
             self.is_audio_muted = false;
             self.has_saved_styles = false;
             self.has_crop_rgn = false;
+            self.unread_count = 0;
+            self.has_unread_dot = false;
+            self.live_title = self.app.name.clone();
             self.state = TabState::Idle;
             return;
         }
@@ -1347,6 +1516,9 @@ impl TabInstance {
         self.is_sleeping = false;
         self.has_active_audio = false;
         self.is_audio_muted = false;
+        self.unread_count = 0;
+        self.has_unread_dot = false;
+        self.live_title = self.app.name.clone();
         self.last_crop_w = 0;
         self.last_crop_h = 0;
         self.last_crop_px = 0;
@@ -1355,6 +1527,7 @@ impl TabInstance {
         self.last_synced_w = 0;
         self.last_synced_h = 0;
         self.last_native_visible = None;
+        self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
@@ -1384,15 +1557,20 @@ impl TabInstance {
                 if pid == 0 {
                     pid = get_window_pid(hwnd);
                 }
-                let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 if !was_sleeping && !IsHungAppWindow(hwnd).as_bool() {
+                    // Hide synchronously BEFORE clearing GW_OWNER so Windows cleanly returns foreground
+                    // to `owner_hwnd` and `GetForegroundWindow()` never lingers on an unowned closing child!
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                     set_window_long(hwnd, GWLP_HWNDPARENT, 0);
                     let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
                     set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
                     if self.has_saved_styles {
-                        set_window_long(hwnd, GWL_STYLE, self.orig_style);
+                        // Strip WS_VISIBLE so hidden closing child never flashes back on screen during graceful WM_CLOSE!
+                        set_window_long(hwnd, GWL_STYLE, self.orig_style & !(WS_VISIBLE.0 as isize));
                         set_window_long(hwnd, GWL_EXSTYLE, self.orig_exstyle);
                     }
+                } else {
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -1461,6 +1639,7 @@ impl TabInstance {
         self.last_synced_w = 0;
         self.last_synced_h = 0;
         self.last_native_visible = None;
+        self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
@@ -1498,7 +1677,7 @@ impl TabInstance {
             let _ = SetWindowRgn(hwnd, windows::Win32::Graphics::Gdi::HRGN::default(), true);
             set_dwm_corner_pref(hwnd, DWMWCP_DEFAULT);
             if had_styles {
-                set_window_long(hwnd, GWL_STYLE, orig_style);
+                set_window_long(hwnd, GWL_STYLE, orig_style & !(WS_VISIBLE.0 as isize));
                 set_window_long(hwnd, GWL_EXSTYLE, orig_exstyle);
             }
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1535,10 +1714,13 @@ impl TabInstance {
         self.last_synced_w = 0;
         self.last_synced_h = 0;
         self.last_native_visible = None;
+        self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.state = TabState::Idle;
+        self.unread_count = 0;
+        self.has_unread_dot = false;
         self.live_title = self.app.name.clone();
     }
 
@@ -1609,6 +1791,13 @@ impl TabInstance {
         }
 
         if self.is_active && hub_visible && !self.is_sleeping {
+            if unsafe { !IsHungAppWindow(self.child_hwnd).as_bool() && !IsWindowVisible(self.child_hwnd).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(self.child_hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.last_native_visible = Some(true);
+                self.native_hide_confirmed = false;
+            }
             if unsafe {
                 !IsHungAppWindow(self.child_hwnd).as_bool()
                     && (IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool())
@@ -1667,6 +1856,7 @@ impl TabInstance {
             let title = get_window_title(self.child_hwnd);
             if !title.is_empty() && title != self.live_title {
                 self.live_title = title;
+                self.refresh_unread_from_title();
                 return true;
             }
         }
@@ -1805,10 +1995,7 @@ fn find_main_window_by_pid(target_pid: u32, ignore_owner: HWND) -> Option<HWND> 
 }
 
 fn find_main_window_by_exe(exe_path: &str, ignore_owner: HWND) -> Option<HWND> {
-    let target = std::fs::canonicalize(exe_path)
-        .map(|p| p.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|_| exe_path.to_lowercase());
-    let target_clean = target.trim_start_matches(r"\\?\").to_string();
+    let target_clean = crate::sys::normalize_exe_path_for_match(exe_path);
 
     struct Ctx {
         target: String,
@@ -1822,7 +2009,7 @@ fn find_main_window_by_exe(exe_path: &str, ignore_owner: HWND) -> Option<HWND> {
         }
         let pid = get_window_pid(hwnd);
         if let Some(img) = get_process_image_path(pid) {
-            if img.to_lowercase() == ctx.target {
+            if crate::sys::strip_extended_path_prefix_lower(&img) == ctx.target {
                 ctx.found = Some(hwnd);
                 return BOOL(0);
             }
@@ -1945,4 +2132,27 @@ fn exe_can_share_child_webview2(exe_path: &str) -> bool {
         g.insert(cache_key, found);
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unread_from_title;
+
+    #[test]
+    fn unread_title_parser_handles_chat_apps_without_false_positives() {
+        assert_eq!(parse_unread_from_title("(3) Messenger", true), (3, true));
+        assert_eq!(parse_unread_from_title("(99+) Facebook", true), (99, true));
+        assert_eq!(parse_unread_from_title("[12] fMess", true), (12, true));
+        assert_eq!(parse_unread_from_title("• Slack - general", false), (0, true));
+        assert_eq!(parse_unread_from_title("Minh đã gửi tin nhắn", true), (1, true));
+        assert_eq!(parse_unread_from_title("Đã gửi tin nhắn", true), (1, true));
+        // Non-Social (YouTube/Music) must NOT false-positive on Vietnamese/English lyrics or video titles!
+        assert_eq!(parse_unread_from_title("Bức thư đã gửi - Official MV - YouTube", false), (0, false));
+        assert_eq!(parse_unread_from_title("New Message - Official Audio", false), (0, false));
+        // Must NOT trigger on video years or non-leading parentheses
+        assert_eq!(parse_unread_from_title("Lofi Beats (2025)", false), (0, false));
+        assert_eq!(parse_unread_from_title("(2025) Year Mix", false), (0, false));
+        assert_eq!(parse_unread_from_title("(0) Empty", true), (0, false));
+        assert_eq!(parse_unread_from_title("YouTube", false), (0, false));
+    }
 }

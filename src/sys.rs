@@ -62,10 +62,10 @@ use windows::Win32::UI::Shell::{
     SLGP_UNCPRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
-    SetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX,
-    WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE,
+    EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetClassNameW, GetClientRect,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    PostMessageW, SetWindowLongPtrW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GWL_EXSTYLE,
+    GWL_STYLE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE,
 };
 
 pub const DWMWCP_DEFAULT: u32 = 0;
@@ -1211,12 +1211,28 @@ pub fn cleanup_old_hotswap_binaries() {
     }
 }
 
+/// Converts a canonicalized Windows path into lowercase Win32 form matching `QueryFullProcessImageNameW`:
+/// `\\?\UNC\server\share\app.exe` -> `\\server\share\app.exe`, `\\?\C:\dir\app.exe` -> `c:\dir\app.exe`.
+pub fn strip_extended_path_prefix_lower(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if let Some(unc_rest) = lower.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(local_rest) = lower.strip_prefix(r"\\?\") {
+        local_rest.to_string()
+    } else {
+        lower
+    }
+}
+
+pub fn normalize_exe_path_for_match(exe_path: &str) -> String {
+    match std::fs::canonicalize(exe_path) {
+        Ok(p) => strip_extended_path_prefix_lower(&p.to_string_lossy()),
+        Err(_) => strip_extended_path_prefix_lower(exe_path),
+    }
+}
+
 pub fn is_process_running_by_exe(exe_path: &str) -> bool {
-    let target = match std::fs::canonicalize(exe_path) {
-        Ok(p) => p.to_string_lossy().to_lowercase(),
-        Err(_) => exe_path.to_lowercase(),
-    };
-    let target_clean = target.trim_start_matches(r"\\?\");
+    let target_clean = normalize_exe_path_for_match(exe_path);
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return false;
@@ -1227,7 +1243,7 @@ pub fn is_process_running_by_exe(exe_path: &str) -> bool {
         if Process32FirstW(snap, &mut pe).is_ok() {
             loop {
                 if let Some(img) = get_process_image_path(pe.th32ProcessID) {
-                    if img.to_lowercase() == target_clean {
+                    if strip_extended_path_prefix_lower(&img) == target_clean {
                         found = true;
                         break;
                     }
@@ -1243,7 +1259,7 @@ pub fn is_process_running_by_exe(exe_path: &str) -> bool {
 }
 
 pub fn kill_processes_by_exe(exe_path: &str) {
-    let target = exe_path.to_lowercase();
+    let target = normalize_exe_path_for_match(exe_path);
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return;
@@ -1254,7 +1270,7 @@ pub fn kill_processes_by_exe(exe_path: &str) {
         if Process32FirstW(snap, &mut pe).is_ok() {
             loop {
                 if let Some(img) = get_process_image_path(pe.th32ProcessID) {
-                    if img.to_lowercase() == target {
+                    if strip_extended_path_prefix_lower(&img) == target {
                         pids.push(pe.th32ProcessID);
                     }
                 }
@@ -1270,6 +1286,24 @@ pub fn kill_processes_by_exe(exe_path: &str) {
     }
 }
 
+/// Subtle non-intrusive Windows taskbar glow when a background chat/social tab (fMess, Messenger, etc.)
+/// receives a new unread notification while RustHub is not in the foreground.
+pub fn flash_taskbar_subtle(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let fwi = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&fwi);
+    }
+}
+
 #[allow(unused_variables)]
 pub fn lresult_zero() -> LRESULT {
     LRESULT(0)
@@ -1280,6 +1314,22 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    #[test]
+    fn extended_and_unc_path_normalization_matches_win32_image_paths() {
+        assert_eq!(
+            strip_extended_path_prefix_lower(r"\\?\UNC\FileServer\Apps\fMess.exe"),
+            r"\\fileserver\apps\fmess.exe"
+        );
+        assert_eq!(
+            strip_extended_path_prefix_lower(r"\\?\C:\Users\nctvi\RustHub\RustHub.exe"),
+            r"c:\users\nctvi\rusthub\rusthub.exe"
+        );
+        assert_eq!(
+            strip_extended_path_prefix_lower(r"\\FileServer\Apps\fMess.exe"),
+            r"\\fileserver\apps\fmess.exe"
+        );
+    }
 
     #[test]
     fn tab_job_drop_clears_kill_on_close_so_detached_child_survives() {

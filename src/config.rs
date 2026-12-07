@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -164,6 +165,12 @@ pub struct HubConfig {
     pub yt_codec_mode: String,
     #[serde(default = "default_true")]
     pub web_optimize_media: bool,
+    /// Per-site AdBlock allowlist / pause list (normalized lowercase host without leading `www.`).
+    #[serde(default)]
+    pub adblock_whitelisted_hosts: Vec<String>,
+    /// Permanent per-host custom element-hiding CSS selectors created via the interactive Element Picker.
+    #[serde(default)]
+    pub adblock_custom_cosmetic: HashMap<String, Vec<String>>,
     #[serde(default = "default_neg_one")]
     pub window_x: i32,
     #[serde(default = "default_neg_one")]
@@ -214,6 +221,8 @@ impl Default for HubConfig {
             web_sponsorblock_enabled: true,
             yt_codec_mode: default_yt_codec(),
             web_optimize_media: true,
+            adblock_whitelisted_hosts: Vec::new(),
+            adblock_custom_cosmetic: HashMap::new(),
             window_x: i32::MIN,
             window_y: i32::MIN,
             window_width: 1280,
@@ -250,6 +259,116 @@ impl HubConfig {
     pub fn adblock_dir() -> PathBuf {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(local).join("RustHub").join("adblock")
+    }
+
+    pub fn normalize_host_key(host: &str) -> String {
+        let low = host.trim().to_ascii_lowercase();
+        low.strip_prefix("www.").unwrap_or(&low).to_string()
+    }
+
+    pub fn is_host_adblock_whitelisted(&self, host: &str) -> bool {
+        let key = Self::normalize_host_key(host);
+        if key.is_empty() {
+            return false;
+        }
+        self.adblock_whitelisted_hosts.iter().any(|h| {
+            let norm = Self::normalize_host_key(h);
+            !norm.is_empty() && crate::adblock::host_matches_domain(&key, &norm)
+        })
+    }
+
+    /// Toggles per-site AdBlock whitelist for `host`. Returns `true` if the host is now whitelisted (paused).
+    pub fn toggle_host_adblock_whitelist(&mut self, host: &str) -> bool {
+        let key = Self::normalize_host_key(host);
+        if key.is_empty() {
+            return false;
+        }
+        let before = self.adblock_whitelisted_hosts.len();
+        self.adblock_whitelisted_hosts.retain(|h| {
+            let norm = Self::normalize_host_key(h);
+            norm.is_empty() || !crate::adblock::host_matches_domain(&key, &norm)
+        });
+        if self.adblock_whitelisted_hosts.len() != before {
+            false
+        } else {
+            self.adblock_whitelisted_hosts.push(key);
+            true
+        }
+    }
+
+    pub fn add_custom_cosmetic_rule(&mut self, host: &str, selector: &str) -> bool {
+        let key = Self::normalize_host_key(host);
+        let sel = selector.trim();
+        let low = sel.to_ascii_lowercase();
+        let has_specificity = sel.contains('#')
+            || sel.contains('.')
+            || sel.contains('[')
+            || sel.contains(':');
+        if key.is_empty()
+            || sel.is_empty()
+            || sel.len() > 256
+            || !has_specificity
+            || sel.contains('{')
+            || sel.contains('}')
+            || sel.contains(';')
+            || sel.contains(',')
+            || sel.contains('<')
+            || sel.contains('@')
+            || sel.contains("/*")
+            || sel.contains("*/")
+            || sel.contains('\n')
+            || sel.contains('\r')
+            || matches!(
+                low.as_str(),
+                "*" | "html" | "body" | "head" | ":root" | "html > body" | "html>body"
+            )
+        {
+            return false;
+        }
+        let list = self.adblock_custom_cosmetic.entry(key).or_default();
+        if list.len() >= 64 || list.iter().any(|s| s == sel) {
+            return false;
+        }
+        list.push(sel.to_string());
+        true
+    }
+
+    pub fn custom_cosmetic_count_for_host(&self, host: &str) -> usize {
+        let key = Self::normalize_host_key(host);
+        if key.is_empty() {
+            return 0;
+        }
+        self.adblock_custom_cosmetic
+            .iter()
+            .filter(|(d, _)| {
+                let dk = Self::normalize_host_key(d);
+                !dk.is_empty() && crate::adblock::host_matches_domain(&key, &dk)
+            })
+            .map(|(_, v)| v.len())
+            .sum()
+    }
+
+    pub fn clear_custom_cosmetic_for_host(&mut self, host: &str) -> usize {
+        let key = Self::normalize_host_key(host);
+        if key.is_empty() {
+            return 0;
+        }
+        let keys: Vec<String> = self
+            .adblock_custom_cosmetic
+            .keys()
+            .filter(|d| {
+                let dk = Self::normalize_host_key(d);
+                !dk.is_empty() && crate::adblock::host_matches_domain(&key, &dk)
+            })
+            .cloned()
+            .collect();
+        let mut removed = 0;
+        for k in keys {
+            if let Some(v) = self.adblock_custom_cosmetic.remove(&k) {
+                removed += v.len();
+            }
+        }
+        removed
     }
 
     pub fn load() -> Self {
@@ -525,4 +644,41 @@ pub fn expand_env_vars(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HubConfig;
+
+    #[test]
+    fn adblock_whitelist_and_custom_cosmetic_sanitize() {
+        let mut cfg = HubConfig::default();
+        assert!(!cfg.is_host_adblock_whitelisted("www.youtube.com"));
+        assert!(cfg.toggle_host_adblock_whitelist("www.youtube.com"));
+        assert!(cfg.is_host_adblock_whitelisted("m.youtube.com"));
+        assert!(cfg.is_host_adblock_whitelisted("youtube.com"));
+        assert!(!cfg.is_host_adblock_whitelisted("notyoutube.com"));
+        assert!(!cfg.toggle_host_adblock_whitelist("youtube.com"));
+        assert!(!cfg.is_host_adblock_whitelisted("www.youtube.com"));
+
+        // Valid child combinator CSS selector allowed
+        assert!(cfg.add_custom_cosmetic_rule("www.vnexpress.net", "div.sidebar > div.ads-box"));
+        assert_eq!(cfg.custom_cosmetic_count_for_host("vnexpress.net"), 1);
+        // Duplicate rejected
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div.sidebar > div.ads-box"));
+        // Injection & destructive root/wildcard patterns rejected
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div{background:url(x)}"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div</style><script>alert(1)"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "@import url(evil)"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "body"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "html"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "*"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", ":root"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div.ad, body"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div"));
+        assert!(!cfg.add_custom_cosmetic_rule("vnexpress.net", "div > div > div"));
+        assert!(cfg.add_custom_cosmetic_rule("vnexpress.net", "body > div:nth-of-type(2) > aside:nth-of-type(1)"));
+        assert_eq!(cfg.clear_custom_cosmetic_for_host("www.vnexpress.net"), 2);
+        assert_eq!(cfg.custom_cosmetic_count_for_host("vnexpress.net"), 0);
+    }
 }

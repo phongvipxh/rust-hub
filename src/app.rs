@@ -1,3 +1,4 @@
+use crate::adblock;
 use crate::audio;
 use crate::config::{HubAppEntry, HubConfig};
 use crate::d2d::{
@@ -13,7 +14,7 @@ use crate::store::{
 };
 use crate::sys::{
     adjust_maximized_rect_for_autohide_taskbar, apply_dwm_dark_chrome,
-    clamp_window_rect_to_work_area, ensure_hub_job_object, format_ram_mb,
+    clamp_window_rect_to_work_area, ensure_hub_job_object, flash_taskbar_subtle, format_ram_mb,
     kill_process_tree_filtered, monitor_dpi_scale_for_point, monitor_full_rect_for_window,
     monitor_work_area_for_point, monitor_work_area_for_rect, monitor_work_area_for_window,
     rect_visible_on_any_monitor, refresh_notification_area, resolve_shortcut_or_exe,
@@ -27,15 +28,16 @@ use crate::tray::{
     CMD_TRAY_SETTINGS, WM_TRAY_ICON,
 };
 use crate::webview::{
-    SharedWebEngine, WebTabSlot, WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_ENV_READY,
-    WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_PREV_EXITED, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY,
-    WM_WEBVIEW_TAB_STATE, WM_WEBVIEW_TAB_SUSPEND_DONE, WM_WEBVIEW_TAB_SUSPEND_RETRY,
+    SharedWebEngine, WebTabSlot, WM_ADBLOCK_ENGINE_READY, WM_WEBVIEW_BROWSER_EXITED,
+    WM_WEBVIEW_COSMETIC_PICKED, WM_WEBVIEW_ENV_READY, WM_WEBVIEW_FOCUS_TAB, WM_WEBVIEW_FULLSCREEN,
+    WM_WEBVIEW_PREV_EXITED, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE,
+    WM_WEBVIEW_TAB_SUSPEND_DONE, WM_WEBVIEW_TAB_SUSPEND_RETRY,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -86,28 +88,27 @@ const TIMER_HEALTH: usize = 1;
 const TIMER_TRIM: usize = 2;
 const TIMER_PREVIEW: usize = 3;
 const TIMER_WEB_ENV_IDLE: usize = 4;
+const TIMER_ADBLOCK_BADGE: usize = 5;
 const WM_STORE_EVENT: u32 = WM_USER + 230;
 const WM_FG_CHANGED: u32 = WM_USER + 231;
 const WM_RUN_MODAL: u32 = WM_USER + 232;
 const WM_AUDIO_SNAPSHOT: u32 = WM_USER + 233;
 
 struct AudioScanResult {
+    gen: u64,
     sessions: HashMap<u32, audio::AudioState>,
     proc_map: Option<ProcessTreeMap>,
 }
 
 /// Single persistent parked WASAPI + Toolhelp32 worker thread (zero per-tick thread creation / DLL_THREAD_ATTACH churn!).
 struct PersistentAudioWorker {
-    state: Arc<(Mutex<(bool, bool)>, Condvar)>, // (scan_requested, stop)
-    in_flight: Arc<AtomicBool>,
+    state: Arc<(Mutex<(Option<u64>, bool)>, Condvar)>, // (pending_gen, stop)
 }
 
 impl PersistentAudioWorker {
     fn spawn(hub_hwnd: HWND) -> Self {
-        let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let in_flight = Arc::new(AtomicBool::new(false));
+        let state = Arc::new((Mutex::new((None, false)), Condvar::new()));
         let st_bg = state.clone();
-        let fl_bg = in_flight.clone();
         let hub_raw = hub_hwnd.0 as isize;
         std::thread::spawn(move || {
             unsafe {
@@ -118,12 +119,12 @@ impl PersistentAudioWorker {
             }
             let mut enumerator = audio::create_device_enumerator();
             loop {
-                {
+                let gen = {
                     let (lock, cv) = &*st_bg;
                     let Ok(mut guard) = lock.lock() else {
                         break;
                     };
-                    while !guard.0 && !guard.1 {
+                    while guard.0.is_none() && !guard.1 {
                         guard = match cv.wait(guard) {
                             Ok(g) => g,
                             Err(_) => return,
@@ -132,8 +133,8 @@ impl PersistentAudioWorker {
                     if guard.1 {
                         break;
                     }
-                    guard.0 = false;
-                }
+                    guard.0.take().unwrap_or(0)
+                };
                 if enumerator.is_none() {
                     enumerator = audio::create_device_enumerator();
                 }
@@ -146,8 +147,11 @@ impl PersistentAudioWorker {
                 } else {
                     None
                 };
-                let payload = Box::into_raw(Box::new(AudioScanResult { sessions, proc_map }));
-                fl_bg.store(false, Ordering::SeqCst);
+                let payload = Box::into_raw(Box::new(AudioScanResult {
+                    gen,
+                    sessions,
+                    proc_map,
+                }));
                 unsafe {
                     if PostMessageW(
                         HWND(hub_raw as *mut _),
@@ -166,23 +170,17 @@ impl PersistentAudioWorker {
                 windows::Win32::System::Com::CoUninitialize();
             }
         });
-        Self { state, in_flight }
+        Self { state }
     }
 
-    fn request_scan(&self) {
-        if self.in_flight.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    fn request_scan(&self, gen: u64) {
         let (lock, cv) = &*self.state;
         if let Ok(mut g) = lock.lock() {
             if g.1 {
-                self.in_flight.store(false, Ordering::SeqCst);
                 return;
             }
-            g.0 = true;
+            g.0 = Some(g.0.map_or(gen, |prev| prev.max(gen)));
             cv.notify_one();
-        } else {
-            self.in_flight.store(false, Ordering::SeqCst);
         }
     }
 
@@ -206,6 +204,7 @@ static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 #[derive(Debug, Clone)]
 enum PendingModal {
     OpenSettings,
+    ShowAdblockPanel,
     AddApp,
     EditApp(String),        // stable app.id (immune to background Vec mutations)
     AttachWindow,
@@ -275,6 +274,7 @@ pub struct HubApp {
     pub layout: HubLayoutRects,
     pending_modal: Option<PendingModal>,
     modal_open: bool,
+    dialog_open: bool,
 
     // HTML5 WebView2 Fullscreen state
     is_web_fullscreen: bool,
@@ -302,6 +302,7 @@ pub struct HubApp {
     pub hover_tab_close: Option<usize>,
     pub hover_tab_audio: Option<usize>,
     pub hover_right_btn: Option<usize>,
+    pub hover_adblock_btn: bool,
     pub hover_seg: Option<usize>,
     pub hover_top_btn: Option<usize>,
     pub hover_filter: Option<usize>,
@@ -321,6 +322,9 @@ pub struct HubApp {
     pub version_cache: RefCell<HashMap<String, String>>,
     pub exists_cache: RefCell<HashMap<String, bool>>,
     pub health_tick_count: u32,
+    last_unread_total: u32,
+    last_hide_or_switch: Option<Instant>,
+    was_minimized: bool,
 
     // Worker events
     tx: Sender<StoreEvent>,
@@ -334,6 +338,7 @@ pub struct HubApp {
     torn_down: bool,
     health_timer_ms: u32,
     audio_worker: Option<PersistentAudioWorker>,
+    audio_scan_gen: u64,
     cached_audio_snap: HashMap<u32, audio::AudioState>,
     cached_proc_map: Option<ProcessTreeMap>,
 }
@@ -468,6 +473,7 @@ impl HubApp {
                 layout: HubLayoutRects::default(),
                 pending_modal: None,
                 modal_open: false,
+                dialog_open: false,
                 is_web_fullscreen: false,
                 fs_slot_id: None,
                 pre_fs_style: 0,
@@ -489,6 +495,7 @@ impl HubApp {
                 hover_tab_close: None,
                 hover_tab_audio: None,
                 hover_right_btn: None,
+                hover_adblock_btn: false,
                 hover_seg: None,
                 hover_top_btn: None,
                 hover_filter: None,
@@ -508,6 +515,9 @@ impl HubApp {
                 version_cache: RefCell::new(HashMap::new()),
                 exists_cache: RefCell::new(HashMap::new()),
                 health_tick_count: 0,
+                last_unread_total: 0,
+                last_hide_or_switch: None,
+                was_minimized: false,
                 tx,
                 rx,
                 fg_hook,
@@ -517,6 +527,7 @@ impl HubApp {
                 torn_down: false,
                 health_timer_ms: 0,
                 audio_worker: None,
+                audio_scan_gen: 0,
                 cached_audio_snap: HashMap::new(),
                 cached_proc_map: None,
             }));
@@ -726,8 +737,14 @@ impl HubApp {
                     let mut wp = self.pre_fs_wp;
                     // Never un-hide a tray-hidden or minimized window if Chromium exits fullscreen in background!
                     if !IsWindowVisible(self.hwnd).as_bool() {
+                        if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                            wp.flags |= WPF_RESTORETOMAXIMIZED;
+                        }
                         wp.showCmd = SW_HIDE.0 as u32;
                     } else if IsIconic(self.hwnd).as_bool() {
+                        if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                            wp.flags |= WPF_RESTORETOMAXIMIZED;
+                        }
                         wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
                     }
                     let _ = SetWindowPlacement(self.hwnd, &wp);
@@ -1073,6 +1090,8 @@ impl HubApp {
                 is_sleeping: t.is_sleeping,
                 has_active_audio: t.has_active_audio,
                 is_audio_muted: t.is_audio_muted,
+                unread_count: t.unread_count,
+                has_unread_dot: t.has_unread_dot,
             })
             .collect();
 
@@ -1117,6 +1136,16 @@ impl HubApp {
             }
         }
 
+        let (active_web_adblock_on, active_web_blocked_count) = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .filter(|t| t.is_web())
+            .map(|t| {
+                let (on, cnt, _) = t.web_adblock_badge(&self.config);
+                (on, cnt)
+            })
+            .unwrap_or((false, 0));
+
         let mut state = HubRenderState {
             width: w,
             height: h,
@@ -1131,6 +1160,9 @@ impl HubApp {
             hover_tab_close: self.hover_tab_close,
             hover_tab_audio: self.hover_tab_audio,
             hover_right_btn: self.hover_right_btn,
+            hover_adblock_btn: self.hover_adblock_btn,
+            active_web_adblock_on,
+            active_web_blocked_count,
             page_index: self.page_index,
             discover_filter: &self.discover_filter,
             scroll_y: self.scroll_y,
@@ -1243,6 +1275,9 @@ impl HubApp {
                 return;
             }
         }
+        if index != self.active_tab {
+            self.last_hide_or_switch = Some(Instant::now());
+        }
         self.active_tab = index;
         if index.is_some() {
             self.tab_scroll_follow_active = true;
@@ -1260,6 +1295,11 @@ impl HubApp {
                 self.focus_active_child();
             }
         } else {
+            if focus_now && vis && !self.modal_open {
+                unsafe {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+            }
             self.refresh_ram_text();
         }
         self.sync_hotkeys_for_foreground();
@@ -1301,6 +1341,7 @@ impl HubApp {
         if self.is_web_fullscreen && self.active_tab == Some(idx) {
             self.set_web_fullscreen(None, false, true);
         }
+        let was_fg = self.is_hub_or_child_foreground();
         let mut tab = self.tabs.remove(idx);
         let was_web = tab.is_web();
         tab.close_child(immediate_kill);
@@ -1324,7 +1365,8 @@ impl HubApp {
         } else {
             None
         };
-        self.select_tab(next);
+        self.select_tab_internal(next, was_fg);
+        self.sync_unread_tray_and_flash(false);
         self.update_health_timer();
         self.schedule_trim();
     }
@@ -1422,7 +1464,10 @@ impl HubApp {
             return false;
         }
         let lo = &self.layout;
-        if pt_in_rect(lo.home_rect, x, y) || pt_in_rect(lo.new_tab_rect, x, y) {
+        if pt_in_rect(lo.home_rect, x, y)
+            || pt_in_rect(lo.new_tab_rect, x, y)
+            || pt_in_rect(lo.adblock_btn_rect, x, y)
+        {
             return false;
         }
         for i in 0..6 {
@@ -1896,10 +1941,11 @@ impl HubApp {
             .iter()
             .any(|t| !t.is_web() && t.state == TabState::Embedded && !t.is_sleeping && t.child_pid != 0);
         if has_live_native {
+            let gen = self.audio_scan_gen;
             let worker = self
                 .audio_worker
                 .get_or_insert_with(|| PersistentAudioWorker::spawn(self.hwnd));
-            worker.request_scan();
+            worker.request_scan(gen);
         } else {
             self.cached_audio_snap.clear();
             self.cached_proc_map = None;
@@ -1909,13 +1955,18 @@ impl HubApp {
         let mut newly_audio_idx: Option<usize> = None;
 
         let allow_auto_sleep = !self.modal_open;
+        let mut unhidden_tab_idx: Option<usize> = None;
         for (i, t) in self.tabs.iter_mut().enumerate() {
+            if unhidden_tab_idx.is_none() && t.check_self_unhidden(vis) {
+                unhidden_tab_idx = Some(i);
+            }
             if t.poll_health(cs, vis) {
                 changed = true;
             }
             let (ac, started) = t.update_audio_and_sleep(
                 &self.cached_audio_snap,
                 self.cached_proc_map.as_ref(),
+                false,
                 allow_auto_sleep,
                 vis,
             );
@@ -1927,11 +1978,24 @@ impl HubApp {
             }
         }
 
+        // If an inactive docked app (e.g. fMess) un-hid itself when user clicked a Windows Toast notification,
+        // restore RustHub and switch cleanly to that tab!
+        if let Some(wake_idx) = unhidden_tab_idx {
+            if !self.modal_open {
+                self.activate_tab_from_notification(wake_idx);
+                changed = true;
+            }
+        }
+
         if self.config.auto_mute_other_audio {
             if let Some(winner) = newly_audio_idx {
                 self.mute_other_audio_tabs(winner);
                 changed = true;
             }
+        }
+
+        if changed {
+            self.sync_unread_tray_and_flash(true);
         }
 
         // Only refresh footer RAM every ~5s when Home is actually visible, and only repaint if text changed!
@@ -1945,27 +2009,115 @@ impl HubApp {
         }
     }
 
-    fn mute_other_audio_tabs(&mut self, winner: usize) {
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            if i != winner && t.has_active_audio && !t.is_audio_muted {
-                t.set_muted(true);
+    fn sync_unread_tray_and_flash(&mut self, notify_flash: bool) {
+        let total_unread: u32 = self
+            .tabs
+            .iter()
+            .map(|t| {
+                if t.unread_count > 0 {
+                    t.unread_count
+                } else if t.has_unread_dot {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum();
+        if let Some(ref mut tray) = self.tray {
+            if total_unread > 0 {
+                tray.set_tooltip(&format!("RustHub · {total_unread} thông báo mới"));
+            } else {
+                tray.set_tooltip("RustHub — Native Application Hub");
             }
+        }
+        if notify_flash
+            && total_unread > self.last_unread_total
+            && !self.is_hub_or_child_foreground()
+        {
+            flash_taskbar_subtle(self.hwnd);
+        }
+        self.last_unread_total = total_unread;
+    }
+
+    fn activate_tab_from_notification(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if !self.is_hub_visible_and_unminimized() {
+            // Update active_tab flags BEFORE restore_from_tray() WITHOUT calling sync_visibility_and_bounds(..., false)
+            // so the waking native app (e.g. fMess) NEVER gets a spurious SW_HIDE or background EcoQoS!
+            if self.is_web_fullscreen && self.active_tab != Some(idx) {
+                self.set_web_fullscreen(None, false, true);
+            }
+            self.active_tab = Some(idx);
+            self.tab_scroll_follow_active = true;
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                t.set_active(i == idx);
+            }
+            self.restore_from_tray();
+            return;
+        }
+        self.select_tab(Some(idx));
+        if !self.is_hub_or_child_foreground() {
+            self.restore_from_tray();
+        } else {
+            self.focus_active_child();
+            self.invalidate();
         }
     }
 
-    fn on_web_tab_state_event(&mut self, slot_id: u32) {
+    fn bump_native_audio_scan(&mut self) {
+        self.audio_scan_gen = self.audio_scan_gen.wrapping_add(1);
+        let gen = self.audio_scan_gen;
+        let worker = self
+            .audio_worker
+            .get_or_insert_with(|| PersistentAudioWorker::spawn(self.hwnd));
+        worker.request_scan(gen);
+    }
+
+    fn mute_other_audio_tabs(&mut self, winner: usize) {
+        let mut muted_native = false;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != winner && t.has_active_audio && !t.is_audio_muted {
+                if t.set_muted(true) && !t.is_web() {
+                    muted_native = true;
+                }
+            }
+        }
+        if muted_native {
+            self.bump_native_audio_scan();
+        }
+    }
+
+    fn on_web_tab_state_event(&mut self, slot_id: u32, kind: isize) {
         let Some(idx) = self.tabs.iter().position(|t| t.web_slot_id() == Some(slot_id)) else {
             return;
         };
+        if kind == 3 {
+            // AdBlock counter or site host changed -> repaint Shield badge immediately AND arm a short trailing-edge
+            // repaint timer (280 ms) so burst ad blocks coalesced inside WebView2's 250 ms notify window always flush
+            // the final exact count to the TabBar Shield pill without remaining stale!
+            if self.active_tab == Some(idx) {
+                self.invalidate();
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_ADBLOCK_BADGE, 280, None);
+                }
+            }
+            return;
+        }
         let vis = self.is_hub_visible_and_unminimized();
         let (changed, started) = self.tabs[idx].update_audio_and_sleep(
             &self.cached_audio_snap,
             self.cached_proc_map.as_ref(),
             false,
+            false,
             vis,
         );
         if started && self.config.auto_mute_other_audio {
             self.mute_other_audio_tabs(idx);
+        }
+        if kind == 0 && changed {
+            self.sync_unread_tray_and_flash(true);
         }
         if changed || started {
             self.invalidate();
@@ -2089,6 +2241,7 @@ impl HubApp {
                 if let Some(i) = target_idx {
                     if i < self.tabs.len() && !self.tabs[i].is_web() {
                         self.tabs[i].detach(true);
+                        self.sync_unread_tray_and_flash(false);
                         self.invalidate();
                     }
                 }
@@ -2135,6 +2288,9 @@ impl HubApp {
                 SW_SHOW
             };
             let _ = ShowWindow(self.hwnd, show_cmd);
+            // Synchronize was_minimized directly because ShowWindow(SW_RESTORE) fires WM_SIZE synchronously
+            // while HubApp is mutably borrowed (leaving WM_SIZE's try_borrow_mut unable to clear was_minimized)!
+            self.was_minimized = IsIconic(self.hwnd).as_bool();
             if self.modal_open {
                 // Bring the active modal dialog to front without stealing its focus or re-arming global hotkeys!
                 let popup = GetLastActivePopup(self.hwnd);
@@ -2165,12 +2321,20 @@ impl HubApp {
     }
 
     fn hide_to_tray(&mut self) {
+        self.last_hide_or_switch = Some(Instant::now());
         // Exit HTML5 fullscreen cleanly BEFORE hiding so Chromium's fullscreen exit callback never pops the window back!
         if self.is_web_fullscreen {
             self.set_web_fullscreen(None, false, true);
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        // Synchronously hide responsive docked native children BEFORE hiding Hub so Windows never momentarily
+        // transfers foreground to an owned child (and native_hide_confirmed is immediately true for Toast wake!).
+        for t in &mut self.tabs {
+            if !t.is_web() {
+                t.hide_native_before_tray();
+            }
+        }
         if let Some(ref mut r) = self.renderer {
             r.release_backbuffer();
         }
@@ -2222,20 +2386,30 @@ impl HubApp {
         } else {
             tab.live_title.clone()
         };
-        let sub = if tab.is_sleeping {
+        let mut sub = if tab.is_sleeping {
             "Đang ngủ đông · 0% CPU".to_string()
         } else if tab.is_web() && tab.state == TabState::Embedded {
-            if tab.has_active_audio {
-                "WebView2 gộp · Đang phát âm thanh".into()
+            let (ab_on, ab_cnt, _) = tab.web_adblock_badge(&self.config);
+            let mut s = if tab.has_active_audio {
+                "WebView2 gộp · Đang phát âm thanh".to_string()
             } else {
-                "WebView2 gộp · Đang chạy nền".into()
+                "WebView2 gộp · Đang chạy nền".to_string()
+            };
+            if ab_on && ab_cnt > 0 {
+                s.push_str(&format!(" · Chặn {ab_cnt} QC"));
             }
+            s
         } else if tab.state == TabState::Embedded && tab.is_child_alive() {
             let ram = format_ram_mb(tab.working_set_bytes());
             format!("Đang chạy · {ram}")
         } else {
             tab.status_message.clone()
         };
+        if tab.unread_count > 0 {
+            sub.push_str(&format!(" · {} tin mới", tab.unread_count));
+        } else if tab.has_unread_dot {
+            sub.push_str(" · Có thông báo mới");
+        }
         self.preview.show_for_tab(idx, pt.x, pt.y, &title, &sub);
     }
 
@@ -2322,6 +2496,7 @@ impl HubApp {
             let _ = KillTimer(self.hwnd, TIMER_HEALTH);
             let _ = KillTimer(self.hwnd, TIMER_TRIM);
             let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
+            let _ = KillTimer(self.hwnd, TIMER_ADBLOCK_BADGE);
         }
         if self.hotkeys_active || self.web_hotkeys_active {
             self.hotkeys_active = false;
@@ -2460,6 +2635,7 @@ impl HubApp {
             tab_close: Option<usize>,
             tab_audio: Option<usize>,
             right_btn: Option<usize>,
+            adblock_btn: bool,
             seg: Option<usize>,
             top_btn: Option<usize>,
             filter: Option<usize>,
@@ -2477,6 +2653,7 @@ impl HubApp {
             tab_close: s.hover_tab_close,
             tab_audio: s.hover_tab_audio,
             right_btn: s.hover_right_btn,
+            adblock_btn: s.hover_adblock_btn,
             seg: s.hover_seg,
             top_btn: s.hover_top_btn,
             filter: s.hover_filter,
@@ -2495,6 +2672,7 @@ impl HubApp {
         self.hover_tab_close = None;
         self.hover_tab_audio = None;
         self.hover_right_btn = None;
+        self.hover_adblock_btn = false;
         self.hover_seg = None;
         self.hover_top_btn = None;
         self.hover_filter = None;
@@ -2543,6 +2721,20 @@ impl HubApp {
             .and_then(|i| self.tabs.get(i))
             .map(|t| t.is_web())
             .unwrap_or(false);
+        if active_is_web && pt_in_rect(lo.adblock_btn_rect, x, y) {
+            self.hover_adblock_btn = true;
+            if let Some(ti) = self.active_tab {
+                if let Some(t) = self.tabs.get(ti) {
+                    let (ab_on, cnt, host) = t.web_adblock_badge(&self.config);
+                    let h = if host.is_empty() { "trang này" } else { host.as_str() };
+                    tip = Some(if ab_on {
+                        format!("Khiên AdBlock · Đã chặn {cnt} quảng cáo trên {h} (Bấm để mở công cụ)")
+                    } else {
+                        format!("Khiên AdBlock · Đang tạm tắt trên {h} (Bấm để bật hoặc chỉnh bộ lọc)")
+                    });
+                }
+            }
+        }
         for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 self.hover_right_btn = Some(i);
@@ -2686,6 +2878,17 @@ impl HubApp {
             self.select_tab(None);
             return;
         }
+        if pt_in_rect(lo.adblock_btn_rect, x, y) {
+            if self
+                .active_tab
+                .and_then(|i| self.tabs.get(i))
+                .map(|t| t.is_web())
+                .unwrap_or(false)
+            {
+                self.schedule_modal(PendingModal::ShowAdblockPanel);
+                return;
+            }
+        }
 
         // Right utility & caption buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
         for i in 0..6 {
@@ -2699,6 +2902,7 @@ impl HubApp {
                                 }
                             } else {
                                 self.tabs[ti].detach(true);
+                                self.sync_unread_tray_and_flash(false);
                                 self.invalidate();
                             }
                         }
@@ -2750,8 +2954,14 @@ impl HubApp {
                 return;
             }
             if i < lo.tab_audio_rects.len() && pt_in_rect(lo.tab_audio_rects[i], x, y) {
+                let mut toggled_native = false;
                 if let Some(t) = self.tabs.get_mut(i) {
-                    t.toggle_mute();
+                    if t.toggle_mute() && !t.is_web() {
+                        toggled_native = true;
+                    }
+                }
+                if toggled_native {
+                    self.bump_native_audio_scan();
                 }
                 self.invalidate();
                 return;
@@ -2897,7 +3107,7 @@ impl HubApp {
 fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     {
         let mut app = cell.borrow_mut();
-        if app.modal_open {
+        if app.modal_open || app.torn_down {
             return;
         }
         app.modal_open = true;
@@ -2910,13 +3120,15 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     let is_dialog = matches!(
         action,
         PendingModal::OpenSettings
+            | PendingModal::ShowAdblockPanel
             | PendingModal::AddApp
             | PendingModal::EditApp(_)
             | PendingModal::AttachWindow
             | PendingModal::InstallGitHub
     );
     let (hub_hwnd, child_hwnds): (HWND, Vec<HWND>) = {
-        let app = cell.borrow();
+        let mut app = cell.borrow_mut();
+        app.dialog_open = is_dialog;
         let kids = if is_dialog {
             // CRITICAL: NEVER call synchronous EnableWindow() on kernel-suspended (sleeping) or hung windows!
             app.tabs
@@ -2950,51 +3162,175 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     match action {
         PendingModal::OpenSettings => {
             let mut cfg_copy = cell.borrow().config.clone();
-            let saved = dialogs::show_settings_dialog(hub_hwnd, &mut cfg_copy);
-            if saved {
+            let (saved, filters_updated) = dialogs::show_settings_dialog(hub_hwnd, &mut cfg_copy);
+            let mut apply_web_slots: Option<(Vec<Rc<RefCell<WebTabSlot>>>, crate::webview::WebOptConfig)> = None;
+            if saved || filters_updated {
                 let mut app = cell.borrow_mut();
-                let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
-                let close_kids_changed =
-                    app.config.close_children_on_quit != cfg_copy.close_children_on_quit;
-                let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
-                    || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
-                    || app.config.web_optimize_media != cfg_copy.web_optimize_media
-                    || app.config.yt_codec_mode != cfg_copy.yt_codec_mode;
-                app.config.close_to_tray = cfg_copy.close_to_tray;
-                app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
-                app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
-                app.config.cap_background_cpu = cfg_copy.cap_background_cpu;
-                app.config.share_child_webview2_data = cfg_copy.share_child_webview2_data;
-                app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
-                app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
-                app.config.web_optimize_media = cfg_copy.web_optimize_media;
-                app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
-                app.config.save();
-                if web_changed {
-                    app.web_engine.update_options(&app.config);
+                if app.torn_down {
+                    return;
                 }
-                let web_opt = app.web_engine.current_options();
-                let cap = app.config.cap_background_cpu;
-                let close_kids = app.config.close_children_on_quit;
-                for t in &mut app.tabs {
-                    if cap_changed {
-                        t.set_cap_bg_cpu_enabled(cap);
-                    }
-                    if close_kids_changed {
-                        t.set_close_children_on_quit(close_kids);
-                    }
+                let mut need_web_push = filters_updated;
+                if saved {
+                    let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
+                    let close_kids_changed =
+                        app.config.close_children_on_quit != cfg_copy.close_children_on_quit;
+                    let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
+                        || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
+                        || app.config.web_optimize_media != cfg_copy.web_optimize_media
+                        || app.config.yt_codec_mode != cfg_copy.yt_codec_mode;
+                    app.config.close_to_tray = cfg_copy.close_to_tray;
+                    app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
+                    app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
+                    app.config.cap_background_cpu = cfg_copy.cap_background_cpu;
+                    app.config.share_child_webview2_data = cfg_copy.share_child_webview2_data;
+                    app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
+                    app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
+                    app.config.web_optimize_media = cfg_copy.web_optimize_media;
+                    app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
+                    app.config.save();
                     if web_changed {
-                        if let Some(ref slot) = t.web_slot {
-                            WebTabSlot::apply_live_options_rc(slot, &web_opt);
+                        app.web_engine.update_options(&app.config);
+                        need_web_push = true;
+                    }
+                    let cap = app.config.cap_background_cpu;
+                    let close_kids = app.config.close_children_on_quit;
+                    for t in &mut app.tabs {
+                        if cap_changed {
+                            t.set_cap_bg_cpu_enabled(cap);
+                        }
+                        if close_kids_changed {
+                            t.set_close_children_on_quit(close_kids);
                         }
                     }
                 }
+                if need_web_push {
+                    let web_opt = app.web_engine.current_options();
+                    let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                        .tabs
+                        .iter()
+                        .filter_map(|t| t.web_slot.clone())
+                        .collect();
+                    apply_web_slots = Some((slots, web_opt));
+                }
                 app.invalidate();
+            }
+            // Drop HubApp borrow BEFORE calling WebView2 COM methods!
+            if let Some((slots, web_opt)) = apply_web_slots {
+                for slot in slots {
+                    WebTabSlot::apply_live_options_rc(&slot, &web_opt);
+                }
+            }
+        }
+        PendingModal::ShowAdblockPanel => {
+            let panel_ctx = {
+                let app = cell.borrow();
+                app.active_tab
+                    .and_then(|i| app.tabs.get(i))
+                    .filter(|t| t.is_web())
+                    .map(|t| {
+                        let (host, tab_blocked, recent_blocked, filter_mode) =
+                            if let Some(ref slot) = t.web_slot {
+                                WebTabSlot::adblock_snapshot_rc(slot)
+                            } else {
+                                (
+                                    adblock::extract_host(&t.app.web_url.to_ascii_lowercase())
+                                        .to_string(),
+                                    0,
+                                    Vec::new(),
+                                    "Đang tải",
+                                )
+                            };
+                        let custom_rules_count = app.config.custom_cosmetic_count_for_host(&host);
+                        let eng = adblock::get_or_load_engine();
+                        let info = dialogs::AdblockPanelInfo {
+                            host,
+                            tab_blocked,
+                            session_blocked: adblock::blocked_hit_count(),
+                            total_rules: eng.network_rule_count + eng.cosmetic_rule_count,
+                            filter_mode: filter_mode.to_string(),
+                            recent_blocked,
+                            custom_rules_count,
+                        };
+                        (t.uid, info, app.config.clone())
+                    })
+            };
+            if let Some((tab_uid, info, mut cfg_copy)) = panel_ctx {
+                let res = dialogs::show_adblock_panel(hub_hwnd, &info, &mut cfg_copy);
+                let mut post_apply: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = Vec::new();
+                let mut post_opt: Option<crate::webview::WebOptConfig> = None;
+                let mut picker_slot: Option<Rc<RefCell<WebTabSlot>>> = None;
+                {
+                    let mut app = cell.borrow_mut();
+                    if app.torn_down {
+                        return;
+                    }
+                    if res.changed {
+                        app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
+                        app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
+                        app.config.adblock_whitelisted_hosts = cfg_copy.adblock_whitelisted_hosts;
+                        app.config.adblock_custom_cosmetic = cfg_copy.adblock_custom_cosmetic;
+                        app.config.save();
+                        app.web_engine.update_options(&app.config);
+                        let web_opt = app.web_engine.current_options();
+                        let mut active_reloaded_via_script = false;
+                        for t in &mut app.tabs {
+                            if t.uid == tab_uid && res.reload_tab {
+                                let broken = t.state == TabState::Error
+                                    || t.web_slot
+                                        .as_ref()
+                                        .map(|s| s.borrow().error.is_some() || s.borrow().closed)
+                                        .unwrap_or(true);
+                                if !broken {
+                                    t.wake_now();
+                                    if let Some(ref slot) = t.web_slot {
+                                        post_apply.push((slot.clone(), true));
+                                        active_reloaded_via_script = true;
+                                    }
+                                }
+                            } else if let Some(ref slot) = t.web_slot {
+                                post_apply.push((slot.clone(), false));
+                            }
+                        }
+                        post_opt = Some(web_opt);
+                        if res.reload_tab && !active_reloaded_via_script {
+                            if let Some(ti) = app.tabs.iter().position(|t| t.uid == tab_uid) {
+                                app.reload_web_tab(ti);
+                            }
+                        }
+                    } else if res.reload_tab {
+                        if let Some(ti) = app.tabs.iter().position(|t| t.uid == tab_uid) {
+                            app.reload_web_tab(ti);
+                        }
+                    }
+                    if res.start_picker {
+                        picker_slot = app
+                            .tabs
+                            .iter()
+                            .find(|t| t.uid == tab_uid)
+                            .and_then(|t| t.web_slot.clone());
+                    }
+                    if res.open_full_settings {
+                        app.schedule_modal(PendingModal::OpenSettings);
+                    }
+                    app.invalidate();
+                }
+                // Drop HubApp borrow BEFORE calling WebView2 COM STA methods!
+                if let Some(ref web_opt) = post_opt {
+                    for (slot, reload_after) in post_apply {
+                        WebTabSlot::apply_live_options_rc_with_reload(&slot, web_opt, reload_after);
+                    }
+                }
+                if let Some(slot) = picker_slot {
+                    WebTabSlot::start_element_picker_rc(&slot);
+                }
             }
         }
         PendingModal::AddApp => {
             if let Some(new_app) = dialogs::show_app_editor_dialog(hub_hwnd, None) {
                 let mut app = cell.borrow_mut();
+                if app.torn_down {
+                    return;
+                }
                 app.invalidate_app_file_caches();
                 app.config.apps.push(new_app);
                 app.config.save();
@@ -3012,6 +3348,9 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             if let Some(orig) = existing {
                 if let Some(updated) = dialogs::show_app_editor_dialog(hub_hwnd, Some(&orig)) {
                     let mut app = cell.borrow_mut();
+                    if app.torn_down {
+                        return;
+                    }
                     app.invalidate_app_file_caches();
                     app.update_results.remove(&app_id);
                     if let Some(slot) = app.config.apps.iter_mut().find(|a| a.id == app_id) {
@@ -3034,6 +3373,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             let was_web = app.tabs[ti].is_web();
                             app.tabs[ti].close_child(false);
                             app.tabs[ti].app = updated;
+                            app.sync_unread_tray_and_flash(false);
                             if was_web && !app.tabs.iter().any(|t| t.is_web()) {
                                 app.schedule_web_env_idle_release();
                             }
@@ -3093,6 +3433,9 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             } else if let Some(sel) = dialogs::show_attach_window_dialog(hub_hwnd, &list) {
                 let info = &list[sel];
                 let mut app = cell.borrow_mut();
+                if app.torn_down {
+                    return;
+                }
                 let entry = app
                     .config
                     .apps
@@ -3111,7 +3454,6 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
                 let vis = app.is_hub_visible_and_unminimized();
-                let share = app.config.share_child_webview2_data;
                 // Select target tab active BEFORE attaching so attach_native_window skips background throttle/trim/hide flicker!
                 let idx = if let Some(existing_i) = app.tabs.iter().position(|t| t.app.id == entry.id) {
                     app.tabs[existing_i].detach(true);
@@ -3124,7 +3466,8 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.tabs.len() - 1
                 };
                 app.select_tab(Some(idx));
-                app.tabs[idx].attach_existing_window(info.hwnd, hub_hwnd, cc, cs, vis, share);
+                app.tabs[idx].attach_existing_window(info.hwnd, hub_hwnd, cc, cs, vis);
+                app.sync_unread_tray_and_flash(false);
                 app.focus_active_child();
                 app.sync_hotkeys_for_foreground();
                 app.update_health_timer();
@@ -3133,7 +3476,11 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         }
         PendingModal::InstallGitHub => {
             if let Some(repo) = dialogs::show_github_install_dialog(hub_hwnd) {
-                cell.borrow_mut().install_custom_github_repo(&repo);
+                let mut app = cell.borrow_mut();
+                if app.torn_down {
+                    return;
+                }
+                app.install_custom_github_repo(&repo);
             }
         }
         PendingModal::ShowNewTabMenu => {
@@ -3154,7 +3501,13 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             };
             let refs: Vec<(u32, &str, bool)> = items.iter().map(|(id, s, e)| (*id, s.as_str(), *e)).collect();
             let cmd = dialogs::show_popup_menu(hub_hwnd, &refs, None);
-            cell.borrow_mut().modal_open = false;
+            {
+                let mut app = cell.borrow_mut();
+                app.modal_open = false;
+                if app.torn_down {
+                    return;
+                }
+            }
             if cmd == 1 {
                 cell.borrow_mut().schedule_modal(PendingModal::AddApp);
             } else if cmd == 2 {
@@ -3185,10 +3538,16 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
                 let mut app = cell.borrow_mut();
                 app.modal_open = false;
+                if app.torn_down {
+                    return;
+                }
                 if let Some(i) = app.tabs.iter().position(|t| t.uid == tab_uid) {
                     match cmd {
                         1 => {
-                            app.tabs[i].toggle_mute();
+                            let is_native = !app.tabs[i].is_web();
+                            if app.tabs[i].toggle_mute() && is_native {
+                                app.bump_native_audio_scan();
+                            }
                             app.invalidate();
                         }
                         2 => {
@@ -3207,6 +3566,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                 app.reload_web_tab(i);
                             } else {
                                 app.tabs[i].detach(true);
+                                app.sync_unread_tray_and_flash(false);
                                 app.invalidate();
                             }
                         }
@@ -3233,7 +3593,13 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     (4, "Xóa khỏi danh sách", true),
                 ];
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
-                cell.borrow_mut().modal_open = false;
+                {
+                    let mut app = cell.borrow_mut();
+                    app.modal_open = false;
+                    if app.torn_down {
+                        return;
+                    }
+                }
                 match cmd {
                     1 => cell.borrow_mut().open_or_focus_app(&entry),
                     2 => cell.borrow_mut().schedule_modal(PendingModal::EditApp(entry.id.clone())),
@@ -3286,7 +3652,13 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             };
             // Popup menu is closed now: clear modal_open BEFORE dispatching CMD_TRAY_OPEN_HUB / CMD_TRAY_SETTINGS
             // so restore_from_tray() wakes & shows active tabs instead of early-returning!
-            cell.borrow_mut().modal_open = false;
+            {
+                let mut app = cell.borrow_mut();
+                app.modal_open = false;
+                if app.torn_down {
+                    return;
+                }
+            }
             match cmd {
                 CMD_TRAY_MEDIA_PLAY => send_media_play_pause(),
                 CMD_TRAY_MEDIA_NEXT => send_media_next(),
@@ -3294,10 +3666,16 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 CMD_TRAY_MUTE_AUDIO => {
                     let mut app = cell.borrow_mut();
                     if let Some(uid) = audio_tab_uid {
+                        let mut toggled_native = false;
                         if let Some(t) = app.tabs.iter_mut().find(|t| t.uid == uid) {
-                            t.toggle_mute();
-                            app.invalidate();
+                            if t.toggle_mute() && !t.is_web() {
+                                toggled_native = true;
+                            }
                         }
+                        if toggled_native {
+                            app.bump_native_audio_scan();
+                        }
+                        app.invalidate();
                     }
                 }
                 CMD_TRAY_OPEN_HUB => cell.borrow_mut().restore_from_tray(),
@@ -3326,19 +3704,36 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         }
     }
 
+    if cell.try_borrow().map(|a| a.torn_down).unwrap_or(true) {
+        return;
+    }
     if is_dialog {
-        let sleeping_hwnds: Vec<HWND> = cell
+        let (sleeping_hwnds, live_native_hwnds): (Vec<HWND>, Vec<HWND>) = cell
             .try_borrow()
             .map(|app| {
-                app.tabs
+                let sleeping = app
+                    .tabs
                     .iter()
                     .filter(|t| !t.is_web() && t.is_sleeping && !t.child_hwnd.0.is_null())
                     .map(|t| t.child_hwnd)
-                    .collect()
+                    .collect();
+                // Include native tabs that finished launching during the modal (disabled in WM_LAUNCH_RESULT)!
+                let live = app
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        !t.is_web()
+                            && !t.is_sleeping
+                            && t.state == TabState::Embedded
+                            && !t.child_hwnd.0.is_null()
+                    })
+                    .map(|t| t.child_hwnd)
+                    .collect();
+                (sleeping, live)
             })
             .unwrap_or_default();
         unsafe {
-            for &ch in &child_hwnds {
+            for ch in child_hwnds.into_iter().chain(live_native_hwnds.into_iter()) {
                 if !sleeping_hwnds.contains(&ch)
                     && IsWindow(ch).as_bool()
                     && !IsHungAppWindow(ch).as_bool()
@@ -3350,13 +3745,22 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     }
     if let Ok(mut app) = cell.try_borrow_mut() {
         app.modal_open = false;
-        // Restore keyboard focus to the active WebView2 / native tab after closing Settings or popup menus
-        // so media shortcuts (Space, arrows, F) and typing work immediately without clicking inside the pane!
-        if app.pending_modal.is_none()
-            && app.active_tab.is_some()
+        app.dialog_open = false;
+        if app.torn_down {
+            return;
+        }
+        // If another modal was chained while this modal was closing (e.g. "Cài đặt đầy đủ..." from AdBlock panel),
+        // re-post WM_RUN_MODAL now that modal_open is cleared so it is guaranteed never to be dropped!
+        if app.pending_modal.is_some() {
+            unsafe {
+                let _ = PostMessageW(app.hwnd, WM_RUN_MODAL, WPARAM(0), LPARAM(0));
+            }
+        } else if app.active_tab.is_some()
             && app.is_hub_visible_and_unminimized()
             && app.is_hub_or_child_foreground()
         {
+            // Restore keyboard focus to the active WebView2 / native tab after closing Settings or popup menus
+            // so media shortcuts (Space, arrows, F) and typing work immediately without clicking inside the pane!
             app.focus_active_child();
         }
         app.sync_hotkeys_for_foreground();
@@ -3568,12 +3972,21 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.hide_tab_preview();
                 app.tooltip.hide();
                 let minimized = IsIconic(hwnd).as_bool();
+                let restored_from_min = app.was_minimized && !minimized;
+                app.was_minimized = minimized;
                 if minimized {
+                    app.last_hide_or_switch = Some(Instant::now());
                     if let Some(ref mut r) = app.renderer {
                         r.release_backbuffer();
                     }
                 }
                 app.sync_all_tabs_visibility_and_bounds();
+                if restored_from_min && !app.modal_open && app.is_hub_or_child_foreground() {
+                    // Alt+Tab restore from minimized sends WM_ACTIVATE(minimized=1) BEFORE SC_RESTORE clears WS_MINIMIZE;
+                    // hand keyboard focus & hotkeys cleanly back to the active tab once WM_SIZE restores it!
+                    app.focus_active_child();
+                    app.sync_hotkeys_for_foreground();
+                }
                 app.update_health_timer();
                 if minimized {
                     app.schedule_trim();
@@ -3603,6 +4016,34 @@ unsafe extern "system" fn hub_wnd_proc(
         }
         WM_ACTIVATE | WM_FG_CHANGED => {
             if let Ok(mut app) = cell.try_borrow_mut() {
+                if msg == WM_FG_CHANGED && !app.modal_open {
+                    let fg = GetForegroundWindow();
+                    let hub_vis = app.is_hub_visible_and_unminimized();
+                    let in_hide_grace = app
+                        .last_hide_or_switch
+                        .map(|t| t.elapsed() < Duration::from_millis(550))
+                        .unwrap_or(false);
+                    if !fg.0.is_null() {
+                        let woken_child_idx = app.tabs.iter().enumerate().find_map(|(i, t)| {
+                            let hidden_expected = app.active_tab != Some(i) || !hub_vis;
+                            if !t.is_web()
+                                && t.state == TabState::Embedded
+                                && !t.is_sleeping
+                                && hidden_expected
+                                && (t.native_hide_confirmed || !in_hide_grace)
+                                && !t.child_hwnd.0.is_null()
+                                && is_window_owned_by_or_descendant_of(fg, t.child_hwnd)
+                            {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(wake_idx) = woken_child_idx {
+                            app.activate_tab_from_notification(wake_idx);
+                        }
+                    }
+                }
                 if (msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) == 0)
                     || (msg == WM_FG_CHANGED && !app.is_hub_or_child_foreground())
                 {
@@ -3652,6 +4093,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.hover_tab_close = None;
                 app.hover_tab_audio = None;
                 app.hover_right_btn = None;
+                app.hover_adblock_btn = false;
                 app.hover_seg = None;
                 app.hover_top_btn = None;
                 app.hover_filter = None;
@@ -3713,6 +4155,12 @@ unsafe extern "system" fn hub_wnd_proc(
                 let _ = ShowWindow(hwnd, if is_max { SW_RESTORE } else { SW_MAXIMIZE });
                 return LRESULT(0);
             }
+            // Treat rapid second clicks on interactive controls (tab close ×, Back ←, Mute, cards) as normal left clicks!
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let (x, y) = app.phys_to_dip(px, py);
+                app.on_left_down(x, y);
+            }
+            return LRESULT(0);
         }
         WM_MBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -3737,6 +4185,11 @@ unsafe extern "system" fn hub_wnd_proc(
         WM_RUN_MODAL => {
             match cell.try_borrow_mut() {
                 Ok(mut a) => {
+                    // Never consume pending_modal while a modal is still open/tearing down;
+                    // execute_modal_unborrowed's epilogue re-posts WM_RUN_MODAL once modal_open clears!
+                    if a.modal_open {
+                        return LRESULT(0);
+                    }
                     let next = a.pending_modal.take();
                     drop(a);
                     if let Some(action) = next {
@@ -3835,6 +4288,16 @@ unsafe extern "system" fn hub_wnd_proc(
                         app.web_engine.shutdown_release_env();
                         app.schedule_trim();
                     }
+                } else if tid == TIMER_ADBLOCK_BADGE {
+                    let _ = KillTimer(hwnd, TIMER_ADBLOCK_BADGE);
+                    if app
+                        .active_tab
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.is_web())
+                        .unwrap_or(false)
+                    {
+                        app.invalidate();
+                    }
                 }
             }
             return LRESULT(0);
@@ -3847,7 +4310,9 @@ unsafe extern "system" fn hub_wnd_proc(
                 }
             } else if ev == WM_RBUTTONUP {
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.schedule_modal(PendingModal::ShowTrayMenu);
+                    if !app.modal_open {
+                        app.schedule_modal(PendingModal::ShowTrayMenu);
+                    }
                 }
             }
             return LRESULT(0);
@@ -3860,12 +4325,27 @@ unsafe extern "system" fn hub_wnd_proc(
                 let vis = app.is_hub_visible_and_unminimized();
                 let hub_fg = app.is_hub_or_child_foreground();
                 let modal_open = app.modal_open;
+                let dialog_open = app.dialog_open;
                 let ready_uid = msg_box.tab_uid;
                 if let Some(t) = app.tabs.iter_mut().find(|t| t.uid == ready_uid) {
                     t.handle_launch_result(*msg_box, cc, cs, vis);
-                    if t.is_active && vis && !modal_open && hub_fg {
+                    if dialog_open {
+                        // Keep newly attached native child disabled while a modal dialog is open so it can never bury the modal!
+                        if !t.is_web()
+                            && t.state == TabState::Embedded
+                            && t.is_child_alive()
+                            && !IsHungAppWindow(t.child_hwnd).as_bool()
+                        {
+                            let _ = EnableWindow(t.child_hwnd, false);
+                            let popup = GetLastActivePopup(hwnd);
+                            if !popup.0.is_null() && popup != hwnd && IsWindow(popup).as_bool() {
+                                let _ = SetForegroundWindow(popup);
+                            }
+                        }
+                    } else if !modal_open && t.is_active && vis && hub_fg {
                         t.focus_child(true);
                     }
+                    app.sync_unread_tray_and_flash(false);
                 } else if let Some(spid) = msg_box.spawned_pid {
                     // Tab was closed right as launch completed -> terminate orphaned process we spawned!
                     kill_process_tree_filtered(spid, msg_box.exclude_wv2);
@@ -4011,12 +4491,18 @@ unsafe extern "system" fn hub_wnd_proc(
         }
         WM_WEBVIEW_SB_RESULT => {
             if let Ok(app) = cell.try_borrow() {
+                let mut to_post: Vec<(Rc<RefCell<WebTabSlot>>, String)> = Vec::new();
                 for (tab_id, json) in app.web_engine.take_pending_sb_messages() {
                     if let Some(tab) = app.tabs.iter().find(|t| t.app.id == tab_id) {
                         if let Some(ref slot) = tab.web_slot {
-                            WebTabSlot::post_json_message_rc(slot, &json);
+                            to_post.push((slot.clone(), json));
                         }
                     }
+                }
+                // Drop HubApp borrow BEFORE invoking WebView2 COM STA PostWebMessageAsJson!
+                drop(app);
+                for (slot, json) in to_post {
+                    WebTabSlot::post_json_message_rc(&slot, &json);
                 }
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_SB_RESULT, wparam, lparam);
@@ -4042,24 +4528,96 @@ unsafe extern "system" fn hub_wnd_proc(
         WM_WEBVIEW_TAB_STATE => {
             let sid = wparam.0 as u32;
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.on_web_tab_state_event(sid);
+                app.on_web_tab_state_event(sid, lparam.0);
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_STATE, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_WEBVIEW_FOCUS_TAB => {
+            let sid = wparam.0 as u32;
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if !app.modal_open {
+                    if let Some(idx) = app.tabs.iter().position(|t| t.web_slot_id() == Some(sid)) {
+                        app.activate_tab_from_notification(idx);
+                    }
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_FOCUS_TAB, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_WEBVIEW_COSMETIC_PICKED => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let picks = app.web_engine.take_pending_cosmetic_picks();
+                let mut added = false;
+                for (host, sel) in picks {
+                    if app.config.add_custom_cosmetic_rule(&host, &sel) {
+                        added = true;
+                    }
+                }
+                let apply_list = if added {
+                    app.config.save();
+                    app.web_engine.update_options(&app.config);
+                    let web_opt = app.web_engine.current_options();
+                    let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                        .tabs
+                        .iter()
+                        .filter_map(|t| t.web_slot.clone())
+                        .collect();
+                    app.invalidate();
+                    Some((slots, web_opt))
+                } else {
+                    None
+                };
+                // Drop RefMut<HubApp> BEFORE calling WebView2 COM methods!
+                drop(app);
+                if let Some((slots, web_opt)) = apply_list {
+                    for slot in slots {
+                        WebTabSlot::apply_live_options_rc(&slot, &web_opt);
+                    }
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_COSMETIC_PICKED, wparam, lparam);
             }
             return LRESULT(0);
         }
         WM_WEBVIEW_PREV_EXITED => {
             let pid = wparam.0 as u32;
             if let Ok(app) = cell.try_borrow() {
-                app.web_engine.on_prev_browser_exited(pid);
+                // Clone cheap Rc-backed SharedWebEngine & drop HubApp borrow BEFORE CreateCoreWebView2EnvironmentWithOptions COM call!
+                let eng = app.web_engine.clone();
+                drop(app);
+                eng.on_prev_browser_exited(pid);
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_PREV_EXITED, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_ADBLOCK_ENGINE_READY => {
+            if let Ok(app) = cell.try_borrow() {
+                let web_opt = app.web_engine.current_options();
+                let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.web_slot.clone())
+                    .collect();
+                drop(app);
+                for slot in slots {
+                    WebTabSlot::refresh_cosmetic_only_rc(&slot, &web_opt);
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_ADBLOCK_ENGINE_READY, wparam, lparam);
             }
             return LRESULT(0);
         }
         WM_AUDIO_SNAPSHOT => {
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let snap = Box::from_raw(lparam.0 as *mut AudioScanResult);
+                // Ignore stale WASAPI snapshots captured before a newer user Mute/Unmute or auto-mute action!
+                if snap.gen < app.audio_scan_gen {
+                    return LRESULT(0);
+                }
                 let vis = app.is_hub_visible_and_unminimized();
                 let a = &mut *app;
                 a.cached_audio_snap = snap.sessions;
@@ -4071,6 +4629,7 @@ unsafe extern "system" fn hub_wnd_proc(
                         let (ac, started) = t.update_audio_and_sleep(
                             &a.cached_audio_snap,
                             a.cached_proc_map.as_ref(),
+                            true,
                             false,
                             vis,
                         );
@@ -4134,6 +4693,17 @@ unsafe extern "system" fn hub_wnd_proc(
         WM_CLOSE => {
             let should_destroy = match cell.try_borrow_mut() {
                 Ok(mut app) => {
+                    // Never hide or destroy the Hub owner underneath an active modal dialog or menu loop
+                    // (e.g. Taskbar preview '×' / Close window while Settings or AdBlock panel is open).
+                    if (app.modal_open || app.dialog_open) && !app.force_exit {
+                        if app.dialog_open {
+                            let popup = GetLastActivePopup(hwnd);
+                            if !popup.0.is_null() && popup != hwnd && IsWindow(popup).as_bool() {
+                                let _ = SetForegroundWindow(popup);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
                     app.save_window_placement();
                     if !app.force_exit && app.config.close_to_tray {
                         app.hide_to_tray();

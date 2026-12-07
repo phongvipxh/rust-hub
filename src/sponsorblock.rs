@@ -1,4 +1,4 @@
-use crate::store::winhttp_get_status_and_text;
+use crate::store::winhttp_get_status_and_text_with_timeout;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -73,6 +73,24 @@ pub fn is_valid_youtube_video_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Fast zero-I/O in-memory LRU cache lookup so repeat/cached videos reply immediately
+/// without spawning HTTP threads or consuming a SponsorBlock concurrency slot.
+pub fn get_cached_segments_json(video_id: &str) -> Option<String> {
+    if !is_valid_youtube_video_id(video_id) {
+        return None;
+    }
+    let segs = cache().lock().ok()?.get(video_id)?;
+    let reply = SponsorBlockReply {
+        kind: "sb_segments",
+        video_id: video_id.to_string(),
+        segments: segs,
+    };
+    Some(
+        serde_json::to_string(&reply)
+            .unwrap_or_else(|_| r#"{"type":"sb_segments","videoId":"","segments":[]}"#.to_string()),
+    )
+}
+
 /// Fetches skip segments for `video_id` using k-anonymity SHA-256 4-char prefix lookup.
 /// Always returns a valid JSON payload ready for `ICoreWebView2::PostWebMessageAsJson`.
 pub fn fetch_segments_json(video_id: &str) -> String {
@@ -104,7 +122,9 @@ pub fn fetch_segments(video_id: &str) -> Vec<SponsorSegment> {
 
     let mut out = Vec::new();
     let mut cacheable = false;
-    match winhttp_get_status_and_text(&url) {
+    // Short interactive timeouts (3s resolve / 4s connect / 4s send / 5s recv) so a slow/down
+    // SponsorBlock API never stalls worker slots for 60s like large GitHub release downloads!
+    match winhttp_get_status_and_text_with_timeout(&url, 3_000, 4_000, 4_000, 5_000) {
         Ok((200, body)) => {
             if let Ok(serde_json::Value::Array(videos)) =
                 serde_json::from_str::<serde_json::Value>(&body)

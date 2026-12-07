@@ -100,6 +100,8 @@ pub struct TabVisualItem {
     pub is_sleeping: bool,
     pub has_active_audio: bool,
     pub is_audio_muted: bool,
+    pub unread_count: u32,
+    pub has_unread_dot: bool,
 }
 
 #[derive(Clone, Default)]
@@ -133,6 +135,8 @@ pub struct HubLayoutRects {
     pub tab_audio_rects: Vec<RECT>,
     /// 0=detach/back, 1=reattach/reload, 2=settings, 3=min, 4=max, 5=close
     pub right_btn_rects: [RECT; 6],
+    /// AdBlock Shield + live blocked counter pill (visible when active tab is a WebView2 tab)
+    pub adblock_btn_rect: RECT,
 
     // Home / Discover canvas interactive rects
     pub seg_my_apps: RECT,
@@ -168,6 +172,9 @@ pub struct HubRenderState<'a> {
     pub hover_tab_close: Option<usize>,
     pub hover_tab_audio: Option<usize>,
     pub hover_right_btn: Option<usize>,
+    pub hover_adblock_btn: bool,
+    pub active_web_adblock_on: bool,
+    pub active_web_blocked_count: u32,
 
     pub page_index: usize, // 0 = My Apps, 1 = Discover
     pub discover_filter: &'a str,
@@ -218,6 +225,8 @@ pub struct Renderer {
     fmt_btn: IDWriteTextFormat,
     fmt_wrap: IDWriteTextFormat,
     fmt_mono_badge: IDWriteTextFormat,
+    fmt_badge_tiny: IDWriteTextFormat,
+    fmt_shield_count: IDWriteTextFormat,
     fmt_overlay_title: IDWriteTextFormat,
     fmt_overlay_sub: IDWriteTextFormat,
 
@@ -297,6 +306,8 @@ impl Renderer {
             let fmt_btn = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.2, true, false)?;
             let fmt_wrap = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 11.5, false, true)?;
             let fmt_mono_badge = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 11.0, true, false)?;
+            let fmt_badge_tiny = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 8.5, true, false)?;
+            let fmt_shield_count = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.6, true, false)?;
             let fmt_overlay_title = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0, true, true)?;
             let fmt_overlay_sub = make_fmt(&dwrite, "Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 12.0, true, true)?;
 
@@ -320,6 +331,8 @@ impl Renderer {
                 fmt_btn,
                 fmt_wrap,
                 fmt_mono_badge,
+                fmt_badge_tiny,
+                fmt_shield_count,
                 fmt_overlay_title,
                 fmt_overlay_sub,
                 icon_cache: HashMap::new(),
@@ -511,12 +524,14 @@ impl Renderer {
         if let Some(path) = favicon::cached_icon_path_for_host(&host) {
             let bmp = self.load_image_file_bitmap(&path);
             if bmp.is_some() {
+                favicon::mark_live_host_settled(&host);
                 self.favicon_miss_at.remove(&host);
                 self.icon_cache.insert(key, bmp.clone());
                 return bmp;
             }
             // Corrupt/truncated cached file failed WIC decode -> delete immediately to self-heal (zero infinite decode loop!)
             let _ = std::fs::remove_file(&path);
+            favicon::clear_live_host_settled(&host);
         }
         self.favicon_miss_at.insert(host.clone(), Instant::now());
         // Never cache `None` permanently so offline boot or >8-item bursts retry cleanly after backoff!
@@ -692,7 +707,20 @@ impl Renderer {
         lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Reattach / Reload
         rx -= uw + 2;
         lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // Detach / Back
-        rx -= uw + 8;
+        rx -= uw + 4;
+
+        let active_is_web = state
+            .active_tab_idx
+            .and_then(|i| state.tabs.get(i))
+            .map(|t| t.is_web)
+            .unwrap_or(false);
+        if active_is_web {
+            let ab_w = 54;
+            lo.adblock_btn_rect = mk_rect(rx - ab_w, uy, ab_w, 26);
+            rx -= ab_w + 6;
+        } else {
+            rx -= 4;
+        }
 
         // Left Home button
         lo.home_rect = mk_rect(8, 5, 32, 28);
@@ -871,8 +899,16 @@ impl Renderer {
         let fgen = favicon::cache_generation();
         if fgen != self.favicon_gen {
             self.favicon_gen = fgen;
-            self.icon_cache.retain(|k, _| !k.starts_with("web:"));
-            self.favicon_miss_at.clear();
+            let dirty = favicon::take_dirty_hosts();
+            if dirty.is_empty() {
+                self.icon_cache.retain(|k, _| !k.starts_with("web:"));
+                self.favicon_miss_at.clear();
+            } else {
+                for h in dirty {
+                    self.icon_cache.remove(&format!("web:{h}"));
+                    self.favicon_miss_at.remove(&h);
+                }
+            }
         }
         let dpi = self.update_dpi();
         let scale = dpi / 96.0;
@@ -1029,6 +1065,21 @@ impl Renderer {
             };
             self.fill_circle(tf.left + 24.5, ico_y + 14.5, 3.0, dot_col);
 
+            // Unread message / notification badge (top-right of tab icon — works for fMess, Messenger, FB, IG, Discord, etc.)
+            if tab.unread_count > 0 {
+                let badge_txt = if tab.unread_count > 9 {
+                    "9+".to_string()
+                } else {
+                    tab.unread_count.to_string()
+                };
+                let bw = if badge_txt.len() > 1 { 15.0 } else { 12.0 };
+                let br = frect(ico_r.right - bw + 4.5, ico_r.top - 3.5, ico_r.right + 4.5, ico_r.top + 7.5);
+                self.fill_rrect(br, 5.5, D2dTheme::rgb(232, 68, 82));
+                self.draw_text(&badge_txt, &self.fmt_badge_tiny, br, D2dTheme::PRIMARY_BG_HOVER);
+            } else if tab.has_unread_dot {
+                self.fill_circle(ico_r.right + 0.5, ico_r.top + 1.0, 3.5, D2dTheme::rgb(232, 68, 82));
+            }
+
             // Audio indicator button
             let cr = lo.tab_close_rects[i];
             let mut text_right = if cr.right > cr.left {
@@ -1126,6 +1177,60 @@ impl Renderer {
             .and_then(|i| state.tabs.get(i))
             .map(|t| t.is_web)
             .unwrap_or(false);
+
+        // AdBlock Shield + live blocked counter pill (WebView2 tabs)
+        if active_is_web && lo.adblock_btn_rect.right > lo.adblock_btn_rect.left {
+            let abr = r2f(lo.adblock_btn_rect);
+            let ab_on = state.active_web_adblock_on;
+            let ab_hov = state.hover_adblock_btn;
+            let bg = if ab_on {
+                if ab_hov {
+                    D2dTheme::rgba(46, 168, 100, 0.30)
+                } else {
+                    D2dTheme::rgba(36, 138, 82, 0.18)
+                }
+            } else if ab_hov {
+                D2dTheme::BG_SURFACE_HOVER
+            } else {
+                D2dTheme::BG_SURFACE
+            };
+            let border = if ab_on {
+                D2dTheme::rgba(82, 206, 136, if ab_hov { 0.72 } else { 0.42 })
+            } else {
+                D2dTheme::BORDER_HAIRLINE
+            };
+            let fg = if ab_on {
+                D2dTheme::rgb(112, 226, 158)
+            } else if ab_hov {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_MUTED
+            };
+            self.fill_rrect(abr, 6.0, bg);
+            self.draw_rrect(
+                frect(abr.left + 0.5, abr.top + 0.5, abr.right - 0.5, abr.bottom - 0.5),
+                6.0,
+                border,
+                1.0,
+                false,
+            );
+            let shield_cx = abr.left + 13.0;
+            let shield_cy = (abr.top + abr.bottom) * 0.5;
+            self.draw_shield_glyph(shield_cx, shield_cy, fg, !ab_on);
+            let cnt_label = if !ab_on {
+                "Tắt".to_string()
+            } else if state.active_web_blocked_count > 99 {
+                "99+".to_string()
+            } else {
+                state.active_web_blocked_count.to_string()
+            };
+            self.draw_text(
+                &cnt_label,
+                &self.fmt_shield_count,
+                frect(abr.left + 21.0, abr.top, abr.right - 4.0, abr.bottom),
+                if ab_on { D2dTheme::TEXT_PRIMARY } else { fg },
+            );
+        }
         for idx in 0..6 {
             let r = lo.right_btn_rects[idx];
             let hovered = state.hover_right_btn == Some(idx);
@@ -1683,6 +1788,28 @@ impl Renderer {
         self.fill_rrect(frect(cx + 1.3, cy - 5.5, cx + 1.3 + s, cy - 5.5 + s), 1.2, ember);
         self.fill_rrect(frect(cx - 5.5, cy + 1.3, cx - 5.5 + s, cy + 1.3 + s), 1.2, col);
         self.draw_rrect(frect(cx + 1.3, cy + 1.3, cx + 1.3 + s, cy + 1.3 + s), 1.2, col, 1.2, false);
+    }
+
+    fn draw_shield_glyph(&self, cx: f32, cy: f32, col: D2D1_COLOR_F, paused: bool) {
+        // Crisp geometric shield: top peak + vertical flanks + tapered base
+        let top_y = cy - 6.0;
+        let sh_y = cy - 4.2;
+        let mid_y = cy + 0.8;
+        let bot_y = cy + 6.2;
+        let hw = 4.8;
+        self.draw_line(cx, top_y, cx - hw, sh_y, col, 1.3);
+        self.draw_line(cx, top_y, cx + hw, sh_y, col, 1.3);
+        self.draw_line(cx - hw, sh_y, cx - hw, mid_y, col, 1.3);
+        self.draw_line(cx + hw, sh_y, cx + hw, mid_y, col, 1.3);
+        self.draw_line(cx - hw, mid_y, cx, bot_y, col, 1.3);
+        self.draw_line(cx + hw, mid_y, cx, bot_y, col, 1.3);
+        if paused {
+            self.draw_line(cx - 5.2, cy - 4.8, cx + 5.2, cy + 5.2, D2dTheme::DOT_ERROR, 1.4);
+        } else {
+            // Tiny crisp checkmark inside active shield
+            self.draw_line(cx - 2.2, cy + 0.3, cx - 0.5, cy + 2.0, col, 1.3);
+            self.draw_line(cx - 0.5, cy + 2.0, cx + 2.5, cy - 1.5, col, 1.3);
+        }
     }
 
     fn draw_speaker_glyph(&self, r: RECT, muted: bool, col: D2D1_COLOR_F) {
