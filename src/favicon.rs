@@ -76,13 +76,28 @@ pub fn clear_live_host_settled(host: &str) {
     }
 }
 
+/// Records a WIC decode failure for `host` with the standard 60s fetch backoff so a malformed
+/// remote favicon can never trigger an infinite download -> write -> WIC-fail -> delete loop.
+pub fn mark_decode_failed(host: &str) {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return;
+    }
+    clear_live_host_settled(&clean);
+    let state = FETCH_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = state.lock() {
+        g.insert(clean, Some(Instant::now()));
+    }
+}
+
 pub fn cache_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("RustHub").join("favicons")
 }
 
 pub fn host_from_url(url: &str) -> String {
-    let mut s = url.trim().to_ascii_lowercase();
+    let trimmed = url.trim().to_ascii_lowercase();
+    let mut s = trimmed.clone();
     if let Some(rest) = s.strip_prefix("https://") {
         s = rest.to_string();
     } else if let Some(rest) = s.strip_prefix("http://") {
@@ -91,7 +106,14 @@ pub fn host_from_url(url: &str) -> String {
     let end = s
         .find(|c| c == '/' || c == '?' || c == '#' || c == ':')
         .unwrap_or(s.len());
-    s[..end].trim_matches('.').to_string()
+    let host = s[..end].trim_matches('.').to_string();
+    // Map dedicated Facebook Messages URLs (`https://www.facebook.com/messages/`) to Messenger's official logo
+    if (host == "facebook.com" || host.ends_with(".facebook.com"))
+        && crate::messenger::is_messenger_url(&trimmed)
+    {
+        return "www.messenger.com".to_string();
+    }
+    host
 }
 
 fn sanitize_host_filename(host: &str) -> String {

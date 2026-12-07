@@ -529,9 +529,12 @@ impl Renderer {
                 self.icon_cache.insert(key, bmp.clone());
                 return bmp;
             }
-            // Corrupt/truncated cached file failed WIC decode -> delete immediately to self-heal (zero infinite decode loop!)
+            // Corrupt/malformed cached file failed WIC decode -> delete and apply 60s fetch backoff
+            // without immediately re-triggering WinHTTP (prevents infinite download/delete/paint loop!).
             let _ = std::fs::remove_file(&path);
-            favicon::clear_live_host_settled(&host);
+            favicon::mark_decode_failed(&host);
+            self.favicon_miss_at.insert(host, Instant::now());
+            return None;
         }
         self.favicon_miss_at.insert(host.clone(), Instant::now());
         // Never cache `None` permanently so offline boot or >8-item bursts retry cleanly after backoff!

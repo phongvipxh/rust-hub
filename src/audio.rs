@@ -116,16 +116,15 @@ pub fn create_device_enumerator() -> Option<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
 }
 
-pub fn get_tree_audio_state_with_map(
-    root_pid: u32,
+pub fn get_pids_audio_state(
+    pids: &[u32],
     snapshot: &HashMap<u32, AudioState>,
-    proc_map: &crate::sys::ProcessTreeMap,
 ) -> AudioState {
     let mut agg = AudioState::default();
-    if root_pid == 0 || snapshot.is_empty() {
+    if pids.is_empty() || snapshot.is_empty() {
         return agg;
     }
-    for pid in proc_map.pids_under(root_pid) {
+    for &pid in pids {
         if let Some(st) = snapshot.get(&pid) {
             agg.merge(st);
         }
@@ -133,11 +132,47 @@ pub fn get_tree_audio_state_with_map(
     agg
 }
 
-pub fn set_process_tree_mute(root_pid: u32, mute: bool) -> bool {
+pub fn get_tree_audio_state_with_map(
+    root_pid: u32,
+    snapshot: &HashMap<u32, AudioState>,
+    proc_map: &crate::sys::ProcessTreeMap,
+    exclude_webview2: bool,
+    extra_pids: &[u32],
+) -> AudioState {
+    let mut agg = AudioState::default();
+    if root_pid == 0 || snapshot.is_empty() {
+        return agg;
+    }
+    let mut pids = proc_map.pids_under_filtered(root_pid, exclude_webview2);
+    for &p in extra_pids {
+        if !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
+    for pid in pids {
+        if let Some(st) = snapshot.get(&pid) {
+            agg.merge(st);
+        }
+    }
+    agg
+}
+
+pub fn set_process_tree_mute(
+    root_pid: u32,
+    mute: bool,
+    exclude_webview2: bool,
+    extra_pids: &[u32],
+) -> bool {
     if root_pid == 0 {
         return false;
     }
-    let pids = crate::sys::get_process_tree_pids(root_pid);
+    let mut pids = crate::sys::ProcessTreeMap::capture()
+        .pids_under_filtered(root_pid, exclude_webview2);
+    for &p in extra_pids {
+        if !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
     if pids.is_empty() {
         return false;
     }

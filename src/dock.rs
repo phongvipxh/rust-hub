@@ -964,12 +964,17 @@ impl TabInstance {
         self.apply_efficiency_for_state(!self.is_active);
     }
 
-    pub fn toggle_mute(&mut self) -> bool {
+    pub fn toggle_mute(&mut self, exclude_shared_wv2: bool, exclusive_wv2_pids: &[u32]) -> bool {
         let target = !self.is_audio_muted;
-        self.set_muted(target)
+        self.set_muted(target, exclude_shared_wv2, exclusive_wv2_pids)
     }
 
-    pub fn set_muted(&mut self, mute: bool) -> bool {
+    pub fn set_muted(
+        &mut self,
+        mute: bool,
+        exclude_shared_wv2: bool,
+        exclusive_wv2_pids: &[u32],
+    ) -> bool {
         if self.state != TabState::Embedded {
             return false;
         }
@@ -979,7 +984,12 @@ impl TabInstance {
                 .map(|s| WebTabSlot::set_muted_rc(s, mute))
                 .unwrap_or(false)
         } else if self.child_pid != 0 {
-            audio::set_process_tree_mute(self.child_pid, mute)
+            if self.uses_shared_child_wv2 {
+                let extra = if exclude_shared_wv2 { &[][..] } else { exclusive_wv2_pids };
+                audio::set_process_tree_mute(self.child_pid, mute, true, extra)
+            } else {
+                audio::set_process_tree_mute(self.child_pid, mute, false, &[])
+            }
         } else {
             false
         };
@@ -996,6 +1006,8 @@ impl TabInstance {
         refresh_native_audio: bool,
         allow_auto_sleep: bool,
         hub_visible: bool,
+        shared_wv2_exclusive_pids: &[u32],
+        shared_wv2_audio_active: bool,
     ) -> (bool, bool) {
         let mut newly_started = false;
         if self.state != TabState::Embedded || self.is_sleeping {
@@ -1006,14 +1018,30 @@ impl TabInstance {
         let (playing, muted) = if self.is_web() {
             // Event-driven WebView2 state (pushed by DocumentTitleChanged / IsDocumentPlayingAudioChanged / IsMutedChanged -> 0 polling IPC!)
             if let Some(ref slot) = self.web_slot {
-                let (last_title, p, m) = {
+                let (last_title, p, m, msgr_unread) = {
                     let b = slot.borrow();
-                    (b.last_title.clone(), b.is_playing_audio, b.is_muted)
+                    (
+                        b.last_title.clone(),
+                        b.is_playing_audio,
+                        b.is_muted,
+                        b.messenger_unread_override.load(Ordering::Relaxed),
+                    )
                 };
                 if !last_title.is_empty() && last_title != self.live_title {
                     self.live_title = last_title;
-                    self.refresh_unread_from_title();
+                    if msgr_unread < 0 {
+                        self.refresh_unread_from_title();
+                    }
                     changed = true;
+                }
+                if msgr_unread >= 0 {
+                    let cnt = msgr_unread as u32;
+                    let dot = cnt > 0;
+                    if self.unread_count != cnt || self.has_unread_dot != dot {
+                        self.unread_count = cnt;
+                        self.has_unread_dot = dot;
+                        changed = true;
+                    }
                 }
                 (p, m)
             } else {
@@ -1024,7 +1052,23 @@ impl TabInstance {
             (self.has_active_audio, self.is_audio_muted)
         } else if self.child_pid != 0 {
             if let Some(pm) = proc_map {
-                let st = audio::get_tree_audio_state_with_map(self.child_pid, audio_snapshot, pm);
+                let st = if self.uses_shared_child_wv2 {
+                    audio::get_tree_audio_state_with_map(
+                        self.child_pid,
+                        audio_snapshot,
+                        pm,
+                        true,
+                        shared_wv2_exclusive_pids,
+                    )
+                } else {
+                    audio::get_tree_audio_state_with_map(
+                        self.child_pid,
+                        audio_snapshot,
+                        pm,
+                        false,
+                        &[],
+                    )
+                };
                 (st.is_active, st.has_session && st.is_muted)
             } else {
                 (false, false)
@@ -1052,7 +1096,8 @@ impl TabInstance {
             && !self.app.sleep_policy.eq_ignore_ascii_case("Never")
         {
             let since = *self.inactive_since.get_or_insert_with(Instant::now);
-            if self.app.sleep_policy.eq_ignore_ascii_case("WhenSilent") && playing && !muted {
+            let audible = (playing && !muted) || (self.uses_shared_child_wv2 && shared_wv2_audio_active);
+            if self.app.sleep_policy.eq_ignore_ascii_case("WhenSilent") && audible {
                 self.inactive_since = Some(Instant::now());
             } else if since.elapsed() >= Duration::from_secs((self.app.sleep_after_minutes as u64) * 60) {
                 if self.sleep_now_internal(!hub_visible, false) {
@@ -1548,6 +1593,11 @@ impl TabInstance {
         if pid == 0 && pending_pid != 0 {
             pid = pending_pid;
         }
+        // Snapshot any shared ChildSharedWebView2 browser root parented under this exiting app
+        // so surviving sibling apps can still restore NORMAL priority / trim it cleanly!
+        if exclude_wv2 && pid != 0 {
+            crate::sys::register_shared_child_wv2_roots(pid);
+        }
 
         self.child_hwnd = HWND::default();
         self.child_pid = 0;
@@ -1657,6 +1707,11 @@ impl TabInstance {
         let pending_pid = self.pending_spawned_pid.swap(0, Ordering::SeqCst);
         if pid == 0 && pending_pid != 0 {
             pid = pending_pid;
+        }
+        // Snapshot any shared ChildSharedWebView2 browser root parented under this exiting app
+        // so surviving sibling apps can still restore NORMAL priority / trim it cleanly!
+        if exclude_wv2 && pid != 0 {
+            crate::sys::register_shared_child_wv2_roots(pid);
         }
         let had_styles = self.has_saved_styles;
         let orig_style = self.orig_style;

@@ -1,17 +1,19 @@
 use crate::adblock;
 use crate::config::HubConfig;
 use crate::favicon;
+use crate::messenger::{self, MessengerOptions};
 use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    ICoreWebView2ContainsFullScreenElementChangedEventHandler, ICoreWebView2Controller,
+    ICoreWebView2ContainsFullScreenElementChangedEventHandler,
+    ICoreWebView2ContentLoadingEventHandler, ICoreWebView2Controller,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
     ICoreWebView2DOMContentLoadedEventHandler,
@@ -44,7 +46,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler,
@@ -61,10 +64,11 @@ use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::Com::{CoTaskMemFree, IStream};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::EventRegistrationToken;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassExW,
     SetWindowPos, ShowWindow, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    SW_SHOWNORMAL, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
 };
 
 pub const WM_WEBVIEW_ENV_READY: u32 = WM_USER + 220;
@@ -256,6 +260,7 @@ pub struct WebOptConfig {
     pub yt_codec_mode: String, // "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
     pub app_language: String,  // "vi-VN" | "en-US" | "system"
     pub optimize_media: bool,
+    pub messenger: MessengerOptions,
     pub whitelisted_hosts: Vec<String>,
     pub custom_cosmetic: HashMap<String, Vec<String>>,
 }
@@ -268,6 +273,15 @@ impl WebOptConfig {
             yt_codec_mode: cfg.yt_codec_mode.clone(),
             app_language: cfg.app_language.clone(),
             optimize_media: cfg.web_optimize_media,
+            messenger: MessengerOptions {
+                desktop_layout: cfg.messenger_desktop_layout,
+                pinned_chats: cfg.messenger_pinned_chats,
+                block_typing: cfg.messenger_block_typing,
+                hide_avatars: cfg.messenger_hide_avatars,
+                redact_mode: cfg.messenger_redact_mode,
+                spellcheck: cfg.messenger_spellcheck,
+                app_language: cfg.app_language.clone(),
+            },
             whitelisted_hosts: cfg
                 .adblock_whitelisted_hosts
                 .iter()
@@ -347,11 +361,14 @@ pub struct WebTabSlot {
     filter_mode: Rc<RefCell<AdblockFilterMode>>,
     pub app_origin_host: Rc<RefCell<String>>,
     pub current_host: Rc<RefCell<String>>,
+    pub is_messenger_tab: Rc<RefCell<bool>>,
+    /// Authoritative non-muted Messenger unread count (`-1` = unset, `>= 0` = live count from Messenger).
+    pub messenger_unread_override: Arc<AtomicI32>,
     pub blocked_count: Arc<AtomicU32>,
     pub recent_blocked: Arc<Mutex<VecDeque<String>>>,
     pub last_block_notify_ms: Arc<AtomicU64>,
     pub picker_armed: Arc<AtomicBool>,
-    pub pending_live_opts: RefCell<Option<WebOptConfig>>,
+    pub pending_live_opts: RefCell<Option<(WebOptConfig, bool)>>,
     pub is_suspended: Arc<AtomicBool>,
     pub suspend_pending: Arc<AtomicBool>,
     pub suspend_gen: Arc<AtomicU32>,
@@ -670,9 +687,9 @@ impl WebTabSlot {
                 }
             }
         }
-        // Flush any Settings update deferred while this tab was suspended so it wakes with fresh options!
-        if let Some(opt) = deferred {
-            Self::apply_live_options_rc(slot, &opt);
+        // Flush any Settings/Messenger update deferred while this tab was suspended so it wakes with fresh options!
+        if let Some((opt, reload_after)) = deferred {
+            Self::apply_live_options_rc_with_reload(slot, &opt, reload_after);
         }
     }
 
@@ -784,6 +801,8 @@ impl WebTabSlot {
             let mut b = slot.borrow_mut();
             b.url = url.to_string();
             *b.app_origin_host.borrow_mut() = extract_http_host(url);
+            *b.is_messenger_tab.borrow_mut() = messenger::is_messenger_url(url);
+            b.messenger_unread_override.store(-1, Ordering::Relaxed);
             b.webview.clone()
         };
         if let Some(wv) = wv {
@@ -1102,24 +1121,28 @@ impl WebTabSlot {
         opt: &WebOptConfig,
         reload_after: bool,
     ) {
-        let (wv, doc_ids, doc_gen, filter_mode, host_cell) = {
+        let (wv, doc_ids, doc_gen, filter_mode, host_cell, is_msgr) = {
             let b = slot.borrow();
             if b.closed {
                 return;
             }
             if b.is_suspended.load(Ordering::Relaxed) || b.suspend_pending.load(Ordering::Relaxed) {
-                *b.pending_live_opts.borrow_mut() = Some(opt.clone());
+                let mut pend = b.pending_live_opts.borrow_mut();
+                let prev_reload = pend.as_ref().map(|(_, r)| *r).unwrap_or(false);
+                *pend = Some((opt.clone(), prev_reload || reload_after));
                 return;
             }
             let Some(wv) = b.webview.clone() else {
                 return;
             };
+            let is_msgr = *b.is_messenger_tab.borrow();
             (
                 wv,
                 b.doc_script_ids.clone(),
                 b.doc_script_gen.clone(),
                 b.filter_mode.clone(),
                 b.current_host.clone(),
+                is_msgr,
             )
         };
         let host = {
@@ -1139,13 +1162,18 @@ impl WebTabSlot {
         };
         unsafe {
             sync_web_resource_filters(&wv, &filter_mode, site_adblock_on, &host);
-            register_document_start_script(&wv, opt, doc_ids, doc_gen, post_action);
+            register_document_start_script(&wv, opt, is_msgr, doc_ids, doc_gen, post_action);
         }
         if !reload_after {
             let wl_json = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
+            let msgr_js = if is_msgr {
+                messenger::build_live_update_js(&opt.messenger)
+            } else {
+                String::new()
+            };
             let js = format!(
-                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
-                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media
+                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();{}",
+                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media, msgr_js
             );
             let wjs = to_wide(&js);
             unsafe {
@@ -1163,8 +1191,11 @@ impl WebTabSlot {
                 return;
             }
             if b.is_suspended.load(Ordering::Relaxed) || b.suspend_pending.load(Ordering::Relaxed) {
-                // Defer to wake-up so sleeping tabs also pick up newly compiled/updated 6-list cosmetic CSS!
-                *b.pending_live_opts.borrow_mut() = Some(opt.clone());
+                // Defer to wake-up so sleeping tabs also pick up newly compiled/updated 6-list cosmetic CSS
+                // without discarding any previously queued reload_after flag!
+                let mut pend = b.pending_live_opts.borrow_mut();
+                let prev_reload = pend.as_ref().map(|(_, r)| *r).unwrap_or(false);
+                *pend = Some((opt.clone(), prev_reload));
                 return;
             }
             let Some(wv) = b.webview.clone() else {
@@ -1244,6 +1275,7 @@ pub struct SharedWebEngine {
     hub_hwnd: HWND,
     env: Rc<RefCell<Option<ICoreWebView2Environment>>>,
     env_gen: Rc<RefCell<u32>>,
+    env_language: Rc<RefCell<Option<String>>>,
     browser_pid: Rc<RefCell<u32>>,
     last_released_pid: Rc<RefCell<u32>>,
     waiting_pid: Rc<RefCell<u32>>,
@@ -1263,6 +1295,7 @@ impl SharedWebEngine {
             hub_hwnd,
             env: Rc::new(RefCell::new(None)),
             env_gen: Rc::new(RefCell::new(0)),
+            env_language: Rc::new(RefCell::new(None)),
             browser_pid: Rc::new(RefCell::new(0)),
             last_released_pid: Rc::new(RefCell::new(0)),
             waiting_pid: Rc::new(RefCell::new(0)),
@@ -1427,9 +1460,20 @@ impl SharedWebEngine {
         }
         self.pending_slots.borrow_mut().clear();
         *self.env.borrow_mut() = None;
+        *self.env_language.borrow_mut() = None;
         *self.browser_pid.borrow_mut() = 0;
         *self.initializing.borrow_mut() = false;
         *self.last_error.borrow_mut() = None;
+    }
+
+    /// Returns true if an active/initializing WebView2 environment was started with a different
+    /// language than currently configured in `opts.app_language`.
+    pub fn is_env_language_stale(&self) -> bool {
+        let Some(ref active_lang) = *self.env_language.borrow() else {
+            return false;
+        };
+        let desired = &self.opts.borrow().app_language;
+        !active_lang.eq_ignore_ascii_case(desired)
     }
 
     /// Called on UI thread once the previously released `msedgewebview2.exe` browser process exits.
@@ -1507,6 +1551,7 @@ impl SharedWebEngine {
         }
         self.pending_slots.borrow_mut().clear();
         *self.env.borrow_mut() = None;
+        *self.env_language.borrow_mut() = None;
         *self.browser_pid.borrow_mut() = 0;
         *self.initializing.borrow_mut() = false;
         *self.last_error.borrow_mut() = None;
@@ -1569,6 +1614,8 @@ impl SharedWebEngine {
             filter_mode: Rc::new(RefCell::new(AdblockFilterMode::Off)),
             app_origin_host: Rc::new(RefCell::new(init_host.clone())),
             current_host: Rc::new(RefCell::new(init_host)),
+            is_messenger_tab: Rc::new(RefCell::new(messenger::is_messenger_url(url))),
+            messenger_unread_override: Arc::new(AtomicI32::new(-1)),
             blocked_count: Arc::new(AtomicU32::new(0)),
             recent_blocked: Arc::new(Mutex::new(VecDeque::new())),
             last_block_notify_ms: Arc::new(AtomicU64::new(0)),
@@ -1680,6 +1727,7 @@ impl SharedWebEngine {
 
         let env_cell = self.env.clone();
         let gen_cell = self.env_gen.clone();
+        let env_lang_cell = self.env_language.clone();
         let init_cell = self.initializing.clone();
         let err_cell = self.last_error.clone();
         let hub = self.hub_hwnd;
@@ -1693,10 +1741,12 @@ impl SharedWebEngine {
                 }
                 *init_cell.borrow_mut() = false;
                 if let Err(e) = hr {
+                    *env_lang_cell.borrow_mut() = None;
                     *err_cell.borrow_mut() = Some(format!("WebView2 lỗi khởi tạo: {e}"));
                 } else if let Some(e) = env_opt {
                     *env_cell.borrow_mut() = Some(e);
                 } else {
+                    *env_lang_cell.borrow_mut() = None;
                     *err_cell.borrow_mut() = Some("Không tạo được WebView2 Environment.".into());
                 }
                 unsafe {
@@ -1708,6 +1758,7 @@ impl SharedWebEngine {
         // Pass Chromium optimization flags + default locale (Vietnamese `vi-VN` by default!) via COM `CoreWebView2EnvironmentOptions`
         // + sync existing `EBWebView\Default\Preferences` `intl` before launch so sites immediately serve Vietnamese!
         let app_lang = self.opts.borrow().app_language.clone();
+        *self.env_language.borrow_mut() = Some(app_lang.clone());
         let lang_spec = HubConfig::webview_language_spec_for(&app_lang);
         HubConfig::sync_webview_profile_language(
             &user_data,
@@ -1739,6 +1790,7 @@ impl SharedWebEngine {
             );
             if hr.is_err() {
                 *self.initializing.borrow_mut() = false;
+                *self.env_language.borrow_mut() = None;
                 *self.last_error.borrow_mut() =
                     Some(format!("CreateCoreWebView2Environment lỗi: 0x{:08X}", hr.0));
                 let _ = PostMessageW(self.hub_hwnd, WM_WEBVIEW_ENV_READY, WPARAM(0), LPARAM(0));
@@ -1781,6 +1833,8 @@ impl SharedWebEngine {
                         b.filter_mode.clone(),
                         b.app_origin_host.clone(),
                         b.current_host.clone(),
+                        b.is_messenger_tab.clone(),
+                        b.messenger_unread_override.clone(),
                         b.blocked_count.clone(),
                         b.recent_blocked.clone(),
                         b.last_block_notify_ms.clone(),
@@ -1814,10 +1868,12 @@ impl SharedWebEngine {
                     let filter_mode = snap.5;
                     let origin_host_cell = snap.6;
                     let cached_host = snap.7;
-                    let blocked_count = snap.8;
-                    let recent_blocked = snap.9;
-                    let last_block_notify_ms = snap.10;
-                    let picker_armed = snap.11;
+                    let is_messenger_cell = snap.8;
+                    let msgr_unread = snap.9;
+                    let blocked_count = snap.10;
+                    let recent_blocked = snap.11;
+                    let last_block_notify_ms = snap.12;
+                    let picker_armed = snap.13;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -1888,15 +1944,18 @@ impl SharedWebEngine {
                                 blocked_count.clone(),
                                 recent_blocked.clone(),
                                 picker_armed.clone(),
+                                msgr_unread.clone(),
                                 slot_id,
                                 hub,
                             );
 
-                            // 3. Keep regular target="_blank" links inside tab while dropping ad popups & allowing OAuth/Call popups
+                            // 3. Keep regular target="_blank" links inside tab while dropping ad popups, allowing OAuth/Call popups,
+                            //    and opening external non-chat links from dedicated Messenger tabs externally!
                             attach_new_window_handler(
                                 &wv,
                                 opts_cb.clone(),
                                 cached_host.clone(),
+                                is_messenger_cell.clone(),
                                 blocked_count.clone(),
                                 recent_blocked.clone(),
                                 last_block_notify_ms.clone(),
@@ -1904,7 +1963,7 @@ impl SharedWebEngine {
                                 hub,
                             );
 
-                            // 4. Unified WebMessage bridge (SponsorBlock k-anonymity + AdBlock telemetry + Element Picker + Notification focus)
+                            // 4. Unified WebMessage bridge (SponsorBlock k-anonymity + AdBlock telemetry + Element Picker + Messenger unread + Notification focus)
                             attach_web_message_bridge(
                                 &wv,
                                 tab_id_cb.clone(),
@@ -1912,6 +1971,8 @@ impl SharedWebEngine {
                                 hub,
                                 opts_cb.clone(),
                                 cached_host.clone(),
+                                is_messenger_cell.clone(),
+                                msgr_unread,
                                 sb_queue_cb.clone(),
                                 cosmetic_queue_cb.clone(),
                                 picker_armed,
@@ -1921,13 +1982,13 @@ impl SharedWebEngine {
                             );
 
                             // 5. Same-site HTTPS notification (app origin only) / autoplay / user-gesture clipboard permission handler
-                            attach_permission_handler(&wv, origin_host_cell.clone(), cached_host.clone());
+                            attach_permission_handler(&wv, origin_host_cell.clone(), cached_host.clone(), is_messenger_cell.clone());
 
                             // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
 
                             // 7. Live site favicon capture (caches crisp PNG logos even for login-gated/intranet web apps!)
-                            attach_favicon_handler(&wv, slot_cb.clone(), origin_host_cell, cached_host, hub);
+                            attach_favicon_handler(&wv, slot_cb.clone(), origin_host_cell, cached_host, is_messenger_cell.clone(), hub);
 
                             // 8. Push-based DocumentTitle / PlayingAudio / Muted events (ZERO 1.6s polling COM IPC!)
                             attach_tab_state_handlers(&wv, slot_cb.clone(), slot_id, hub);
@@ -1936,11 +1997,13 @@ impl SharedWebEngine {
                             attach_process_failed_handler(&wv, slot_cb.clone(), slot_id, hub);
 
                             // 10. Register Layer-2 Document-Start Script and invoke initial Navigate() strictly INSIDE
-                            // its completion handler so codec hooks, ad JSON scrubber, and SponsorBlock ALWAYS execute
-                            // before the first document byte parses!
+                            // its completion handler so codec hooks, ad JSON scrubber, SponsorBlock, and Messenger Desktop Mode
+                            // ALWAYS execute before the first document byte parses!
+                            let is_msgr_now = *is_messenger_cell.borrow();
                             register_document_start_script(
                                 &wv,
                                 &cur_opt,
+                                is_msgr_now,
                                 doc_ids,
                                 doc_gen,
                                 PostScriptAction::Navigate(slot_cb.clone()),
@@ -2016,6 +2079,7 @@ enum PostScriptAction {
 unsafe fn register_document_start_script(
     wv: &ICoreWebView2,
     opt: &WebOptConfig,
+    is_messenger_tab: bool,
     script_ids_cell: Rc<RefCell<Vec<String>>>,
     gen_cell: Rc<RefCell<u32>>,
     post_action: PostScriptAction,
@@ -2030,7 +2094,7 @@ unsafe fn register_document_start_script(
         let w_old = to_wide(&old_id);
         let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(w_old.as_ptr()));
     }
-    let boot_js = build_document_start_script(opt);
+    let boot_js = build_document_start_script(opt, is_messenger_tab);
     let boot_w = to_wide(&boot_js);
     let ids_cb = script_ids_cell;
     let gen_cb = gen_cell;
@@ -2286,6 +2350,7 @@ unsafe fn attach_cosmetic_and_source_tracker(
     blocked_count: Arc<AtomicU32>,
     recent_blocked: Arc<Mutex<VecDeque<String>>>,
     picker_armed: Arc<AtomicBool>,
+    msgr_unread: Arc<AtomicI32>,
     slot_id: u32,
     hub_hwnd: HWND,
 ) {
@@ -2296,7 +2361,6 @@ unsafe fn attach_cosmetic_and_source_tracker(
     let nav_start_mode = filter_mode.clone();
     let nav_start_cnt = blocked_count;
     let nav_start_rec = recent_blocked;
-    let nav_start_picker = picker_armed;
     let start_handler: ICoreWebView2NavigationStartingEventHandler =
         NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             if let Some(args) = args {
@@ -2311,7 +2375,6 @@ unsafe fn attach_cosmetic_and_source_tracker(
                         if h.is_empty() {
                             return Ok(());
                         }
-                        nav_start_picker.store(false, Ordering::SeqCst);
                         *nav_start_url.borrow_mut() = u;
                         // Reset per-page counter on top-level document navigation so badge reflects current page cleanly!
                         let had = nav_start_cnt.swap(0, Ordering::Relaxed);
@@ -2338,6 +2401,19 @@ unsafe fn attach_cosmetic_and_source_tracker(
         }));
     let mut tok0 = EventRegistrationToken::default();
     let _ = wv.add_NavigationStarting(&start_handler, &mut tok0);
+
+    // Reset per-document state ONLY when a new document actually commits (ContentLoading),
+    // never on file downloads or canceled navigations that leave the current Messenger/web page loaded!
+    let load_picker = picker_armed;
+    let load_msgr_unread = msgr_unread;
+    let content_loading_handler: ICoreWebView2ContentLoadingEventHandler =
+        ContentLoadingEventHandler::create(Box::new(move |_sender, _args| {
+            load_picker.store(false, Ordering::SeqCst);
+            load_msgr_unread.store(-1, Ordering::Relaxed);
+            Ok(())
+        }));
+    let mut tok_cl = EventRegistrationToken::default();
+    let _ = wv.add_ContentLoading(&content_loading_handler, &mut tok_cl);
 
     // Track SPA URL/host changes without polling or per-request COM IPC
     let opts_src = opts.clone();
@@ -2433,6 +2509,7 @@ unsafe fn attach_favicon_handler(
     slot: Rc<RefCell<WebTabSlot>>,
     origin_host_cell: Rc<RefCell<String>>,
     cached_host: Rc<RefCell<String>>,
+    is_messenger_cell: Rc<RefCell<bool>>,
     hub_hwnd: HWND,
 ) {
     let Ok(wv15) = wv.cast::<ICoreWebView2_15>() else {
@@ -2446,11 +2523,24 @@ unsafe fn attach_favicon_handler(
             let Ok(wv15_cb) = wv_cb.cast::<ICoreWebView2_15>() else {
                 return Ok(());
             };
-            let cur_host = cached_host.borrow().clone();
+            // Resolve favicon cache key from the full live URL (mapping `facebook.com/messages*` -> `www.messenger.com`)
+            // so Messenger's bolt logo NEVER overwrites `www.facebook.com.icon`!
+            let live_src = current_webview_url(&wv_cb);
+            let cur_host = if !live_src.is_empty() {
+                favicon::host_from_url(&live_src)
+            } else if *is_messenger_cell.borrow() {
+                "www.messenger.com".to_string()
+            } else {
+                cached_host.borrow().clone()
+            };
             if cur_host.is_empty() {
                 return Ok(());
             }
-            let init_host = origin_host_cell.borrow().clone();
+            let init_host = if *is_messenger_cell.borrow() {
+                "www.messenger.com".to_string()
+            } else {
+                origin_host_cell.borrow().clone()
+            };
             let mut targets = Vec::with_capacity(2);
             if !favicon::is_live_host_settled(&cur_host) {
                 targets.push(cur_host.clone());
@@ -2459,6 +2549,7 @@ unsafe fn attach_favicon_handler(
             // subdomains (mail.google.com vs accounts.google.com, music.youtube.com vs www.youtube.com) NEVER overwrite each other!
             if !init_host.is_empty()
                 && init_host != cur_host
+                && cur_host != "www.messenger.com"
                 && canonical_favicon_alias_host(&init_host)
                     .eq_ignore_ascii_case(canonical_favicon_alias_host(&cur_host))
                 && !favicon::is_live_host_settled(&init_host)
@@ -2714,6 +2805,7 @@ unsafe fn attach_new_window_handler(
     wv: &ICoreWebView2,
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
+    is_messenger_cell: Rc<RefCell<bool>>,
     blocked_count: Arc<AtomicU32>,
     recent_blocked: Arc<Mutex<VecDeque<String>>>,
     last_notify_ms: Arc<AtomicU64>,
@@ -2814,8 +2906,23 @@ unsafe fn attach_new_window_handler(
                         }
                         if !has_size.as_bool() {
                             let _ = args.SetHandled(true);
-                            let wuri = to_wide(&uri);
-                            let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
+                            // Dedicated Messenger tabs stay locked to chats: non-chat posts/reels/external links
+                            // open cleanly in the default browser (exact fMess UX) instead of hijacking the chat pane!
+                            if *is_messenger_cell.borrow() && !messenger::is_messenger_in_app_url(&uri) {
+                                let open_verb = to_wide("open");
+                                let wuri = to_wide(&uri);
+                                let _ = ShellExecuteW(
+                                    HWND::default(),
+                                    PCWSTR(open_verb.as_ptr()),
+                                    PCWSTR(wuri.as_ptr()),
+                                    PCWSTR::null(),
+                                    PCWSTR::null(),
+                                    SW_SHOWNORMAL,
+                                );
+                            } else {
+                                let wuri = to_wide(&uri);
+                                let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
+                            }
                         }
                     }
                 }
@@ -2833,6 +2940,7 @@ unsafe fn attach_permission_handler(
     wv: &ICoreWebView2,
     origin_host_cell: Rc<RefCell<String>>,
     cached_host: Rc<RefCell<String>>,
+    is_messenger_cell: Rc<RefCell<bool>>,
 ) {
     let handler: ICoreWebView2PermissionRequestedEventHandler =
         PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
@@ -2864,8 +2972,13 @@ unsafe fn attach_permission_handler(
                 return Ok(());
             }
             let app_origin_host = HubConfig::normalize_host_key(&origin_host_cell.borrow());
-            let is_configured_app_site = !app_origin_host.is_empty()
-                && adblock::same_registrable_site(&req_host, &app_origin_host);
+            // Messenger tabs seamlessly traverse messenger.com <-> facebook.com/messages/
+            let is_msgr_meta_site = *is_messenger_cell.borrow()
+                && (adblock::host_matches_domain(&req_host, "facebook.com")
+                    || adblock::host_matches_domain(&req_host, "messenger.com"));
+            let is_configured_app_site = is_msgr_meta_site
+                || (!app_origin_host.is_empty()
+                    && adblock::same_registrable_site(&req_host, &app_origin_host));
             let mut is_user = BOOL(0);
             let _ = args.IsUserInitiated(&mut is_user);
             let allow = (kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS && is_configured_app_site)
@@ -2912,6 +3025,8 @@ unsafe fn attach_web_message_bridge(
     hub_hwnd: HWND,
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
+    is_messenger_cell: Rc<RefCell<bool>>,
+    msgr_unread: Arc<AtomicI32>,
     sb_queue: Arc<Mutex<VecDeque<(String, String)>>>,
     cosmetic_queue: Arc<Mutex<VecDeque<(String, String)>>>,
     picker_armed: Arc<AtomicBool>,
@@ -3097,6 +3212,21 @@ unsafe fn attach_web_message_bridge(
                         );
                     }
                 }
+                "messenger_unread" => {
+                    if *is_messenger_cell.borrow() {
+                        if let Some(cnt) = val.get("count").and_then(|v| v.as_u64()) {
+                            let clamped = cnt.min(999) as i32;
+                            if msgr_unread.swap(clamped, Ordering::SeqCst) != clamped {
+                                let _ = PostMessageW(
+                                    hub_hwnd,
+                                    WM_WEBVIEW_TAB_STATE,
+                                    WPARAM(slot_id as usize),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             Ok(())
@@ -3113,16 +3243,25 @@ fn extract_http_host(url: &str) -> String {
     adblock::extract_host(&lower).to_string()
 }
 
-fn current_webview_host(wv: &ICoreWebView2) -> String {
+fn current_webview_url(wv: &ICoreWebView2) -> String {
     unsafe {
         let mut raw = PWSTR::null();
         if wv.Source(&mut raw).is_ok() && !raw.0.is_null() {
             let src = raw.to_string().unwrap_or_default();
             CoTaskMemFree(Some(raw.0 as *const _));
-            return extract_http_host(&src);
+            return src;
         }
     }
     String::new()
+}
+
+fn current_webview_host(wv: &ICoreWebView2) -> String {
+    let src = current_webview_url(wv);
+    if src.is_empty() {
+        String::new()
+    } else {
+        extract_http_host(&src)
+    }
 }
 
 fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, opt: &WebOptConfig) {
@@ -3144,10 +3283,10 @@ fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, opt: &WebOptConfig) {
     }
 }
 
-fn build_document_start_script(opt: &WebOptConfig) -> String {
+fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> String {
     let codec_lit = serde_json::to_string(&opt.yt_codec_mode).unwrap_or_else(|_| "\"BlockAv1\"".into());
     let wl_lit = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
-    format!(
+    let mut script = format!(
         r#"(function(){{
   window.__RH_WHITELIST = {whitelist};
   function __rhIsSitePaused() {{
@@ -3725,7 +3864,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
 
         window.addEventListener('yt-navigate-start', function() {{
           curVid = '';
-          lastHref = '';
+          lastHref = location.href;
           segments = [];
           skipped = Object.create(null);
           clearBarMarkers();
@@ -3772,7 +3911,7 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       }}
     }}
 
-    if (isMeta && isTop) {{
+    if (isMeta && isTop && !window.__RH_MESSENGER_BOOT) {{
       var io = ('IntersectionObserver' in window) ? new IntersectionObserver(function(entries) {{
         if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
         for (var i = 0; i < entries.length; i++) {{
@@ -3939,9 +4078,8 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
             for (var i = 0; i < vids.length; i++) {{
               var v = vids[i];
               if (!v || v.paused || v.srcObject || (pipEl && v === pipEl)) continue;
-              // Never pause unmuted active YouTube main playback when tab is in background!
-              if (isYT && v.closest('#movie_player, #shorts-player') && !v.muted) continue;
-              if (v.muted || isMeta) {{
+              // Never pause unmuted active playback on YouTube, Meta, or Messenger when tab is hidden!
+              if (v.muted || v.volume === 0) {{
                 try {{ v.pause(); }} catch(e) {{}}
               }}
             }}
@@ -3956,7 +4094,12 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
         sponsorblock = opt.sponsorblock_enabled,
         codec = codec_lit,
         opt_media = opt.optimize_media,
-    )
+    );
+    if is_messenger_tab {
+        script.push('\n');
+        script.push_str(&messenger::build_messenger_script(&opt.messenger));
+    }
+    script
 }
 
 static WEBVIEW2_CREATE_FN: OnceLock<Option<CreateEnvWithOptionsFn>> = OnceLock::new();

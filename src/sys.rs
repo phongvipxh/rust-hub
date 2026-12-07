@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{GUID, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Foundation::{
@@ -877,8 +878,130 @@ pub fn apply_process_tree_gentle_bg_trim(
     }
 }
 
+/// Remembers top-level `msedgewebview2.exe` browser roots `(pid, creation_time)` spawned by
+/// shared-UDF child apps (`ChildSharedWebView2`) so surviving sibling apps can still restore NORMAL
+/// priority / apply background trimming even after the original spawner app exits!
+static CHILD_SHARED_WV2_ROOTS: OnceLock<Mutex<Vec<(u32, u64)>>> = OnceLock::new();
+
+fn is_msedgewebview2_image(pid: u32) -> bool {
+    get_process_image_path(pid)
+        .map(|img| img.to_ascii_lowercase().ends_with("msedgewebview2.exe"))
+        .unwrap_or(false)
+}
+
+fn discover_and_sync_shared_child_wv2_roots(
+    map: &ProcessTreeMap,
+    child_root_pids: &[u32],
+    excluded: &[u32],
+) -> Vec<u32> {
+    let mut newly_found: Vec<(u32, u64)> = Vec::new();
+    let mut ct_cache: HashMap<u32, Option<u64>> = HashMap::new();
+    let mut get_ct = |pid: u32| -> Option<u64> {
+        *ct_cache
+            .entry(pid)
+            .or_insert_with(|| get_process_creation_time(pid))
+    };
+
+    for &root in child_root_pids {
+        if root == 0 {
+            continue;
+        }
+        let mut visited: Vec<u32> = Vec::new();
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if visited.contains(&pid) {
+                continue;
+            }
+            visited.push(pid);
+            if pid != root && !excluded.contains(&pid) && is_msedgewebview2_image(pid) {
+                if let Some(ct) = get_ct(pid) {
+                    if !newly_found.iter().any(|&(p, _)| p == pid) {
+                        newly_found.push((pid, ct));
+                    }
+                }
+                // Stop descending below the top-level browser root; `pids_under(root)` walks its children later.
+                continue;
+            }
+            if let Some(kids) = map.children.get(&pid) {
+                let parent_ct = get_ct(pid);
+                for &k in kids {
+                    if let (Some(pct), Some(cct)) = (parent_ct, get_ct(k)) {
+                        if cct < pct {
+                            continue;
+                        }
+                    }
+                    stack.push(k);
+                }
+            }
+        }
+    }
+
+    let store = CHILD_SHARED_WV2_ROOTS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut live_roots: Vec<u32> = Vec::new();
+    if let Ok(mut guard) = store.lock() {
+        for &(pid, ct) in &newly_found {
+            if let Some(slot) = guard.iter_mut().find(|(p, _)| *p == pid) {
+                slot.1 = ct;
+            } else {
+                guard.push((pid, ct));
+            }
+        }
+        // Prune exited, excluded, or PID-reused entries (exact creation-time + image match).
+        guard.retain(|&(pid, ct)| {
+            !excluded.contains(&pid)
+                && get_ct(pid) == Some(ct)
+                && is_msedgewebview2_image(pid)
+        });
+        live_roots.extend(guard.iter().map(|&(p, _)| p));
+    } else {
+        live_roots.extend(newly_found.into_iter().map(|(p, _)| p));
+    }
+    live_roots
+}
+
+/// Captures any top-level `msedgewebview2.exe` browser roots currently parented under `child_root_pid`
+/// right before a shared-UDF child app closes so surviving sibling apps retain EcoQoS/NORMAL control.
+pub fn register_shared_child_wv2_roots(child_root_pid: u32) {
+    if child_root_pid == 0 {
+        return;
+    }
+    let map = ProcessTreeMap::capture();
+    let _ = discover_and_sync_shared_child_wv2_roots(&map, &[child_root_pid], &[]);
+}
+
+/// Returns all live `msedgewebview2.exe` PIDs belonging to shared-UDF child apps (`ChildSharedWebView2`),
+/// discovering roots under `child_root_pids` and retaining cached live roots whose original spawner exited,
+/// while strictly excluding RustHub's own `SharedWebView2` browser tree (`exclude_root_pid`).
+pub fn collect_shared_child_wv2_pids_with_map(
+    map: &ProcessTreeMap,
+    child_root_pids: &[u32],
+    exclude_root_pid: u32,
+) -> Vec<u32> {
+    if child_root_pids.is_empty() {
+        return Vec::new();
+    }
+    let excluded: Vec<u32> = if exclude_root_pid != 0 {
+        map.pids_under(exclude_root_pid)
+    } else {
+        Vec::new()
+    };
+    let live_wv2_roots = discover_and_sync_shared_child_wv2_roots(map, child_root_pids, &excluded);
+    let mut wv2_pids: Vec<u32> = Vec::new();
+    for root in live_wv2_roots {
+        for pid in map.pids_under(root) {
+            if excluded.contains(&pid) || wv2_pids.contains(&pid) {
+                continue;
+            }
+            if is_msedgewebview2_image(pid) {
+                wv2_pids.push(pid);
+            }
+        }
+    }
+    wv2_pids
+}
+
 /// Applies gentle EcoQoS + Working Set trim (or restores NORMAL) specifically to `msedgewebview2.exe`
-/// processes spawned by shared-child native apps (e.g. `ChildSharedWebView2` used by fMess/Spotifast),
+/// processes spawned by shared-child native apps (e.g. `ChildSharedWebView2` used by Tauri/Pake apps),
 /// strictly excluding RustHub's own `SharedWebView2` browser tree (`exclude_root_pid`).
 pub fn apply_shared_child_wv2_efficiency(
     child_root_pids: &[u32],
@@ -891,25 +1014,7 @@ pub fn apply_shared_child_wv2_efficiency(
         return;
     }
     let map = ProcessTreeMap::capture();
-    let excluded: Vec<u32> = if exclude_root_pid != 0 {
-        map.pids_under(exclude_root_pid)
-    } else {
-        Vec::new()
-    };
-    let mut wv2_pids: Vec<u32> = Vec::new();
-    for &root in child_root_pids {
-        for pid in map.pids_under(root) {
-            if excluded.contains(&pid) || wv2_pids.contains(&pid) {
-                continue;
-            }
-            if get_process_image_path(pid)
-                .map(|img| img.to_ascii_lowercase().ends_with("msedgewebview2.exe"))
-                .unwrap_or(false)
-            {
-                wv2_pids.push(pid);
-            }
-        }
-    }
+    let wv2_pids = collect_shared_child_wv2_pids_with_map(&map, child_root_pids, exclude_root_pid);
     if wv2_pids.is_empty() {
         return;
     }

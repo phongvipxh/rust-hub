@@ -67,8 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA,
     GWL_STYLE, GW_OWNER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     WINDOWPLACEMENT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
@@ -76,7 +76,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 pub const HUB_CLASS_NAME: &str = "RustHubMainWindowV6";
@@ -343,6 +343,7 @@ pub struct HubApp {
     audio_scan_gen: u64,
     cached_audio_snap: HashMap<u32, audio::AudioState>,
     cached_proc_map: Option<ProcessTreeMap>,
+    shared_wv2_audio_active: bool,
     child_wv2_eff_gen: Arc<std::sync::atomic::AtomicU32>,
     child_wv2_eff_lock: Arc<Mutex<()>>,
 }
@@ -534,6 +535,7 @@ impl HubApp {
                 audio_scan_gen: 0,
                 cached_audio_snap: HashMap::new(),
                 cached_proc_map: None,
+                shared_wv2_audio_active: false,
                 child_wv2_eff_gen: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 child_wv2_eff_lock: Arc::new(Mutex::new(())),
             }));
@@ -731,23 +733,32 @@ impl HubApp {
             self.hide_tab_preview();
             self.tooltip.hide();
             unsafe {
+                // Snapshot visibility/minimized state BEFORE restoring GWL_STYLE (which otherwise overwrites WS_VISIBLE/WS_MINIMIZE)!
+                let was_visible = IsWindowVisible(self.hwnd).as_bool();
+                let was_iconic = IsIconic(self.hwnd).as_bool();
                 let base_style = if self.pre_fs_style != 0 {
                     self.pre_fs_style
                 } else {
                     (WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize
                 };
                 // Strip WS_MAXIMIZE before SetWindowPlacement so Windows restores rcNormalPosition + maximize state cleanly!
-                let restore_style = base_style & !(WS_MAXIMIZE.0 as isize);
+                let mut restore_style = base_style & !(WS_MAXIMIZE.0 as isize);
+                if !was_visible {
+                    restore_style &= !(WS_VISIBLE.0 as isize);
+                }
+                if was_iconic {
+                    restore_style |= WS_MINIMIZE.0 as isize;
+                }
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore_style);
                 if self.pre_fs_wp.length == std::mem::size_of::<WINDOWPLACEMENT>() as u32 {
                     let mut wp = self.pre_fs_wp;
                     // Never un-hide a tray-hidden or minimized window if Chromium exits fullscreen in background!
-                    if !IsWindowVisible(self.hwnd).as_bool() {
+                    if !was_visible {
                         if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
                             wp.flags |= WPF_RESTORETOMAXIMIZED;
                         }
                         wp.showCmd = SW_HIDE.0 as u32;
-                    } else if IsIconic(self.hwnd).as_bool() {
+                    } else if was_iconic {
                         if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
                             wp.flags |= WPF_RESTORETOMAXIMIZED;
                         }
@@ -755,15 +766,11 @@ impl HubApp {
                     }
                     let _ = SetWindowPlacement(self.hwnd, &wp);
                 }
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
+                let mut swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+                if !was_visible || was_iconic {
+                    swp_flags |= SWP_NOACTIVATE;
+                }
+                let _ = SetWindowPos(self.hwnd, HWND::default(), 0, 0, 0, 0, swp_flags);
                 set_dwm_corner_pref(self.hwnd, DWMWCP_ROUND);
             }
             if notify_dom {
@@ -838,6 +845,13 @@ impl HubApp {
     }
 
     fn schedule_web_env_idle_release(&self) {
+        if self.web_engine.is_env_language_stale() {
+            // Language changed while web tabs were open: release stale-locale env immediately once the last
+            // web tab closes so reopening within 12s boots with the new --lang flags and synced Preferences.
+            self.cancel_web_env_idle_release();
+            self.web_engine.shutdown_release_env();
+            return;
+        }
         unsafe {
             // 12s idle grace period lets quick close-and-reopen reuse the warm WebView2 environment in 0ms
             // while still releasing msedgewebview2.exe cleanly to ~0 MB RAM once idle!
@@ -1241,11 +1255,15 @@ impl HubApp {
         if let Some(idx) = self.tabs.iter().position(|t| t.app.id == entry.id) {
             self.select_tab(Some(idx));
             if self.tabs[idx].state != TabState::Embedded && self.tabs[idx].state != TabState::Launching {
+                self.tabs[idx].app = entry.clone();
                 let cc = self.content_client_rect();
                 let cs = self.content_screen_rect();
                 let vis = self.is_hub_visible_and_unminimized();
                 let share = self.config.share_child_webview2_data;
                 self.tabs[idx].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
+                if self.tabs[idx].state == TabState::Error {
+                    self.invalidate_app_file_caches();
+                }
             }
             return;
         }
@@ -1283,6 +1301,9 @@ impl HubApp {
         }
         if index != self.active_tab {
             self.last_hide_or_switch = Some(Instant::now());
+            self.hide_tab_preview();
+            self.tooltip.hide();
+            self.tooltip_text = None;
         }
         self.active_tab = index;
         if index.is_some() {
@@ -1890,11 +1911,22 @@ impl HubApp {
                     match installed_exe {
                         Ok(exe) => {
                             if let Some(id) = app_id {
+                                let mut updated_entry = None;
                                 if let Some(a) = self.config.apps.iter_mut().find(|x| x.id == id) {
                                     a.executable_path = exe;
                                     a.installed_version = version.clone();
+                                    updated_entry = Some(a.clone());
                                     self.banner_notice =
                                         format!("Đã cập nhật {} lên v{} thành công.", a.name, version);
+                                }
+                                if let Some(ref updated) = updated_entry {
+                                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                                        t.app.id == updated.id
+                                            && t.state != TabState::Embedded
+                                            && t.state != TabState::Launching
+                                    }) {
+                                        t.app = updated.clone();
+                                    }
                                 }
                                 self.update_results.remove(&id);
                                 self.config.save();
@@ -1919,6 +1951,13 @@ impl HubApp {
                                 };
                                 self.config.apps.retain(|a| a.id != entry.id);
                                 self.config.apps.push(entry.clone());
+                                if let Some(t) = self.tabs.iter_mut().find(|t| {
+                                    t.app.id == entry.id
+                                        && t.state != TabState::Embedded
+                                        && t.state != TabState::Launching
+                                }) {
+                                    t.app = entry.clone();
+                                }
                                 self.config.save();
                                 self.banner_notice =
                                     format!("Đã cài xong {} v{}. Bấm để mở!", entry.name, version);
@@ -1968,12 +2007,15 @@ impl HubApp {
         } else {
             self.cached_audio_snap.clear();
             self.cached_proc_map = None;
+            self.shared_wv2_audio_active = false;
         }
 
         let mut changed = false;
+        let mut shared_child_sleep_changed = false;
         let mut newly_audio_idx: Option<usize> = None;
 
         let allow_auto_sleep = !self.modal_open;
+        let shared_wv2_audio = self.shared_wv2_audio_active;
         let mut unhidden_tab_idx: Option<usize> = None;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if unhidden_tab_idx.is_none() && t.check_self_unhidden(vis) {
@@ -1982,19 +2024,28 @@ impl HubApp {
             if t.poll_health(cs, vis) {
                 changed = true;
             }
+            let was_sleeping = t.is_sleeping;
             let (ac, started) = t.update_audio_and_sleep(
                 &self.cached_audio_snap,
                 self.cached_proc_map.as_ref(),
                 false,
                 allow_auto_sleep,
                 vis,
+                &[],
+                shared_wv2_audio,
             );
+            if t.uses_shared_child_wv2 && t.is_sleeping != was_sleeping {
+                shared_child_sleep_changed = true;
+            }
             if ac {
                 changed = true;
             }
             if started {
                 newly_audio_idx = Some(i);
             }
+        }
+        if shared_child_sleep_changed {
+            self.schedule_web_and_child_efficiency();
         }
 
         // If an inactive docked app (e.g. fMess) un-hid itself when user clicked a Windows Toast notification,
@@ -2094,11 +2145,44 @@ impl HubApp {
         worker.request_scan(gen);
     }
 
+    /// Computes mute/audio isolation for `uses_shared_child_wv2` native tabs:
+    /// - When >1 embedded shared-WV2 native tabs exist, returns `(true, [])` so one tab never cross-mutes
+    ///   or steals speaker attribution from its sibling on the shared Chromium Audio Service.
+    /// - When ==1 exists, returns `(false, live_shared_wv2_pids)` so audio & mute keep working even if the
+    ///   original spawner tab already closed.
+    fn shared_child_wv2_mute_context(&self) -> (bool, Vec<u32>) {
+        let shared_roots: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                !t.is_web()
+                    && t.uses_shared_child_wv2
+                    && t.state == TabState::Embedded
+                    && t.child_pid != 0
+            })
+            .map(|t| t.child_pid)
+            .collect();
+        if shared_roots.len() > 1 {
+            return (true, Vec::new());
+        }
+        if shared_roots.len() == 1 {
+            let pm = ProcessTreeMap::capture();
+            let pids = crate::sys::collect_shared_child_wv2_pids_with_map(
+                &pm,
+                &shared_roots,
+                self.web_engine.browser_pid(),
+            );
+            return (false, pids);
+        }
+        (false, Vec::new())
+    }
+
     fn mute_other_audio_tabs(&mut self, winner: usize) {
+        let (excl_wv2, sole_wv2_pids) = self.shared_child_wv2_mute_context();
         let mut muted_native = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != winner && t.has_active_audio && !t.is_audio_muted {
-                if t.set_muted(true) && !t.is_web() {
+                if t.set_muted(true, excl_wv2, &sole_wv2_pids) && !t.is_web() {
                     muted_native = true;
                 }
             }
@@ -2125,12 +2209,15 @@ impl HubApp {
             return;
         }
         let vis = self.is_hub_visible_and_unminimized();
+        let shared_wv2_audio = self.shared_wv2_audio_active;
         let (changed, started) = self.tabs[idx].update_audio_and_sleep(
             &self.cached_audio_snap,
             self.cached_proc_map.as_ref(),
             false,
             false,
             vis,
+            &[],
+            shared_wv2_audio,
         );
         if started && self.config.auto_mute_other_audio {
             self.mute_other_audio_tabs(idx);
@@ -2979,9 +3066,14 @@ impl HubApp {
                 return;
             }
             if i < lo.tab_audio_rects.len() && pt_in_rect(lo.tab_audio_rects[i], x, y) {
+                let (excl_wv2, sole_wv2_pids) = if self.tabs.get(i).map(|t| t.uses_shared_child_wv2).unwrap_or(false) {
+                    self.shared_child_wv2_mute_context()
+                } else {
+                    (false, Vec::new())
+                };
                 let mut toggled_native = false;
                 if let Some(t) = self.tabs.get_mut(i) {
-                    if t.toggle_mute() && !t.is_web() {
+                    if t.toggle_mute(excl_wv2, &sole_wv2_pids) && !t.is_web() {
                         toggled_native = true;
                     }
                 }
@@ -3203,7 +3295,9 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
                         || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
                         || app.config.web_optimize_media != cfg_copy.web_optimize_media
-                        || app.config.yt_codec_mode != cfg_copy.yt_codec_mode;
+                        || app.config.yt_codec_mode != cfg_copy.yt_codec_mode
+                        || app.config.messenger_desktop_layout != cfg_copy.messenger_desktop_layout
+                        || app.config.messenger_block_typing != cfg_copy.messenger_block_typing;
                     app.config.close_to_tray = cfg_copy.close_to_tray;
                     app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
                     app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
@@ -3212,14 +3306,14 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
                     app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
                     app.config.web_optimize_media = cfg_copy.web_optimize_media;
+                    app.config.messenger_desktop_layout = cfg_copy.messenger_desktop_layout;
+                    app.config.messenger_block_typing = cfg_copy.messenger_block_typing;
                     app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
                     app.config.app_language = cfg_copy.app_language;
                     app.config.save();
                     if web_changed || lang_changed {
                         app.web_engine.update_options(&app.config);
-                        if web_changed {
-                            need_web_push = true;
-                        }
+                        need_web_push = true;
                     }
                     if lang_changed {
                         let accept = HubConfig::webview_language_spec_for(&app.config.app_language)
@@ -3415,9 +3509,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                 .eq_ignore_ascii_case(&updated.executable_path);
                         let url_changed =
                             updated.is_web_app() && app.tabs[ti].app.web_url != updated.web_url;
+                        let msgr_mode_changed = url_changed
+                            && crate::messenger::is_messenger_url(&app.tabs[ti].app.web_url)
+                                != crate::messenger::is_messenger_url(&updated.web_url);
                         let was_running = app.tabs[ti].state == TabState::Embedded
                             || app.tabs[ti].state == TabState::Launching;
-                        if mode_changed || exe_changed {
+                        if mode_changed || exe_changed || msgr_mode_changed {
                             // Tear down previous runtime BEFORE switching mode/exe so zero HWND or WebView2 leaks!
                             let was_web = app.tabs[ti].is_web();
                             app.tabs[ti].close_child(false);
@@ -3452,6 +3549,9 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             } else if !app.tabs[ti].is_web() {
                                 // Re-evaluate EcoQoS / 15% CPU cap immediately (e.g. if category switched to/from "Music"!)
                                 app.tabs[ti].apply_efficiency_for_state(is_bg);
+                                if app.tabs[ti].uses_shared_child_wv2 {
+                                    app.schedule_web_and_child_efficiency();
+                                }
                             }
                         }
                     }
@@ -3574,53 +3674,131 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 app.tabs
                     .iter()
                     .find(|t| t.uid == tab_uid)
-                    .map(|t| (t.is_audio_muted, t.is_sleeping, t.is_web(), t.state == TabState::Embedded))
+                    .map(|t| {
+                        let is_msgr = t.is_web() && crate::messenger::is_messenger_url(&t.app.web_url);
+                        (
+                            t.is_audio_muted,
+                            t.is_sleeping,
+                            t.is_web(),
+                            t.state == TabState::Embedded,
+                            is_msgr,
+                            app.config.messenger_desktop_layout,
+                            app.config.messenger_block_typing,
+                            app.config.messenger_hide_avatars,
+                            app.config.messenger_redact_mode,
+                            app.config.messenger_spellcheck,
+                            app.config.messenger_pinned_chats,
+                        )
+                    })
             };
-            if let Some((muted, sleeping, is_web, is_embedded)) = snap {
-                let items = [
+            if let Some((
+                muted,
+                sleeping,
+                is_web,
+                is_embedded,
+                is_msgr,
+                m_desktop,
+                m_block_typing,
+                m_hide_avatars,
+                m_redact,
+                m_spell,
+                m_pins,
+            )) = snap
+            {
+                let mut items: Vec<(u32, &str, bool)> = vec![
                     (1, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, is_embedded),
                     (2, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, is_embedded),
-                    (0, "", false),
-                    (3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded),
-                    (4, "Đóng tab & tiến trình", true),
                 ];
-                let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
-                let mut app = cell.borrow_mut();
-                app.modal_open = false;
-                if app.torn_down {
-                    return;
+                if is_msgr {
+                    items.push((0, "", false));
+                    items.push((10, if m_desktop { "✓ Giao diện Desktop kiểu fMess" } else { "   Giao diện Desktop kiểu fMess" }, true));
+                    items.push((11, if m_block_typing { "✓ Ẩn trạng thái đang gõ" } else { "   Ẩn trạng thái đang gõ" }, true));
+                    items.push((12, if m_hide_avatars { "✓ Ẩn ảnh đại diện (chữ cái đầu)" } else { "   Ẩn ảnh đại diện (chữ cái đầu)" }, true));
+                    items.push((13, if m_redact { "✓ Chế độ che mờ nội dung (Redact)" } else { "   Chế độ che mờ nội dung (Redact)" }, true));
+                    items.push((14, if m_spell { "✓ Kiểm tra chính tả khi gõ" } else { "   Kiểm tra chính tả khi gõ" }, true));
+                    items.push((15, if m_pins { "✓ Ghim đoạn chat (tải lại tab)" } else { "   Ghim đoạn chat (tải lại tab)" }, true));
                 }
-                if let Some(i) = app.tabs.iter().position(|t| t.uid == tab_uid) {
-                    match cmd {
-                        1 => {
-                            let is_native = !app.tabs[i].is_web();
-                            if app.tabs[i].toggle_mute() && is_native {
-                                app.bump_native_audio_scan();
-                            }
-                            app.invalidate();
-                        }
-                        2 => {
-                            if sleeping {
-                                app.tabs[i].wake_now();
-                            } else {
-                                if app.active_tab == Some(i) {
-                                    app.select_tab(None);
+                items.push((0, "", false));
+                items.push((3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded));
+                items.push((4, "Đóng tab & tiến trình", true));
+                let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
+                let mut msgr_push: Option<(Vec<(Rc<RefCell<WebTabSlot>>, bool)>, crate::webview::WebOptConfig)> = None;
+                {
+                    let mut app = cell.borrow_mut();
+                    app.modal_open = false;
+                    if app.torn_down {
+                        return;
+                    }
+                    if let Some(i) = app.tabs.iter().position(|t| t.uid == tab_uid) {
+                        match cmd {
+                            1 => {
+                                let is_native = !app.tabs[i].is_web();
+                                let (excl_wv2, sole_wv2_pids) = if app.tabs[i].uses_shared_child_wv2 {
+                                    app.shared_child_wv2_mute_context()
+                                } else {
+                                    (false, Vec::new())
+                                };
+                                if app.tabs[i].toggle_mute(excl_wv2, &sole_wv2_pids) && is_native {
+                                    app.bump_native_audio_scan();
                                 }
-                                app.tabs[i].sleep_now();
-                            }
-                            app.invalidate();
-                        }
-                        3 => {
-                            if is_web {
-                                app.reload_web_tab(i);
-                            } else {
-                                app.tabs[i].detach(true);
-                                app.sync_unread_tray_and_flash(false);
                                 app.invalidate();
                             }
+                            2 => {
+                                let is_shared_child_wv2 = app.tabs[i].uses_shared_child_wv2;
+                                if sleeping {
+                                    app.tabs[i].wake_now();
+                                } else {
+                                    if app.active_tab == Some(i) {
+                                        app.select_tab(None);
+                                    }
+                                    app.tabs[i].sleep_now();
+                                }
+                                if is_shared_child_wv2 {
+                                    app.schedule_web_and_child_efficiency();
+                                }
+                                app.invalidate();
+                            }
+                            3 => {
+                                if is_web {
+                                    app.reload_web_tab(i);
+                                } else {
+                                    app.tabs[i].detach(true);
+                                    app.sync_unread_tray_and_flash(false);
+                                    app.invalidate();
+                                }
+                            }
+                            4 => app.close_tab_at(i, false),
+                            10..=15 => {
+                                let reload_needed = cmd == 15;
+                                match cmd {
+                                    10 => app.config.messenger_desktop_layout = !app.config.messenger_desktop_layout,
+                                    11 => app.config.messenger_block_typing = !app.config.messenger_block_typing,
+                                    12 => app.config.messenger_hide_avatars = !app.config.messenger_hide_avatars,
+                                    13 => app.config.messenger_redact_mode = !app.config.messenger_redact_mode,
+                                    14 => app.config.messenger_spellcheck = !app.config.messenger_spellcheck,
+                                    15 => app.config.messenger_pinned_chats = !app.config.messenger_pinned_chats,
+                                    _ => {}
+                                }
+                                app.config.save();
+                                app.web_engine.update_options(&app.config);
+                                let web_opt = app.web_engine.current_options();
+                                let slots: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = app
+                                    .tabs
+                                    .iter()
+                                    .filter(|t| t.is_web() && crate::messenger::is_messenger_url(&t.app.web_url))
+                                    .filter_map(|t| t.web_slot.clone().map(|s| (s, reload_needed)))
+                                    .collect();
+                                msgr_push = Some((slots, web_opt));
+                                app.invalidate();
+                            }
+                            _ => {}
                         }
-                        4 => app.close_tab_at(i, false),
-                        _ => {}
+                    }
+                }
+                // Drop HubApp borrow BEFORE calling WebView2 COM STA methods!
+                if let Some((slots, web_opt)) = msgr_push {
+                    for (slot, reload_after) in slots {
+                        WebTabSlot::apply_live_options_rc_with_reload(&slot, &web_opt, reload_after);
                     }
                 }
             }
@@ -3715,9 +3893,20 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 CMD_TRAY_MUTE_AUDIO => {
                     let mut app = cell.borrow_mut();
                     if let Some(uid) = audio_tab_uid {
+                        let uses_shared = app
+                            .tabs
+                            .iter()
+                            .find(|t| t.uid == uid)
+                            .map(|t| t.uses_shared_child_wv2)
+                            .unwrap_or(false);
+                        let (excl_wv2, sole_wv2_pids) = if uses_shared {
+                            app.shared_child_wv2_mute_context()
+                        } else {
+                            (false, Vec::new())
+                        };
                         let mut toggled_native = false;
                         if let Some(t) = app.tabs.iter_mut().find(|t| t.uid == uid) {
-                            if t.toggle_mute() && !t.is_web() {
+                            if t.toggle_mute(excl_wv2, &sole_wv2_pids) && !t.is_web() {
                                 toggled_native = true;
                             }
                         }
@@ -4694,15 +4883,16 @@ unsafe extern "system" fn hub_wnd_proc(
                     })
                     .map(|t| t.child_pid)
                     .collect();
-                let any_shared_child_hot = app.tabs.iter().any(|t| {
-                    !t.is_web()
-                        && t.uses_shared_child_wv2
-                        && t.state == TabState::Embedded
-                        && !t.is_sleeping
-                        && ((t.is_active && vis)
-                            || t.has_active_audio
-                            || t.app.category.eq_ignore_ascii_case("Music"))
-                });
+                let any_shared_child_hot = app.shared_wv2_audio_active
+                    || app.tabs.iter().any(|t| {
+                        !t.is_web()
+                            && t.uses_shared_child_wv2
+                            && t.state == TabState::Embedded
+                            && !t.is_sleeping
+                            && ((t.is_active && vis)
+                                || t.has_active_audio
+                                || t.app.category.eq_ignore_ascii_case("Music"))
+                    });
                 let child_gen = app.child_wv2_eff_gen.clone();
                 let child_lock = app.child_wv2_eff_lock.clone();
                 // Drop HubApp borrow COMPLETELY before calling WebView2 COM methods!
@@ -4773,7 +4963,45 @@ unsafe extern "system" fn hub_wnd_proc(
                 let a = &mut *app;
                 a.cached_audio_snap = snap.sessions;
                 a.cached_proc_map = snap.proc_map;
+                let shared_roots: Vec<u32> = a
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        !t.is_web()
+                            && t.uses_shared_child_wv2
+                            && t.state == TabState::Embedded
+                            && t.child_pid != 0
+                    })
+                    .map(|t| t.child_pid)
+                    .collect();
+                let prev_shared_wv2_audio = a.shared_wv2_audio_active;
+                let all_shared_wv2_pids: Vec<u32> = if !shared_roots.is_empty() {
+                    if let Some(ref pm) = a.cached_proc_map {
+                        crate::sys::collect_shared_child_wv2_pids_with_map(
+                            pm,
+                            &shared_roots,
+                            a.web_engine.browser_pid(),
+                        )
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if all_shared_wv2_pids.is_empty() {
+                    a.shared_wv2_audio_active = false;
+                } else {
+                    let st = audio::get_pids_audio_state(&all_shared_wv2_pids, &a.cached_audio_snap);
+                    a.shared_wv2_audio_active = st.is_active && !(st.has_session && st.is_muted);
+                }
+                let shared_wv2_exclusive_pids: &[u32] = if shared_roots.len() == 1 {
+                    &all_shared_wv2_pids
+                } else {
+                    &[]
+                };
+                let shared_wv2_audio = a.shared_wv2_audio_active;
                 let mut changed = false;
+                let mut shared_child_eff_dirty = a.shared_wv2_audio_active != prev_shared_wv2_audio;
                 let mut newly_audio_idx: Option<usize> = None;
                 for (i, t) in a.tabs.iter_mut().enumerate() {
                     if !t.is_web() {
@@ -4783,9 +5011,14 @@ unsafe extern "system" fn hub_wnd_proc(
                             true,
                             false,
                             vis,
+                            shared_wv2_exclusive_pids,
+                            shared_wv2_audio,
                         );
                         if ac {
                             changed = true;
+                            if t.uses_shared_child_wv2 {
+                                shared_child_eff_dirty = true;
+                            }
                         }
                         if started {
                             newly_audio_idx = Some(i);
@@ -4797,6 +5030,9 @@ unsafe extern "system" fn hub_wnd_proc(
                         a.mute_other_audio_tabs(winner);
                         changed = true;
                     }
+                }
+                if shared_child_eff_dirty {
+                    a.schedule_web_and_child_efficiency();
                 }
                 if changed {
                     a.invalidate();
@@ -4927,10 +5163,11 @@ fn is_window_owned_by_or_descendant_of(fg: HWND, target: HWND) -> bool {
 
 fn same_catalog_web_url(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
-        s.trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-            .replace("://www.threads.net", "://www.threads.com")
+        let low = s.trim().trim_end_matches('/').to_ascii_lowercase();
+        if crate::messenger::is_messenger_url(&low) {
+            return "https://www.facebook.com/messages".to_string();
+        }
+        low.replace("://www.threads.net", "://www.threads.com")
             .replace("://threads.net", "://www.threads.com")
             .replace("://threads.com", "://www.threads.com")
     };

@@ -168,6 +168,19 @@ pub struct HubConfig {
     pub app_language: String,
     #[serde(default = "default_true")]
     pub web_optimize_media: bool,
+    /// Built-in Shared WebView2 Messenger Desktop Mode options (replaces standalone fMess with ~350 MB less RAM).
+    #[serde(default = "default_true")]
+    pub messenger_desktop_layout: bool,
+    #[serde(default = "default_true")]
+    pub messenger_pinned_chats: bool,
+    #[serde(default)]
+    pub messenger_block_typing: bool,
+    #[serde(default)]
+    pub messenger_hide_avatars: bool,
+    #[serde(default)]
+    pub messenger_redact_mode: bool,
+    #[serde(default)]
+    pub messenger_spellcheck: bool,
     /// Per-site AdBlock allowlist / pause list (normalized lowercase host without leading `www.`).
     #[serde(default)]
     pub adblock_whitelisted_hosts: Vec<String>,
@@ -186,10 +199,9 @@ pub struct HubConfig {
     pub window_maximized: bool,
     #[serde(default)]
     pub apps: Vec<HubAppEntry>,
-    /// One-time migration marker so an already-installed local `fMess.exe` is auto-added once
-    /// without ever resurrecting it if the user later removes it from "Ứng dụng của tôi".
+    /// One-time migration marker replacing legacy standalone `fMess` with built-in Shared WebView2 `Messenger`.
     #[serde(default)]
-    pub discovered_fmess: bool,
+    pub migrated_fmess_to_shared: bool,
     /// Set when `config.json` existed on disk but transiently failed to read (e.g. AV lock);
     /// blocks passive saves (`save_window_placement`) from wiping the user's real config!
     #[serde(skip)]
@@ -228,6 +240,12 @@ impl Default for HubConfig {
             yt_codec_mode: default_yt_codec(),
             app_language: default_app_language(),
             web_optimize_media: true,
+            messenger_desktop_layout: true,
+            messenger_pinned_chats: true,
+            messenger_block_typing: false,
+            messenger_hide_avatars: false,
+            messenger_redact_mode: false,
+            messenger_spellcheck: false,
             adblock_whitelisted_hosts: Vec::new(),
             adblock_custom_cosmetic: HashMap::new(),
             window_x: i32::MIN,
@@ -236,7 +254,7 @@ impl Default for HubConfig {
             window_height: 820,
             window_maximized: false,
             apps: Vec::new(),
-            discovered_fmess: false,
+            migrated_fmess_to_shared: false,
             preserve_disk_on_passive_save: false,
         }
     }
@@ -582,21 +600,18 @@ impl HubConfig {
                     a.sleep_after_minutes = 0;
                     changed = true;
                 }
-            } else if a.id.eq_ignore_ascii_case("fmess") {
-                if a.git_hub_repo.is_empty() {
-                    a.git_hub_repo = "toanbku/fmess".into();
-                    changed = true;
-                }
-                if a.asset_pattern.is_empty() {
-                    a.asset_pattern = "fMess-windows-portable.exe".into();
-                    changed = true;
-                }
-                if a.category.is_empty() || a.category == "Other" {
-                    a.category = "Social".into();
-                    a.sleep_policy = "Never".into();
-                    a.sleep_after_minutes = 0;
-                    changed = true;
-                }
+            } else if a.id.eq_ignore_ascii_case("web-messenger")
+                && (a.web_url.eq_ignore_ascii_case("https://www.messenger.com")
+                    || a.web_url.eq_ignore_ascii_case("https://messenger.com")
+                    || a.web_url.eq_ignore_ascii_case("https://www.messenger.com/")
+                    || a.web_url.eq_ignore_ascii_case("https://messenger.com/"))
+            {
+                // Upgrade Messenger URL to facebook.com/messages/ so cookies share 100% natively with Facebook (zero re-login!)
+                a.web_url = "https://www.facebook.com/messages/".into();
+                a.subtitle = "Messenger Desktop · WebView2 gộp · chung cookies với Facebook".into();
+                a.sleep_policy = "Never".into();
+                a.sleep_after_minutes = 0;
+                changed = true;
             } else if a.id.eq_ignore_ascii_case("web-threads")
                 && (a.web_url.eq_ignore_ascii_case("https://www.threads.net")
                     || a.web_url.eq_ignore_ascii_case("https://threads.net"))
@@ -606,45 +621,51 @@ impl HubConfig {
                 changed = true;
             }
         }
-        if !cfg.discovered_fmess {
-            cfg.discovered_fmess = true;
+        if !cfg.migrated_fmess_to_shared {
+            cfg.migrated_fmess_to_shared = true;
             changed = true;
-            let has_fmess = cfg.apps.iter().any(|a| {
+            let is_fmess = |a: &HubAppEntry| {
                 a.id.eq_ignore_ascii_case("fmess")
                     || a.git_hub_repo.eq_ignore_ascii_case("toanbku/fmess")
                     || a.executable_path
                         .to_ascii_lowercase()
                         .ends_with("fmess.exe")
-            });
-            if !has_fmess {
-                let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-                let exe_path = PathBuf::from(local)
-                    .join("Programs")
-                    .join("fMess")
-                    .join("fMess.exe");
-                if exe_path.is_file() {
-                    cfg.apps.push(HubAppEntry {
-                        id: "fmess".into(),
-                        name: "fMess".into(),
-                        subtitle: "Rust · Tauri · toanbku/fmess".into(),
-                        executable_path: exe_path.to_string_lossy().into_owned(),
-                        web_url: String::new(),
-                        arguments: String::new(),
-                        wake_arguments: String::new(),
-                        open_on_startup: false,
-                        top_crop_px: 0,
-                        category: "Social".into(),
-                        sleep_policy: "Never".into(),
-                        sleep_after_minutes: 0,
-                        git_hub_repo: "toanbku/fmess".into(),
-                        asset_pattern: "fMess-windows-portable.exe".into(),
-                        installed_version: String::new(),
-                        environment: Vec::new(),
-                    });
+            };
+            let first_fmess_pos = cfg.apps.iter().position(is_fmess);
+            if let Some(pos) = first_fmess_pos {
+                cfg.apps.retain(|a| !is_fmess(a));
+                let has_messenger = cfg.apps.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case("web-messenger")
+                        || crate::messenger::is_messenger_url(&a.web_url)
+                });
+                if !has_messenger {
+                    let insert_at = pos.min(cfg.apps.len());
+                    cfg.apps.insert(insert_at, Self::default_messenger_entry());
                 }
             }
         }
         changed
+    }
+
+    pub fn default_messenger_entry() -> HubAppEntry {
+        HubAppEntry {
+            id: "web-messenger".into(),
+            name: "Messenger".into(),
+            subtitle: "Messenger Desktop · WebView2 gộp · chung cookies với Facebook".into(),
+            executable_path: String::new(),
+            web_url: "https://www.facebook.com/messages/".into(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Social".into(),
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        }
     }
 
     /// Passive save (e.g. window placement on close): refuses to overwrite disk if initial load hit a transient I/O lock!
@@ -738,29 +759,8 @@ impl HubConfig {
             installed_version: String::new(),
             environment: Vec::new(),
         });
-        cfg.apps.push(HubAppEntry {
-            id: "fmess".into(),
-            name: "fMess".into(),
-            subtitle: "Rust · Tauri · toanbku/fmess".into(),
-            executable_path: programs
-                .join("fMess")
-                .join("fMess.exe")
-                .to_string_lossy()
-                .into_owned(),
-            web_url: String::new(),
-            arguments: String::new(),
-            wake_arguments: String::new(),
-            open_on_startup: false,
-            top_crop_px: 0,
-            category: "Social".into(),
-            sleep_policy: "Never".into(),
-            sleep_after_minutes: 0,
-            git_hub_repo: "toanbku/fmess".into(),
-            asset_pattern: "fMess-windows-portable.exe".into(),
-            installed_version: String::new(),
-            environment: Vec::new(),
-        });
-        cfg.discovered_fmess = true;
+        cfg.apps.push(Self::default_messenger_entry());
+        cfg.migrated_fmess_to_shared = true;
         cfg
     }
 }
@@ -857,5 +857,38 @@ mod tests {
         assert!(cleared["intl"].get("selected_languages").is_none());
         assert_eq!(cleared["other"], 42);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrates_legacy_fmess_to_shared_messenger_in_place() {
+        let mut cfg = HubConfig::default();
+        cfg.apps.push(super::HubAppEntry {
+            id: "ytm-rs".into(),
+            name: "YT Music".into(),
+            ..Default::default()
+        });
+        cfg.apps.push(super::HubAppEntry {
+            id: "fmess".into(),
+            name: "fMess".into(),
+            executable_path: r"C:\Users\test\AppData\Local\Programs\fMess\fMess.exe".into(),
+            git_hub_repo: "toanbku/fmess".into(),
+            ..Default::default()
+        });
+        cfg.apps.push(super::HubAppEntry {
+            id: "web-facebook".into(),
+            name: "Facebook".into(),
+            web_url: "https://www.facebook.com".into(),
+            ..Default::default()
+        });
+        assert!(HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.migrated_fmess_to_shared);
+        assert_eq!(cfg.apps.len(), 3);
+        assert_eq!(cfg.apps[0].id, "ytm-rs");
+        assert_eq!(cfg.apps[1].id, "web-messenger");
+        assert_eq!(cfg.apps[1].web_url, "https://www.facebook.com/messages/");
+        assert_eq!(cfg.apps[1].sleep_policy, "Never");
+        assert_eq!(cfg.apps[2].id, "web-facebook");
+        // Second call is idempotent -> never resurrects removed apps
+        assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
     }
 }

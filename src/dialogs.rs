@@ -180,7 +180,7 @@ const SETTING_ROWS: [SettingRowDef; 5] = [
     },
     SettingRowDef {
         title: "Gộp thư mục WebView2 cho các app Tauri/Pake rời",
-        subtitle: "Dùng chung nhân WebView2 giữa các app rời (nên tắt nếu dùng fMess + tab web).",
+        subtitle: "Dùng chung nhân WebView2 nếu bạn tự thêm nhiều app Tauri/Pake độc lập.",
     },
 ];
 
@@ -199,7 +199,7 @@ fn app_lang_desc(mode: &str) -> &'static str {
     match mode {
         "en-US" => "Ép giao diện & Accept-Language tiếng Anh (en-US) cho WebView2 gộp và app con.",
         "system" => "Giữ nguyên ngôn ngữ hiển thị mặc định của Windows cho WebView2 & app con.",
-        _ => "Mặc định Tiếng Việt (vi-VN) cho YouTube, Facebook, Messenger, fMess & app WebView2.",
+        _ => "Mặc định Tiếng Việt (vi-VN) cho YouTube, Facebook, Messenger & app WebView2.",
     }
 }
 
@@ -224,20 +224,20 @@ fn yt_codec_desc(mode: &str) -> &'static str {
 struct SettingsD2dState {
     hwnd: HWND,
     owner: HWND,
-    values: [bool; 8], // 0..5 general, 5 = web_adblock, 6 = web_sponsorblock, 7 = web_optimize_media
+    values: [bool; 10], // 0..5 general, 5=adblock, 6=sponsorblock, 7=opt_media, 8=msgr_desktop, 9=msgr_block_typing
     yt_codec_idx: usize,
     app_lang_idx: usize,
     adblock_status: String,
     updating_filters: bool,
     filters_updated: bool,
     adblock_rx: Option<Receiver<AdblockUiMsg>>,
-    hover_row: Option<usize>, // 0..10 (0..8 toggles, 8 = yt_codec, 9 = app_language)
+    hover_row: Option<usize>, // 0..12 (0..10 toggles, 10 = yt_codec, 11 = app_language)
     focused_row: Option<usize>,
     hover_btn: Option<usize>, // 0 = Save, 1 = Cancel, 2 = Update Filters
     tracking_mouse: bool,
     done: bool,
     accepted: bool,
-    row_rects: [RECT; 10],
+    row_rects: [RECT; 12],
     section_y: i32,
     note_y: i32,
     scroll_y: i32,
@@ -319,7 +319,7 @@ impl SettingsD2dState {
         self.viewport_bottom = (h - 56).max(self.viewport_top + 80);
 
         // Compute total unshifted content bottom to determine scroll range cleanly on 768p & 1080p@150%
-        let content_total_h = 5 * 54 + 6 + 22 + 5 * 58 + 44; // 632 DIP
+        let content_total_h = 5 * 54 + 6 + 22 + 7 * 58 + 44; // 748 DIP
         let viewport_h = (self.viewport_bottom - self.viewport_top).max(1);
         self.max_scroll = (content_total_h - viewport_h).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
@@ -331,7 +331,7 @@ impl SettingsD2dState {
         }
         self.section_y = y + 6;
         y = self.section_y + 22;
-        for i in 5..10 {
+        for i in 5..12 {
             self.row_rects[i] = mk_rect(pad, y, row_w, 52);
             y += 58;
         }
@@ -548,8 +548,8 @@ impl SettingsD2dState {
                     let lang_label = app_lang_label(lang_mode);
                     let lang_desc = app_lang_desc(lang_mode);
 
-                    // 10 Setting card rows (0..8 toggles, 8 = YouTube Codec, 9 = Default App Language)
-                    for i in 0..10 {
+                    // 12 Setting card rows (0..10 toggles, 10 = YouTube Codec, 11 = Default App Language)
+                    for i in 0..12 {
                         let rr = r2f(self.row_rects[i]);
                         let hov = self.hover_row == Some(i);
                         let foc = self.focused_row == Some(i);
@@ -599,11 +599,19 @@ impl SettingsD2dState {
                                 "Tối ưu GPU/RAM media (YouTube · FB · IG · Threads)",
                                 "Tắt Ambient Mode 60fps YouTube & tự dừng video cuộn khuất màn hình.",
                             ),
-                            8 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
+                            8 => (
+                                "Messenger Desktop kiểu fMess (WebView2 gộp)",
+                                "Ẩn thanh top FB, ghim chat, double-click trả lời, zoom ảnh & chung cookies 100%.",
+                            ),
+                            9 => (
+                                "Messenger · Ẩn trạng thái đang gõ",
+                                "Chặn gửi tín hiệu đang gõ (chuột phải tab Messenger để bật Ẩn avatar / Che mờ).",
+                            ),
+                            10 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
                             _ => ("Ngôn ngữ mặc định cho ứng dụng & WebView2", lang_desc),
                         };
 
-                        let right_reserve = if i >= 8 { 134.0 } else { 70.0 };
+                        let right_reserve = if i >= 10 { 134.0 } else { 70.0 };
                         let text_right = rr.right - right_reserve;
                         if let Some(ref fmt) = self.fmt_title {
                             draw_d2d_txt(
@@ -631,7 +639,7 @@ impl SettingsD2dState {
                             );
                         }
 
-                        if i < 8 {
+                        if i < 10 {
                             // Right pill toggle switch (44 x 24)
                             let on = self.values[i];
                             let sw_w = 44.0;
@@ -675,8 +683,8 @@ impl SettingsD2dState {
                                 br,
                             );
                         } else {
-                            // Row 8 (YouTube Codec) & Row 9 (Default Language): clickable badge pill on the right
-                            let (pill_label, is_default) = if i == 8 {
+                            // Row 10 (YouTube Codec) & Row 11 (Default Language): clickable badge pill on the right
+                            let (pill_label, is_default) = if i == 10 {
                                 (codec_label, codec_mode == "Auto")
                             } else {
                                 (lang_label, lang_mode == "vi-VN")
@@ -1046,6 +1054,8 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
                 cfg.web_adblock_enabled,
                 cfg.web_sponsorblock_enabled,
                 cfg.web_optimize_media,
+                cfg.messenger_desktop_layout,
+                cfg.messenger_block_typing,
             ],
             yt_codec_idx,
             app_lang_idx,
@@ -1059,7 +1069,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             tracking_mouse: false,
             done: false,
             accepted: false,
-            row_rects: [RECT::default(); 10],
+            row_rects: [RECT::default(); 12],
             section_y: 0,
             note_y: 0,
             scroll_y: 0,
@@ -1132,6 +1142,8 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             cfg.web_adblock_enabled = vals[5];
             cfg.web_sponsorblock_enabled = vals[6];
             cfg.web_optimize_media = vals[7];
+            cfg.messenger_desktop_layout = vals[8];
+            cfg.messenger_block_typing = vals[9];
             cfg.yt_codec_mode = YT_CODEC_MODES[codec_idx % YT_CODEC_MODES.len()].to_string();
             cfg.app_language = APP_LANG_MODES[lang_idx % APP_LANG_MODES.len()].to_string();
             (true, filters_updated)
@@ -1209,7 +1221,7 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let prev = (st.hover_row, st.hover_btn);
                 let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
                 st.hover_row = if in_vp {
-                    (0..10).find(|&i| pt_in_rect(st.row_rects[i], x, y))
+                    (0..12).find(|&i| pt_in_rect(st.row_rects[i], x, y))
                 } else {
                     None
                 };
@@ -1262,17 +1274,17 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let y = ((py as f32) / scale).round() as i32;
                 let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
                 if in_vp {
-                    if let Some(i) = (0..8).find(|&i| pt_in_rect(st.row_rects[i], x, y)) {
+                    if let Some(i) = (0..10).find(|&i| pt_in_rect(st.row_rects[i], x, y)) {
                         st.values[i] = !st.values[i];
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    if pt_in_rect(st.row_rects[8], x, y) {
+                    if pt_in_rect(st.row_rects[10], x, y) {
                         st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    if pt_in_rect(st.row_rects[9], x, y) {
+                    if pt_in_rect(st.row_rects[11], x, y) {
                         st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
@@ -1316,8 +1328,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let reverse = vk == VK_UP.0
                     || (vk == VK_TAB.0 && (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
                 let next = match st.focused_row {
-                    None => if reverse { 9 } else { 0 },
-                    Some(cur) => if reverse { (cur + 9) % 10 } else { (cur + 1) % 10 },
+                    None => if reverse { 11 } else { 0 },
+                    Some(cur) => if reverse { (cur + 11) % 12 } else { (cur + 1) % 12 },
                 };
                 st.focused_row = Some(next);
                 // Auto-scroll focused row into viewport cleanly when screen is compact
@@ -1334,11 +1346,11 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
             } else if vk == VK_SPACE.0 {
                 let mut st = cell.borrow_mut();
                 if let Some(i) = st.focused_row {
-                    if i < 8 {
+                    if i < 10 {
                         st.values[i] = !st.values[i];
-                    } else if i == 8 {
+                    } else if i == 10 {
                         st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
-                    } else if i == 9 {
+                    } else if i == 11 {
                         st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
                     }
                     let _ = InvalidateRect(hwnd, None, false);
