@@ -69,6 +69,10 @@ const BUILTIN_CORE_RULES: &str = r#"
 ||facebook.com/tr/
 ||facebook.com/ajax/bz
 ||graph.instagram.com/logging_client_events
+||instagram.com/logging/
+||instagram.com/ajax/bz
+||instagram.com/api/v1/loom/
+||instagram.com/api/v1/ads/
 ||ads.tiktok.com^
 ||analytics.tiktok.com^
 ||admicro.vn^
@@ -1312,7 +1316,8 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
     {
         return true;
     }
-    // Never network-block Messenger / FB GraphQL core requests
+    // Never network-block Messenger / FB / Instagram / Threads core GraphQL & interactive APIs,
+    // while still permitting Loom telemetry traces & Web Ads API pruning on Instagram!
     if (req_host.ends_with("facebook.com")
         || req_host.ends_with("messenger.com")
         || req_host.ends_with("instagram.com")
@@ -1320,7 +1325,9 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         || req_host.ends_with("threads.com"))
         && (url_lower.contains("/api/graphql")
             || url_lower.contains("/graphql/query")
-            || url_lower.contains("/api/v1/"))
+            || (url_lower.contains("/api/v1/")
+                && !url_lower.contains("/api/v1/loom/")
+                && !url_lower.contains("/api/v1/ads/")))
     {
         return true;
     }

@@ -130,6 +130,10 @@ const FAST_TARGETED_AD_PATTERNS: &[&str] = &[
     "*://*.facebook.com/ajax/bz*",
     "*://*.instagram.com/logging*",
     "*://graph.instagram.com/logging*",
+    "*://*.instagram.com/ajax/bz*",
+    "*://*.instagram.com/api/v1/loom/*",
+    "*://*.instagram.com/api/v1/ads/*",
+    "*://connect.facebook.net/*/fbevents.js*",
 ];
 
 const FULL_ABP_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
@@ -3307,14 +3311,34 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
   var host = (location.hostname || '').toLowerCase();
   var path = location.pathname || '';
   var isYT = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  var isIG = host === 'instagram.com' || host.endsWith('.instagram.com');
   var isMeta = host === 'facebook.com' || host.endsWith('.facebook.com')
-            || host === 'instagram.com' || host.endsWith('.instagram.com')
+            || isIG
             || host === 'threads.net' || host.endsWith('.threads.net')
             || host === 'threads.com' || host.endsWith('.threads.com');
   // Never run YouTube DOM observers / SponsorBlock inside /live_chat iframes!
   if (isYT && path.indexOf('/live_chat') === 0) return;
   var isTop = (window === window.top);
   var isYtEmbed = isYT && path.indexOf('/embed/') === 0;
+
+  // Drop Instagram telemetry/logging beacons BEFORE network serialization (saves CPU/bandwidth, 0 impact on Feed/Reels/DM!)
+  if (isIG && navigator && typeof navigator.sendBeacon === 'function') {{
+    try {{
+      var origBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function(url, data) {{
+        if (window.__RH_OPT && window.__RH_OPT.adblock) {{
+          var u = String(url || '').toLowerCase();
+          if (u.indexOf('/logging/falco') !== -1
+              || u.indexOf('logging_client_events') !== -1
+              || u.indexOf('/ajax/bz') !== -1
+              || u.indexOf('/api/v1/loom/') !== -1) {{
+            return true;
+          }}
+        }}
+        return origBeacon(url, data);
+      }};
+    }} catch(e) {{}}
+  }}
 
   var _rhLastHitTs = 0;
   function reportAdHit(detail) {{
@@ -3355,8 +3379,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     }} catch(e) {{}}
   }}
 
-  // 1. YouTube Video Codec Controller (runs synchronously before player boot on top-level & /embed/ players)
-  if (isYT && (isTop || isYtEmbed)) {{
+  // 1. Video Codec Controller (YouTube + Instagram Reels: zero-op in "Auto"; avoids AV1/VP9 software decode CPU spikes when enabled!)
+  if ((isYT && (isTop || isYtEmbed)) || (isIG && isTop)) {{
     function isBlockedCodec(typeStr, fps) {{
       var m = (window.__RH_OPT && window.__RH_OPT.codec) || 'Auto';
       if (m === 'Auto') return false;
@@ -3478,6 +3502,15 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     }}
     if (isMeta && opt.adblock) {{
       rules.push('.__rh_meta_ad_hidden {{ display: none !important; }}');
+    }}
+    if (isIG && opt.optMedia) {{
+      // Isolate per-post layout/style recalc, thin scrollbars, and freeze idle CSS shimmer/ring animations while tab is hidden (0% background GPU!)
+      rules.push('article {{ contain: layout style; }}');
+      rules.push('html {{ scrollbar-width: thin; }}');
+      rules.push('html.__rh_ig_hidden *, html.__rh_ig_hidden *::before, html.__rh_ig_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      if (document.documentElement) document.documentElement.classList.toggle('__rh_ig_hidden', Boolean(document.hidden));
+    }} else if (isIG && document.documentElement) {{
+      document.documentElement.classList.remove('__rh_ig_hidden');
     }}
     if (rules.length) {{
       if (!st) {{
@@ -3925,38 +3958,92 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
 
       var observedVids = new WeakSet();
       var AD_LINK_SEL = 'a[href*="/ads/about"], a[aria-label="Được tài trợ"], a[aria-label="Sponsored"], span[aria-label="Được tài trợ"], span[aria-label="Sponsored"]';
+      function hideMetaSponsoredCard(card, detail) {{
+        if (!card || card.classList.contains('__rh_meta_ad_hidden')) return;
+        // Pause any video inside the sponsored card immediately so hidden ad videos stop decoding!
+        try {{
+          var av = card.querySelectorAll('video');
+          for (var k = 0; k < av.length; k++) {{
+            if (av[k] && !av[k].paused && !av[k].srcObject) av[k].pause();
+          }}
+        }} catch(e) {{}}
+        card.classList.add('__rh_meta_ad_hidden');
+        reportAdHit(detail);
+      }}
+      function optimizeIgVideo(v) {{
+        if (!v || v.srcObject) return;
+        if (v.paused && v.preload !== 'metadata' && v.preload !== 'none') {{
+          try {{ v.preload = 'metadata'; }} catch(e) {{}}
+        }}
+      }}
+      function optimizeIgImg(img) {{
+        if (!img || img.tagName !== 'IMG') return;
+        if (img.decoding !== 'async') {{
+          try {{ img.decoding = 'async'; }} catch(e) {{}}
+        }}
+        if (!img.complete && !img.getAttribute('loading')) {{
+          if ((img.width === 0 || img.width > 56) && img.closest && img.closest('article, main') && !img.closest('header, nav')) {{
+            try {{ img.loading = 'lazy'; }} catch(e) {{}}
+          }}
+        }}
+      }}
+      function checkIgSponsoredArticle(art) {{
+        if (!art || art.classList.contains('__rh_meta_ad_hidden')) return;
+        var hdr = art.querySelector('header') || art.firstElementChild;
+        if (!hdr || !hdr.querySelectorAll) return;
+        var spans = hdr.querySelectorAll('span');
+        var lim = Math.min(spans.length, 16);
+        for (var i = 0; i < lim; i++) {{
+          var sp = spans[i];
+          if (!sp || sp.childElementCount !== 0) continue;
+          if (sp.closest && sp.closest('a[href^="/"]')) continue;
+          var txt = (sp.textContent || '').trim();
+          if (txt === 'Sponsored' || txt === 'Được tài trợ') {{
+            hideMetaSponsoredCard(art, host + ':sponsored-card');
+            return;
+          }}
+        }}
+      }}
       function scanMetaNode(root) {{
         if (!root || !root.querySelectorAll) return;
         var o = window.__RH_OPT;
         if (!o) return;
         if (io && o.optMedia) {{
-          if (root.tagName === 'VIDEO' && !observedVids.has(root)) {{
-            observedVids.add(root);
-            io.observe(root);
+          if (root.tagName === 'VIDEO') {{
+            if (isIG) optimizeIgVideo(root);
+            if (!observedVids.has(root)) {{
+              observedVids.add(root);
+              io.observe(root);
+            }}
           }}
           var vids = root.querySelectorAll('video');
           for (var i = 0; i < vids.length; i++) {{
+            if (isIG) optimizeIgVideo(vids[i]);
             if (!observedVids.has(vids[i])) {{
               observedVids.add(vids[i]);
               io.observe(vids[i]);
             }}
           }}
         }}
+        if (isIG && o.optMedia) {{
+          if (root.tagName === 'IMG') optimizeIgImg(root);
+          var imgs = root.querySelectorAll('img');
+          for (var im = 0; im < imgs.length; im++) optimizeIgImg(imgs[im]);
+        }}
         if (o.adblock) {{
           if (root.matches && root.matches(AD_LINK_SEL)) {{
             var selfCard = root.closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
-            if (selfCard && !selfCard.classList.contains('__rh_meta_ad_hidden')) {{
-              selfCard.classList.add('__rh_meta_ad_hidden');
-              reportAdHit(host + ':sponsored-card');
-            }}
+            hideMetaSponsoredCard(selfCard, host + ':sponsored-card');
           }}
           var adLinks = root.querySelectorAll(AD_LINK_SEL);
           for (var j = 0; j < adLinks.length; j++) {{
             var card = adLinks[j].closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
-            if (card && !card.classList.contains('__rh_meta_ad_hidden')) {{
-              card.classList.add('__rh_meta_ad_hidden');
-              reportAdHit(host + ':sponsored-card');
-            }}
+            hideMetaSponsoredCard(card, host + ':sponsored-card');
+          }}
+          if (isIG) {{
+            if (root.tagName === 'ARTICLE') checkIgSponsoredArticle(root);
+            var arts = root.querySelectorAll('article');
+            for (var a = 0; a < arts.length; a++) checkIgSponsoredArticle(arts[a]);
           }}
         }}
       }}
@@ -3969,8 +4056,16 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       window.__rhMetaRefresh = scanMeta;
       scanMeta();
       document.addEventListener('visibilitychange', function() {{
+        if (isIG && document.documentElement) {{
+          var freeze = Boolean(document.hidden && window.__RH_OPT && window.__RH_OPT.optMedia);
+          document.documentElement.classList.toggle('__rh_ig_hidden', freeze);
+        }}
         if (!document.hidden) scanMeta();
       }});
+      // Auto-request same-site Web Notification permission on Instagram so DM alerts work out-of-the-box on fresh profiles
+      if (isIG && typeof window.Notification === 'function' && window.Notification.permission === 'default' && typeof window.Notification.requestPermission === 'function') {{
+        try {{ window.Notification.requestPermission(); }} catch(e) {{}}
+      }}
       var metaTimer = 0;
       var pendingRoots = new Set();
       var metaObs = new MutationObserver(function(mutations) {{

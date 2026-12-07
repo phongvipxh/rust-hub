@@ -129,11 +129,13 @@ pub struct CatalogCardVisual {
 #[derive(Default, Clone)]
 pub struct HubLayoutRects {
     pub home_rect: RECT,
+    pub nav_back_rect: RECT,
+    pub nav_reload_rect: RECT,
     pub new_tab_rect: RECT,
     pub tab_rects: Vec<RECT>,
     pub tab_close_rects: Vec<RECT>,
     pub tab_audio_rects: Vec<RECT>,
-    /// 0=detach/back, 1=reattach/reload, 2=settings, 3=min, 4=max, 5=close
+    /// 0=detach (native), 1=reattach (native), 2=settings, 3=min, 4=max, 5=close
     pub right_btn_rects: [RECT; 6],
     /// AdBlock Shield + live blocked counter pill (visible when active tab is a WebView2 tab)
     pub adblock_btn_rect: RECT,
@@ -167,6 +169,8 @@ pub struct HubRenderState<'a> {
     pub tab_scroll_follow_active: bool,
     pub tabs: &'a [TabVisualItem],
     pub hover_home: bool,
+    pub hover_nav_back: bool,
+    pub hover_nav_reload: bool,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -693,7 +697,7 @@ impl Renderer {
         let w = state.width.max(300);
         let bar_h = D2dTheme::TAB_BAR_H;
 
-        // Right caption + utility buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
+        // Right caption + utility buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
         let mut rx = w;
         let cap_w = 44;
         lo.right_btn_rects[5] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Close
@@ -706,12 +710,9 @@ impl Renderer {
         let uw = 30;
         let uy = (bar_h - 26) / 2;
         lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Settings
-        rx -= uw + 2;
-        lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Reattach / Reload
-        rx -= uw + 2;
-        lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // Detach / Back
         rx -= uw + 4;
 
+        let has_active_tab = state.active_tab_idx.is_some();
         let active_is_web = state
             .active_tab_idx
             .and_then(|i| state.tabs.get(i))
@@ -721,13 +722,22 @@ impl Renderer {
             let ab_w = 54;
             lo.adblock_btn_rect = mk_rect(rx - ab_w, uy, ab_w, 26);
             rx -= ab_w + 6;
+        } else if has_active_tab {
+            // Native docked tab utility buttons stay cleanly on the right (Detach / Reattach)
+            lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Reattach
+            rx -= uw + 2;
+            lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // Detach
+            rx -= uw + 6;
         } else {
-            rx -= 4;
+            rx -= 2;
         }
 
-        // Left Home button
+        // Left browser-style chrome controls: [Home] [Back] [Reload] | [Tabs...] [+]
         lo.home_rect = mk_rect(8, 5, 32, 28);
-        let mut x = lo.home_rect.right + 6;
+        let nav_w = 28;
+        lo.nav_back_rect = mk_rect(lo.home_rect.right + 4, uy, nav_w, 26);
+        lo.nav_reload_rect = mk_rect(lo.nav_back_rect.right + 2, uy, nav_w, 26);
+        let mut x = lo.nav_reload_rect.right + 10;
         let new_btn_w = 28;
         let max_tab_right = (rx - new_btn_w - 8).max(x);
         let avail = (max_tab_right - x).max(0);
@@ -777,7 +787,7 @@ impl Renderer {
                 x += tw + 2;
             }
         }
-        lo.new_tab_rect = mk_rect((x + 2).min(rx - new_btn_w - 4).max(lo.home_rect.right + 4), 6, new_btn_w, 26);
+        lo.new_tab_rect = mk_rect((x + 2).min(rx - new_btn_w - 4).max(lo.nav_reload_rect.right + 6), 6, new_btn_w, 26);
 
         // If active tab has no overlay (embedded app is showing), canvas layout doesn't need cards
         if state.active_tab_idx.is_some() {
@@ -977,10 +987,41 @@ impl Renderer {
             home_active || state.hover_home,
         );
 
+        // Left browser-style navigation buttons: Back (Alt+←) & Reload (Ctrl+R) right next to Home
+        let active_is_web = state
+            .active_tab_idx
+            .and_then(|i| state.tabs.get(i))
+            .map(|t| t.is_web)
+            .unwrap_or(false);
+        for (idx, r, hovered) in [
+            (0usize, lo.nav_back_rect, state.hover_nav_back),
+            (1usize, lo.nav_reload_rect, state.hover_nav_reload),
+        ] {
+            if hovered && active_is_web {
+                self.fill_rrect(r2f(r), 5.0, D2dTheme::BG_SURFACE_HOVER);
+            }
+            let col = if !active_is_web {
+                D2dTheme::rgb(64, 64, 72)
+            } else if hovered {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let bg_col = if hovered && active_is_web {
+                D2dTheme::BG_SURFACE_HOVER
+            } else {
+                D2dTheme::BG_CHROME
+            };
+            self.draw_right_btn_glyph(idx, r, col, bg_col, false, true);
+        }
+        // Hairline separator between browser nav controls and the tab strip
+        let sep_x = lo.nav_reload_rect.right as f32 + 4.5;
+        self.draw_line(sep_x, 10.0, sep_x, bar_h - 10.0, D2dTheme::BORDER_HAIRLINE, 1.0);
+
         // Subtle overflow indicators when more tabs exist left/right (mouse-wheel over tab bar scrolls smoothly)
         if lo.tab_start_idx > 0 {
             self.fill_rrect(
-                frect(lo.home_rect.right as f32 + 1.5, 11.0, lo.home_rect.right as f32 + 4.0, (D2dTheme::TAB_BAR_H - 9) as f32),
+                frect(lo.nav_reload_rect.right as f32 + 6.5, 11.0, lo.nav_reload_rect.right as f32 + 9.0, (D2dTheme::TAB_BAR_H - 9) as f32),
                 1.2,
                 D2dTheme::PRIMARY_BG,
             );
@@ -1173,13 +1214,8 @@ impl Renderer {
             self.draw_line(cx, cy - 4.5, cx, cy + 4.5, c, 1.4);
         }
 
-        // Right utility & window control buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
+        // Right utility & window control buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
         let has_active_tab = state.active_tab_idx.is_some();
-        let active_is_web = state
-            .active_tab_idx
-            .and_then(|i| state.tabs.get(i))
-            .map(|t| t.is_web)
-            .unwrap_or(false);
 
         // AdBlock Shield + live blocked counter pill (WebView2 tabs)
         if active_is_web && lo.adblock_btn_rect.right > lo.adblock_btn_rect.left {
@@ -1236,8 +1272,11 @@ impl Renderer {
         }
         for idx in 0..6 {
             let r = lo.right_btn_rects[idx];
+            if r.right <= r.left {
+                continue;
+            }
             let hovered = state.hover_right_btn == Some(idx);
-            let enabled = idx >= 2 || has_active_tab;
+            let enabled = idx >= 2 || (has_active_tab && !active_is_web);
             if hovered && enabled {
                 if idx == 5 {
                     self.fill_rect(r2f(r), D2dTheme::CLOSE_HOVER);

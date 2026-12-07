@@ -202,6 +202,9 @@ pub struct HubConfig {
     /// One-time migration marker replacing legacy standalone `fMess` with built-in Shared WebView2 `Messenger`.
     #[serde(default)]
     pub migrated_fmess_to_shared: bool,
+    /// One-time migration marker adding built-in optimized Shared WebView2 `Instagram` to My Apps.
+    #[serde(default)]
+    pub migrated_default_instagram: bool,
     /// Set when `config.json` existed on disk but transiently failed to read (e.g. AV lock);
     /// blocks passive saves (`save_window_placement`) from wiping the user's real config!
     #[serde(skip)]
@@ -255,6 +258,7 @@ impl Default for HubConfig {
             window_maximized: false,
             apps: Vec::new(),
             migrated_fmess_to_shared: false,
+            migrated_default_instagram: false,
             preserve_disk_on_passive_save: false,
         }
     }
@@ -644,7 +648,42 @@ impl HubConfig {
                 }
             }
         }
+        if !cfg.migrated_default_instagram {
+            cfg.migrated_default_instagram = true;
+            changed = true;
+            let has_ig = cfg.apps.iter().any(|a| {
+                a.id.eq_ignore_ascii_case("web-instagram")
+                    || crate::adblock::host_matches_domain(
+                        &crate::favicon::host_from_url(&a.web_url),
+                        "instagram.com",
+                    )
+            });
+            if !has_ig {
+                cfg.apps.push(Self::default_instagram_entry());
+            }
+        }
         changed
+    }
+
+    pub fn default_instagram_entry() -> HubAppEntry {
+        HubAppEntry {
+            id: "web-instagram".into(),
+            name: "Instagram".into(),
+            subtitle: "Instagram · WebView2 gộp · tối ưu RAM, Reels & chặn telemetry".into(),
+            executable_path: String::new(),
+            web_url: "https://www.instagram.com".into(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Social".into(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 2,
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        }
     }
 
     pub fn default_messenger_entry() -> HubAppEntry {
@@ -760,7 +799,9 @@ impl HubConfig {
             environment: Vec::new(),
         });
         cfg.apps.push(Self::default_messenger_entry());
+        cfg.apps.push(Self::default_instagram_entry());
         cfg.migrated_fmess_to_shared = true;
+        cfg.migrated_default_instagram = true;
         cfg
     }
 }
@@ -862,6 +903,7 @@ mod tests {
     #[test]
     fn migrates_legacy_fmess_to_shared_messenger_in_place() {
         let mut cfg = HubConfig::default();
+        cfg.migrated_default_instagram = true;
         cfg.apps.push(super::HubAppEntry {
             id: "ytm-rs".into(),
             name: "YT Music".into(),
@@ -890,5 +932,23 @@ mod tests {
         assert_eq!(cfg.apps[2].id, "web-facebook");
         // Second call is idempotent -> never resurrects removed apps
         assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
+    }
+
+    #[test]
+    fn adds_default_instagram_once_and_respects_removal() {
+        let mut cfg = HubConfig::default();
+        cfg.migrated_fmess_to_shared = true;
+        assert!(HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.migrated_default_instagram);
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].id, "web-instagram");
+        assert_eq!(cfg.apps[0].web_url, "https://www.instagram.com");
+        assert_eq!(cfg.apps[0].sleep_policy, "WhenSilent");
+        assert_eq!(cfg.apps[0].sleep_after_minutes, 2);
+
+        // Removing Instagram afterwards must stay removed (one-time migration!)
+        cfg.apps.clear();
+        assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.apps.is_empty());
     }
 }

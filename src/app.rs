@@ -299,6 +299,8 @@ pub struct HubApp {
     // Hover & drag UI state
     pub tracking_mouse: bool,
     pub hover_home: bool,
+    pub hover_nav_back: bool,
+    pub hover_nav_reload: bool,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -495,6 +497,8 @@ impl HubApp {
                 busy_status: HashMap::new(),
                 tracking_mouse: false,
                 hover_home: false,
+                hover_nav_back: false,
+                hover_nav_reload: false,
                 hover_new_tab: false,
                 hover_tab: None,
                 hover_tab_close: None,
@@ -1175,6 +1179,8 @@ impl HubApp {
             tab_scroll_follow_active: self.tab_scroll_follow_active,
             tabs: &tab_vis,
             hover_home: self.hover_home,
+            hover_nav_back: self.hover_nav_back,
+            hover_nav_reload: self.hover_nav_reload,
             hover_new_tab: self.hover_new_tab,
             hover_tab: self.hover_tab,
             hover_tab_close: self.hover_tab_close,
@@ -1505,6 +1511,8 @@ impl HubApp {
         }
         let lo = &self.layout;
         if pt_in_rect(lo.home_rect, x, y)
+            || pt_in_rect(lo.nav_back_rect, x, y)
+            || pt_in_rect(lo.nav_reload_rect, x, y)
             || pt_in_rect(lo.new_tab_rect, x, y)
             || pt_in_rect(lo.adblock_btn_rect, x, y)
         {
@@ -2742,6 +2750,8 @@ impl HubApp {
         #[derive(PartialEq)]
         struct HoverSnap {
             home: bool,
+            nav_back: bool,
+            nav_reload: bool,
             new_tab: bool,
             tab: Option<usize>,
             tab_close: Option<usize>,
@@ -2760,6 +2770,8 @@ impl HubApp {
         }
         let snap = |s: &Self| HoverSnap {
             home: s.hover_home,
+            nav_back: s.hover_nav_back,
+            nav_reload: s.hover_nav_reload,
             new_tab: s.hover_new_tab,
             tab: s.hover_tab,
             tab_close: s.hover_tab_close,
@@ -2779,6 +2791,8 @@ impl HubApp {
         let prev = snap(self);
 
         self.hover_home = pt_in_rect(lo.home_rect, x, y);
+        self.hover_nav_back = false;
+        self.hover_nav_reload = false;
         self.hover_new_tab = pt_in_rect(lo.new_tab_rect, x, y);
         self.hover_tab = None;
         self.hover_tab_close = None;
@@ -2833,6 +2847,13 @@ impl HubApp {
             .and_then(|i| self.tabs.get(i))
             .map(|t| t.is_web())
             .unwrap_or(false);
+        if active_is_web && pt_in_rect(lo.nav_back_rect, x, y) {
+            self.hover_nav_back = true;
+            tip = Some("Quay lại trang trước (Alt+←)".into());
+        } else if active_is_web && pt_in_rect(lo.nav_reload_rect, x, y) {
+            self.hover_nav_reload = true;
+            tip = Some("Tải lại trang (Ctrl+R)".into());
+        }
         if active_is_web && pt_in_rect(lo.adblock_btn_rect, x, y) {
             self.hover_adblock_btn = true;
             if let Some(ti) = self.active_tab {
@@ -2851,22 +2872,10 @@ impl HubApp {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 self.hover_right_btn = Some(i);
                 tip = match i {
-                    0 if has_active_tab => Some(
-                        if active_is_web {
-                            "Quay lại trang trước (Alt+←)"
-                        } else {
-                            "Tách thành cửa sổ riêng (Ctrl+Shift+D)"
-                        }
-                        .into(),
-                    ),
-                    1 if has_active_tab => Some(
-                        if active_is_web {
-                            "Tải lại trang (Ctrl+R)"
-                        } else {
-                            "Gắn lại cửa sổ"
-                        }
-                        .into(),
-                    ),
+                    0 if has_active_tab && !active_is_web => {
+                        Some("Tách thành cửa sổ riêng (Ctrl+Shift+D)".into())
+                    }
+                    1 if has_active_tab && !active_is_web => Some("Gắn lại cửa sổ".into()),
                     2 => Some("Cài đặt RustHub".into()),
                     _ => None,
                 };
@@ -2986,6 +2995,24 @@ impl HubApp {
             self.select_tab(None);
             return;
         }
+        if pt_in_rect(lo.nav_back_rect, x, y) {
+            if let Some(ti) = self.active_tab {
+                if ti < self.tabs.len() && self.tabs[ti].is_web() {
+                    if let Some(ref s) = self.tabs[ti].web_slot {
+                        WebTabSlot::go_back_rc(s);
+                    }
+                }
+            }
+            return;
+        }
+        if pt_in_rect(lo.nav_reload_rect, x, y) {
+            if let Some(ti) = self.active_tab {
+                if ti < self.tabs.len() && self.tabs[ti].is_web() {
+                    self.reload_web_tab(ti);
+                }
+            }
+            return;
+        }
         if pt_in_rect(lo.new_tab_rect, x, y) {
             self.select_tab(None);
             return;
@@ -3002,17 +3029,13 @@ impl HubApp {
             }
         }
 
-        // Right utility & caption buttons (0=Detach/Back, 1=Reattach/Reload, 2=Settings, 3=Min, 4=Max, 5=Close)
+        // Right utility & caption buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
         for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
                 match i {
                     0 => {
                         if let Some(ti) = self.active_tab {
-                            if self.tabs[ti].is_web() {
-                                if let Some(ref s) = self.tabs[ti].web_slot {
-                                    WebTabSlot::go_back_rc(s);
-                                }
-                            } else {
+                            if ti < self.tabs.len() && !self.tabs[ti].is_web() {
                                 self.tabs[ti].detach(true);
                                 self.sync_unread_tray_and_flash(false);
                                 self.invalidate();
@@ -3021,17 +3044,13 @@ impl HubApp {
                     }
                     1 => {
                         if let Some(ti) = self.active_tab {
-                            if ti < self.tabs.len() {
-                                if self.tabs[ti].is_web() {
-                                    self.reload_web_tab(ti);
-                                } else {
-                                    let cc = self.content_client_rect();
-                                    let cs = self.content_screen_rect();
-                                    let vis = self.is_hub_visible_and_unminimized();
-                                    let share = self.config.share_child_webview2_data;
-                                    self.tabs[ti].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
-                                    self.invalidate();
-                                }
+                            if ti < self.tabs.len() && !self.tabs[ti].is_web() {
+                                let cc = self.content_client_rect();
+                                let cs = self.content_screen_rect();
+                                let vis = self.is_hub_visible_and_unminimized();
+                                let share = self.config.share_child_webview2_data;
+                                self.tabs[ti].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
+                                self.invalidate();
                             }
                         }
                     }
@@ -4329,6 +4348,8 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.tracking_mouse = false;
                 app.hover_home = false;
+                app.hover_nav_back = false;
+                app.hover_nav_reload = false;
                 app.hover_new_tab = false;
                 app.hover_tab = None;
                 app.hover_tab_close = None;

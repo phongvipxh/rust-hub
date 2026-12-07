@@ -113,7 +113,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
         CatalogAppItem {
             id: "web-instagram".into(),
             name: "Instagram".into(),
-            description: "Xem ảnh, Reels & nhắn tin Instagram trong nhân WebView2 gộp nhẹ nhất, tự ngủ sau 2 phút.".into(),
+            description: "Instagram trong WebView2 gộp tối ưu RAM/tốc độ: chặn telemetry & bài tài trợ, giải mã ảnh async, tự ngắt video/animation nền và ngủ thông minh sau 2 phút.".into(),
             category: "Social".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),
