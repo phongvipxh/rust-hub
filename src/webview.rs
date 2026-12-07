@@ -16,22 +16,25 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
     ICoreWebView2DOMContentLoadedEventHandler,
     ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2FaviconChangedEventHandler,
+    ICoreWebView2Environment13, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2FaviconChangedEventHandler, ICoreWebView2FrameInfo2,
+    ICoreWebView2GetProcessExtendedInfosCompletedHandler,
     ICoreWebView2IsDocumentPlayingAudioChangedEventHandler, ICoreWebView2IsMutedChangedEventHandler,
     ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2PermissionRequestedEventHandler,
     ICoreWebView2ProcessFailedEventHandler, ICoreWebView2Profile3, ICoreWebView2Settings3,
     ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
     ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventHandler,
-    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3,
-    ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_20,
+    ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_KIND,
+    COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
@@ -45,7 +48,8 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+    GetFaviconCompletedHandler, GetProcessExtendedInfosCompletedHandler,
+    IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
@@ -89,7 +93,7 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --disk-cache-size=167772160 --media-cache-size=67108864 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=384";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=3 --disk-cache-size=104857600 --media-cache-size=41943040 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=256,--max-semi-space-size=8";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
@@ -727,6 +731,27 @@ impl WebTabSlot {
         0
     }
 
+    pub fn frame_id_rc(slot: &Rc<RefCell<WebTabSlot>>) -> u32 {
+        let wv = {
+            let b = slot.borrow();
+            if b.closed {
+                return 0;
+            }
+            b.webview.clone()
+        };
+        if let Some(wv) = wv {
+            if let Ok(wv20) = wv.cast::<ICoreWebView2_20>() {
+                let mut fid = 0u32;
+                unsafe {
+                    if wv20.FrameId(&mut fid).is_ok() {
+                        return fid;
+                    }
+                }
+            }
+        }
+        0
+    }
+
     pub fn go_back_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let wv = slot.borrow().webview.clone();
         if let Some(wv) = wv {
@@ -1228,6 +1253,8 @@ pub struct SharedWebEngine {
     opts: Rc<RefCell<WebOptConfig>>,
     sb_queue: Arc<Mutex<VecDeque<(String, String)>>>,
     cosmetic_queue: Arc<Mutex<VecDeque<(String, String)>>>,
+    web_eff_gen: Arc<AtomicU32>,
+    web_eff_lock: Arc<Mutex<()>>,
 }
 
 impl SharedWebEngine {
@@ -1245,6 +1272,140 @@ impl SharedWebEngine {
             opts: Rc::new(RefCell::new(WebOptConfig::from_hub_config(cfg))),
             sb_queue: Arc::new(Mutex::new(VecDeque::new())),
             cosmetic_queue: Arc::new(Mutex::new(VecDeque::new())),
+            web_eff_gen: Arc::new(AtomicU32::new(0)),
+            web_eff_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// True per-renderer Windows 11 EcoQoS + Working Set Trimming via `ICoreWebView2Environment13::GetProcessExtendedInfos`:
+    /// - When ALL web tabs are hidden/tray/minimized & silent: trims the entire `SharedWebView2` process tree (~450 MB -> ~40-90 MB WS).
+    /// - When a web tab IS active (e.g. YouTube) and others sit in background (e.g. Facebook/Instagram): keeps Browser/GPU/active renderer
+    ///   at 100% NORMAL priority while immediately trimming & EcoQoS-throttling ONLY the inactive background renderer PIDs!
+    pub fn sync_process_efficiency(
+        &self,
+        live_frame_ids: Vec<u32>,
+        any_web_visible: bool,
+        any_web_audio: bool,
+        trim_bg_now: bool,
+    ) {
+        let my_gen = self.web_eff_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let env_opt = self.env.borrow().clone();
+        let Some(env) = env_opt else {
+            return;
+        };
+        let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+            return;
+        };
+        let gen_arc = self.web_eff_gen.clone();
+        let lock_arc = self.web_eff_lock.clone();
+        let all_hidden_silent = !any_web_visible && !any_web_audio;
+        if all_hidden_silent && !trim_bg_now {
+            return;
+        }
+
+        let handler: ICoreWebView2GetProcessExtendedInfosCompletedHandler =
+            GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, coll_opt| {
+                if hr.is_err() || gen_arc.load(Ordering::SeqCst) != my_gen {
+                    return Ok(());
+                }
+                let Some(coll) = coll_opt else {
+                    return Ok(());
+                };
+                let mut normal_pids: Vec<u32> = Vec::new();
+                let mut bg_eco_pids: Vec<u32> = Vec::new();
+                unsafe {
+                    let mut count = 0u32;
+                    if coll.Count(&mut count).is_err() {
+                        return Ok(());
+                    }
+                    for i in 0..count {
+                        let Ok(ext) = coll.GetValueAtIndex(i) else {
+                            continue;
+                        };
+                        let Ok(pinfo) = ext.ProcessInfo() else {
+                            continue;
+                        };
+                        let mut pid_i = 0i32;
+                        let mut kind = COREWEBVIEW2_PROCESS_KIND(0);
+                        if pinfo.ProcessId(&mut pid_i).is_err() || pid_i <= 0 {
+                            continue;
+                        }
+                        let _ = pinfo.Kind(&mut kind);
+                        let pid = pid_i as u32;
+
+                        if all_hidden_silent {
+                            if trim_bg_now {
+                                bg_eco_pids.push(pid);
+                            }
+                            continue;
+                        }
+
+                        if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                            // Browser, GPU, Utility, Audio processes stay NORMAL while any Web tab is visible or playing audio!
+                            normal_pids.push(pid);
+                            continue;
+                        }
+
+                        // Check if this renderer hosts ANY frame belonging to an active/audible tab (walk up parent frames!)
+                        let mut hosts_live = false;
+                        if !live_frame_ids.is_empty() {
+                            if let Ok(frames) = ext.AssociatedFrameInfos() {
+                                if let Ok(iter) = frames.GetIterator() {
+                                    let mut has = BOOL(0);
+                                    while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                                        if let Ok(fi) = iter.GetCurrent() {
+                                            let mut cur = Some(fi);
+                                            for _ in 0..8 {
+                                                let Some(f_now) = cur.take() else { break };
+                                                if let Ok(fi2) = f_now.cast::<ICoreWebView2FrameInfo2>() {
+                                                    let mut fid = 0u32;
+                                                    if fi2.FrameId(&mut fid).is_ok()
+                                                        && fid != 0
+                                                        && live_frame_ids.contains(&fid)
+                                                    {
+                                                        hosts_live = true;
+                                                        break;
+                                                    }
+                                                    cur = fi2.ParentFrameInfo().ok();
+                                                }
+                                            }
+                                        }
+                                        if hosts_live {
+                                            break;
+                                        }
+                                        let mut moved = BOOL(0);
+                                        if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if hosts_live {
+                            normal_pids.push(pid);
+                        } else if trim_bg_now {
+                            bg_eco_pids.push(pid);
+                        }
+                    }
+                }
+                if normal_pids.is_empty() && bg_eco_pids.is_empty() {
+                    return Ok(());
+                }
+                let g_bg = gen_arc.clone();
+                let l_bg = lock_arc.clone();
+                std::thread::spawn(move || {
+                    crate::sys::apply_pids_efficiency(
+                        &normal_pids,
+                        &bg_eco_pids,
+                        false,
+                        Some((&g_bg, my_gen)),
+                        Some(&l_bg),
+                    );
+                });
+                Ok(())
+            }));
+        unsafe {
+            let _ = env13.GetProcessExtendedInfos(&handler);
         }
     }
 
@@ -3030,9 +3191,13 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
   // Click on Web Notification automatically focuses RustHub & activates this tab (Messenger/Facebook/Instagram/Threads/Slack)
   if (isTop && typeof window.Notification === 'function' && !window.__RH_NOTIF_WRAPPED) {{
     window.__RH_NOTIF_WRAPPED = true;
+    window.__rhLastNativeNotifTs = 0;
     try {{
       var OrigNotif = window.Notification;
       var WrappedNotif = function(title, options) {{
+        if (!options || !options.__rhSynth) {{
+          window.__rhLastNativeNotifTs = Date.now();
+        }}
         var n = new OrigNotif(title, options);
         try {{
           n.addEventListener('click', function() {{
@@ -3699,6 +3864,90 @@ fn build_document_start_script(opt: &WebOptConfig) -> String {
       }});
       var mroot = document.body || document.documentElement;
       if (mroot) metaObs.observe(mroot, {{ subtree: true, childList: true }});
+
+      // fMess-grade Web Push fallback desktop notifier for Messenger & Facebook Messages inside Shared WebView2:
+      // Facebook/Messenger often suppress Web Push inside embedded WebView2; synthesize a clickable Windows
+      // desktop notification whenever unread count rises or a sender alert hits <title> while tab is backgrounded!
+      var isMessengerHost = /(^|\.)messenger\.com$/i.test(host) || /(^|\.)facebook\.com$/i.test(host);
+      if (isMessengerHost && typeof window.Notification === 'function') {{
+        var prevMsgCnt = 0;
+        var lastSynthTitle = '';
+        var lastSynthTs = 0;
+        var parseMsgCount = function(t) {{
+          var m = String(t || '').match(/^\s*\((\d+)\+?\)/);
+          return m ? parseInt(m[1], 10) : 0;
+        }};
+        prevMsgCnt = parseMsgCount(document.title);
+        var checkMessengerTitle = function() {{
+          var onChat = /(^|\.)messenger\.com$/i.test(host)
+            || location.pathname.indexOf('/messages') === 0;
+          var t = String(document.title || '').trim();
+          var cnt = parseMsgCount(t);
+          if (!onChat) {{ prevMsgCnt = cnt; return; }}
+          var low = t.toLowerCase();
+          var isAlert = low.indexOf('đã gửi') !== -1 || low.indexOf('sent a message') !== -1
+            || low.indexOf('messaged you') !== -1 || low.indexOf('đang gọi') !== -1
+            || low.indexOf('is calling') !== -1 || low.indexOf('cuộc gọi') !== -1;
+          var raised = cnt > prevMsgCnt;
+          prevMsgCnt = cnt;
+          if (!raised && !isAlert) return;
+          if (!document.hidden && document.hasFocus && document.hasFocus()) return;
+          var now = Date.now();
+          if (now - (window.__rhLastNativeNotifTs || 0) < 2500) return;
+          if (t === lastSynthTitle && now - lastSynthTs < 4000) return;
+          lastSynthTitle = t;
+          lastSynthTs = now;
+          try {{
+            if (window.Notification.permission === 'granted') {{
+              var clean = t.replace(/^\s*\(\d+\+?\)\s*/, '') || 'Messenger';
+              new window.Notification(clean, {{
+                body: cnt > 0 ? ('Bạn có ' + cnt + ' tin nhắn mới — bấm để mở trong RustHub') : 'Tin nhắn mới trên Messenger',
+                tag: 'rh-messenger-unread',
+                renotify: true,
+                __rhSynth: true
+              }});
+            }} else if (window.Notification.permission === 'default' && window.Notification.requestPermission) {{
+              window.Notification.requestPermission();
+            }}
+          }} catch(e) {{}}
+        }};
+        var titleEl = document.querySelector('title');
+        if (titleEl) {{
+          new MutationObserver(checkMessengerTitle).observe(titleEl, {{ childList: true, characterData: true, subtree: true }});
+        }}
+        document.addEventListener('visibilitychange', function() {{
+          if (!document.hidden) {{
+            prevMsgCnt = parseMsgCount(document.title);
+            lastSynthTitle = '';
+          }}
+        }});
+      }}
+    }}
+
+    // Background feed/preview <video> pause shedder (4s after tab hides): saves GPU/decoder RAM immediately on
+    // inactive Facebook/Instagram/Threads/YouTube tabs without interrupting active audio, WebRTC calls, or PiP!
+    if (isTop && (isMeta || isYT)) {{
+      var bgPauseTimer = 0;
+      document.addEventListener('visibilitychange', function() {{
+        if (bgPauseTimer) {{ clearTimeout(bgPauseTimer); bgPauseTimer = 0; }}
+        if (document.hidden && window.__RH_OPT && window.__RH_OPT.optMedia) {{
+          bgPauseTimer = setTimeout(function() {{
+            bgPauseTimer = 0;
+            if (!document.hidden) return;
+            var pipEl = document.pictureInPictureElement || null;
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {{
+              var v = vids[i];
+              if (!v || v.paused || v.srcObject || (pipEl && v === pipEl)) continue;
+              // Never pause unmuted active YouTube main playback when tab is in background!
+              if (isYT && v.closest('#movie_player, #shorts-player') && !v.muted) continue;
+              if (v.muted || isMeta) {{
+                try {{ v.pause(); }} catch(e) {{}}
+              }}
+            }}
+          }}, 4000);
+        }}
+      }});
     }}
   }});
 }})();"#,

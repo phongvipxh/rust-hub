@@ -89,10 +89,12 @@ const TIMER_TRIM: usize = 2;
 const TIMER_PREVIEW: usize = 3;
 const TIMER_WEB_ENV_IDLE: usize = 4;
 const TIMER_ADBLOCK_BADGE: usize = 5;
+const TIMER_WEB_EFF: usize = 6;
 const WM_STORE_EVENT: u32 = WM_USER + 230;
 const WM_FG_CHANGED: u32 = WM_USER + 231;
 const WM_RUN_MODAL: u32 = WM_USER + 232;
 const WM_AUDIO_SNAPSHOT: u32 = WM_USER + 233;
+const WM_SYNC_PROCESS_EFFICIENCY: u32 = WM_USER + 237;
 
 struct AudioScanResult {
     gen: u64,
@@ -341,6 +343,8 @@ pub struct HubApp {
     audio_scan_gen: u64,
     cached_audio_snap: HashMap<u32, audio::AudioState>,
     cached_proc_map: Option<ProcessTreeMap>,
+    child_wv2_eff_gen: Arc<std::sync::atomic::AtomicU32>,
+    child_wv2_eff_lock: Arc<Mutex<()>>,
 }
 
 impl HubApp {
@@ -530,6 +534,8 @@ impl HubApp {
                 audio_scan_gen: 0,
                 cached_audio_snap: HashMap::new(),
                 cached_proc_map: None,
+                child_wv2_eff_gen: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                child_wv2_eff_lock: Arc::new(Mutex::new(())),
             }));
 
             let raw = Rc::into_raw(app.clone()) as isize;
@@ -1303,7 +1309,20 @@ impl HubApp {
             self.refresh_ram_text();
         }
         self.sync_hotkeys_for_foreground();
+        self.schedule_web_and_child_efficiency();
         self.invalidate();
+    }
+
+    /// Immediately restores NORMAL priority for any newly active WebView2 / ChildSharedWebView2 tab,
+    /// then arms a 2.5s debounced background EcoQoS + Working Set trim for inactive renderers / hidden engines.
+    fn schedule_web_and_child_efficiency(&self) {
+        if self.torn_down {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(0), LPARAM(0));
+            let _ = SetTimer(self.hwnd, TIMER_WEB_EFF, 2500, None);
+        }
     }
 
     fn focus_active_child(&mut self) {
@@ -2120,6 +2139,9 @@ impl HubApp {
             self.sync_unread_tray_and_flash(true);
         }
         if changed || started {
+            if kind == 1 || started {
+                self.schedule_web_and_child_efficiency();
+            }
             self.invalidate();
         }
     }
@@ -2317,6 +2339,7 @@ impl HubApp {
         }
         self.sync_hotkeys_for_foreground();
         self.update_health_timer();
+        self.schedule_web_and_child_efficiency();
         self.invalidate();
     }
 
@@ -2345,6 +2368,7 @@ impl HubApp {
         self.sync_hotkeys_for_foreground();
         self.update_health_timer();
         self.schedule_trim();
+        self.schedule_web_and_child_efficiency();
     }
 
     fn hide_tab_preview(&mut self) {
@@ -2497,6 +2521,7 @@ impl HubApp {
             let _ = KillTimer(self.hwnd, TIMER_TRIM);
             let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
             let _ = KillTimer(self.hwnd, TIMER_ADBLOCK_BADGE);
+            let _ = KillTimer(self.hwnd, TIMER_WEB_EFF);
         }
         if self.hotkeys_active || self.web_hotkeys_active {
             self.hotkeys_active = false;
@@ -4012,6 +4037,9 @@ unsafe extern "system" fn hub_wnd_proc(
                     app.sync_hotkeys_for_foreground();
                 }
                 app.update_health_timer();
+                if minimized || restored_from_min {
+                    app.schedule_web_and_child_efficiency();
+                }
                 if minimized {
                     app.schedule_trim();
                 } else {
@@ -4322,6 +4350,9 @@ unsafe extern "system" fn hub_wnd_proc(
                     {
                         app.invalidate();
                     }
+                } else if tid == TIMER_WEB_EFF {
+                    let _ = KillTimer(hwnd, TIMER_WEB_EFF);
+                    let _ = PostMessageW(hwnd, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(1), LPARAM(0));
                 }
             }
             return LRESULT(0);
@@ -4370,6 +4401,7 @@ unsafe extern "system" fn hub_wnd_proc(
                         t.focus_child(true);
                     }
                     app.sync_unread_tray_and_flash(false);
+                    app.schedule_web_and_child_efficiency();
                 } else if let Some(spid) = msg_box.spawned_pid {
                     // Tab was closed right as launch completed -> terminate orphaned process we spawned!
                     kill_process_tree_filtered(spid, msg_box.exclude_wv2);
@@ -4414,6 +4446,7 @@ unsafe extern "system" fn hub_wnd_proc(
                         }
                     }
                 }
+                app.schedule_web_and_child_efficiency();
                 app.invalidate();
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_READY, wparam, lparam);
@@ -4459,6 +4492,9 @@ unsafe extern "system" fn hub_wnd_proc(
                             t.has_active_audio = false;
                         }
                         if t.is_sleeping != prev {
+                            if t.is_sleeping {
+                                app.schedule_web_and_child_efficiency();
+                            }
                             app.invalidate();
                         }
                     }
@@ -4615,6 +4651,97 @@ unsafe extern "system" fn hub_wnd_proc(
                 eng.on_prev_browser_exited(pid);
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_PREV_EXITED, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_SYNC_PROCESS_EFFICIENCY => {
+            let trim_bg_now = wparam.0 != 0;
+            if let Ok(app) = cell.try_borrow() {
+                if app.torn_down {
+                    return LRESULT(0);
+                }
+                let vis = app.is_hub_visible_and_unminimized();
+                let has_any_web = app.tabs.iter().any(|t| t.is_web());
+                let web_engine = app.web_engine.clone();
+                let shared_web_bpid = app.web_engine.browser_pid();
+                let any_web_visible = app
+                    .active_tab
+                    .and_then(|i| app.tabs.get(i))
+                    .map(|t| t.is_web() && !t.is_sleeping)
+                    .unwrap_or(false)
+                    && vis;
+                let any_web_audio = app
+                    .tabs
+                    .iter()
+                    .any(|t| t.is_web() && t.has_active_audio && !t.is_sleeping);
+                let live_web_slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.is_web() && !t.is_sleeping && ((t.is_active && vis) || t.has_active_audio)
+                    })
+                    .filter_map(|t| t.web_slot.clone())
+                    .collect();
+
+                let shared_child_pids: Vec<u32> = app
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        !t.is_web()
+                            && t.uses_shared_child_wv2
+                            && t.state == TabState::Embedded
+                            && t.child_pid != 0
+                    })
+                    .map(|t| t.child_pid)
+                    .collect();
+                let any_shared_child_hot = app.tabs.iter().any(|t| {
+                    !t.is_web()
+                        && t.uses_shared_child_wv2
+                        && t.state == TabState::Embedded
+                        && !t.is_sleeping
+                        && ((t.is_active && vis)
+                            || t.has_active_audio
+                            || t.app.category.eq_ignore_ascii_case("Music"))
+                });
+                let child_gen = app.child_wv2_eff_gen.clone();
+                let child_lock = app.child_wv2_eff_lock.clone();
+                // Drop HubApp borrow COMPLETELY before calling WebView2 COM methods!
+                drop(app);
+
+                if has_any_web {
+                    let live_fids: Vec<u32> = live_web_slots
+                        .iter()
+                        .map(WebTabSlot::frame_id_rc)
+                        .filter(|&fid| fid != 0)
+                        .collect();
+                    // Never trim renderers while an active/audible tab is still booting and has not reported its FrameId yet!
+                    let safe_trim =
+                        trim_bg_now && ((!any_web_visible && !any_web_audio) || !live_fids.is_empty());
+                    web_engine.sync_process_efficiency(
+                        live_fids,
+                        any_web_visible,
+                        any_web_audio,
+                        safe_trim,
+                    );
+                }
+
+                if !shared_child_pids.is_empty() && (any_shared_child_hot || trim_bg_now) {
+                    let my_gen = child_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .wrapping_add(1);
+                    let bg = !any_shared_child_hot;
+                    std::thread::spawn(move || {
+                        crate::sys::apply_shared_child_wv2_efficiency(
+                            &shared_child_pids,
+                            shared_web_bpid,
+                            bg,
+                            Some((&child_gen, my_gen)),
+                            Some(&child_lock),
+                        );
+                    });
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_SYNC_PROCESS_EFFICIENCY, wparam, lparam);
             }
             return LRESULT(0);
         }

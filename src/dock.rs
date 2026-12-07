@@ -843,6 +843,20 @@ impl TabInstance {
         let gen_arc = self.eff_gen.clone();
         let lock_arc = self.eff_lock.clone();
         let exclude_wv2 = self.uses_shared_child_wv2;
+        if keep_chat_warm {
+            // Keep fMess/Social chat tabs responsive (NORMAL priority, 0 CPU cap, never suspended)
+            // while still applying gentle Windows 11 EcoQoS + Working Set trim in background!
+            std::thread::spawn(move || {
+                crate::sys::apply_process_tree_gentle_bg_trim(
+                    pid,
+                    background,
+                    exclude_wv2,
+                    Some((&gen_arc, gen)),
+                    Some(&lock_arc),
+                );
+            });
+            return;
+        }
         std::thread::spawn(move || {
             set_process_tree_background_efficiency_filtered(
                 pid,
@@ -1383,6 +1397,15 @@ impl TabInstance {
                 None,
                 Some(&self.eff_lock),
             );
+            if self.uses_shared_child_wv2 {
+                crate::sys::apply_shared_child_wv2_efficiency(
+                    &[self.child_pid],
+                    0,
+                    false,
+                    None,
+                    Some(&self.eff_lock),
+                );
+            }
         }
         let hwnd = self.child_hwnd;
         self.child_hwnd = HWND::default();
@@ -1712,6 +1735,15 @@ impl TabInstance {
                 None,
                 Some(&self.eff_lock),
             );
+            if self.uses_shared_child_wv2 {
+                crate::sys::apply_shared_child_wv2_efficiency(
+                    &[self.child_pid],
+                    0,
+                    false,
+                    None,
+                    Some(&self.eff_lock),
+                );
+            }
         }
         // Dropping tab_cpu_job clears both the 15% CPU cap AND KILL_ON_JOB_CLOSE cleanly
         self.tab_cpu_job = None;

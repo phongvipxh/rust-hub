@@ -738,7 +738,7 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + V8 384 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc & chat luôn bật). Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
+                            "Luôn bật tự động: EcoQoS từng tab ẩn + xả Working Set + V8 256 MB + giới hạn 3 renderer + tắt Prerender2/BFCache. Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
                             fmt,
                             note_r,
                             D2dTheme::TEXT_MUTED,
