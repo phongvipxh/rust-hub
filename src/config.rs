@@ -163,6 +163,9 @@ pub struct HubConfig {
     /// YouTube video codec policy: "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
     #[serde(default = "default_yt_codec")]
     pub yt_codec_mode: String,
+    /// Default language for Shared WebView2 & child apps: "vi-VN" (Tiếng Việt) | "en-US" | "system"
+    #[serde(default = "default_app_language")]
+    pub app_language: String,
     #[serde(default = "default_true")]
     pub web_optimize_media: bool,
     /// Per-site AdBlock allowlist / pause list (normalized lowercase host without leading `www.`).
@@ -199,6 +202,9 @@ fn default_true() -> bool {
 fn default_yt_codec() -> String {
     "Auto".to_string()
 }
+fn default_app_language() -> String {
+    "vi-VN".to_string()
+}
 fn default_neg_one() -> i32 {
     i32::MIN
 }
@@ -220,6 +226,7 @@ impl Default for HubConfig {
             web_adblock_enabled: true,
             web_sponsorblock_enabled: true,
             yt_codec_mode: default_yt_codec(),
+            app_language: default_app_language(),
             web_optimize_media: true,
             adblock_whitelisted_hosts: Vec::new(),
             adblock_custom_cosmetic: HashMap::new(),
@@ -259,6 +266,142 @@ impl HubConfig {
     pub fn adblock_dir() -> PathBuf {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(local).join("RustHub").join("adblock")
+    }
+
+    /// Maps `app_language` ("vi-VN" | "en-US" | "system") to:
+    /// `(webview2_set_language, chromium_cli_lang, accept_languages_csv, posix_locale, language_env)`.
+    /// Returns `None` for `"system"` so WebView2 & child apps inherit Windows OS locale natively.
+    pub fn webview_language_spec_for(
+        lang: &str,
+    ) -> Option<(&'static str, &'static str, &'static str, &'static str, &'static str)> {
+        let low = lang.trim().to_ascii_lowercase();
+        if low == "system" || low == "auto" {
+            None
+        } else if low.starts_with("en") {
+            Some(("en-US", "en-US", "en-US,en", "en_US.UTF-8", "en_US:en"))
+        } else {
+            // Default Vietnamese ("vi-VN") so YouTube/Facebook/Messenger/fMess/etc. render in Vietnamese
+            // even on English-UI Windows 11 installations!
+            Some(("vi-VN", "vi", "vi-VN,vi,en-US,en", "vi_VN.UTF-8", "vi_VN:vi"))
+        }
+    }
+
+    /// Atomically syncs `EBWebView\Default\Preferences` `intl.selected_languages` & `intl.accept_languages`
+    /// BEFORE WebView2 launches so existing profiles switch language immediately without losing any cookies/logins.
+    /// Safely skips if any live `msedgewebview2.exe` currently holds the profile lockfile.
+    pub fn sync_webview_profile_language(
+        user_data_dir: &Path,
+        accept_langs: Option<&str>,
+        clear_when_none: bool,
+    ) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+
+        if accept_langs.is_none() && !clear_when_none {
+            return false;
+        }
+        let eb = user_data_dir.join("EBWebView");
+        let pref_path = eb.join("Default").join("Preferences");
+        if !pref_path.is_file() {
+            return false;
+        }
+        let Ok(raw) = fs::read_to_string(&pref_path) else {
+            return false;
+        };
+        let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(root) = doc.as_object_mut() else {
+            return false;
+        };
+
+        let needs_write = match accept_langs {
+            Some(langs) => {
+                let cur_sel = root
+                    .get("intl")
+                    .and_then(|v| v.get("selected_languages"))
+                    .and_then(|v| v.as_str());
+                let cur_acc = root
+                    .get("intl")
+                    .and_then(|v| v.get("accept_languages"))
+                    .and_then(|v| v.as_str());
+                cur_sel != Some(langs) || cur_acc != Some(langs)
+            }
+            None => root
+                .get("intl")
+                .and_then(|v| v.as_object())
+                .map(|m| m.contains_key("selected_languages") || m.contains_key("accept_languages"))
+                .unwrap_or(false),
+        };
+        if !needs_write {
+            return false;
+        }
+
+        // Never fight a live msedgewebview2.exe process holding this UDF lock!
+        for lock_p in [eb.join("lockfile"), eb.join("Default").join("LOCK")] {
+            if lock_p.exists() {
+                if fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&lock_p)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+
+        match accept_langs {
+            Some(langs) => {
+                let intl = root
+                    .entry("intl")
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if !intl.is_object() {
+                    *intl = serde_json::Value::Object(serde_json::Map::new());
+                }
+                if let Some(m) = intl.as_object_mut() {
+                    m.insert("selected_languages".to_string(), serde_json::Value::String(langs.to_string()));
+                    m.insert("accept_languages".to_string(), serde_json::Value::String(langs.to_string()));
+                }
+            }
+            None => {
+                if let Some(m) = root.get_mut("intl").and_then(|v| v.as_object_mut()) {
+                    m.remove("selected_languages");
+                    m.remove("accept_languages");
+                }
+            }
+        }
+
+        let Ok(bytes) = serde_json::to_vec(&doc) else {
+            return false;
+        };
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = pref_path.with_file_name(format!(
+            "Preferences.{}.{seq}.rh.tmp",
+            std::process::id()
+        ));
+        if fs::write(&tmp_path, bytes).is_err() {
+            return false;
+        }
+        let w_tmp = crate::sys::to_wide(&tmp_path.to_string_lossy());
+        let w_dst = crate::sys::to_wide(&pref_path.to_string_lossy());
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(w_tmp.as_ptr()),
+                PCWSTR(w_dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+            .is_ok()
+        };
+        if !moved {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+        true
     }
 
     pub fn normalize_host_key(host: &str) -> String {
@@ -680,5 +823,39 @@ mod tests {
         assert!(cfg.add_custom_cosmetic_rule("vnexpress.net", "body > div:nth-of-type(2) > aside:nth-of-type(1)"));
         assert_eq!(cfg.clear_custom_cosmetic_for_host("www.vnexpress.net"), 2);
         assert_eq!(cfg.custom_cosmetic_count_for_host("vnexpress.net"), 0);
+    }
+
+    #[test]
+    fn webview_language_defaults_to_vietnamese_and_syncs_preferences() {
+        let cfg = HubConfig::default();
+        assert_eq!(cfg.app_language, "vi-VN");
+        let spec = HubConfig::webview_language_spec_for(&cfg.app_language).expect("vi-VN spec");
+        assert_eq!(spec.0, "vi-VN");
+        assert_eq!(spec.1, "vi");
+        assert_eq!(spec.2, "vi-VN,vi,en-US,en");
+        assert!(HubConfig::webview_language_spec_for("system").is_none());
+
+        let base = std::env::temp_dir().join(format!("rusthub_lang_test_{}", std::process::id()));
+        let def = base.join("EBWebView").join("Default");
+        let _ = std::fs::create_dir_all(&def);
+        let pref = def.join("Preferences");
+        std::fs::write(&pref, r#"{"intl":{"selected_languages":"en-US,en"},"other":42}"#).unwrap();
+
+        assert!(HubConfig::sync_webview_profile_language(&base, Some("vi-VN,vi,en-US,en"), false));
+        // Second call is idempotent -> 0 redundant writes
+        assert!(!HubConfig::sync_webview_profile_language(&base, Some("vi-VN,vi,en-US,en"), false));
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pref).unwrap()).unwrap();
+        assert_eq!(updated["intl"]["selected_languages"], "vi-VN,vi,en-US,en");
+        assert_eq!(updated["intl"]["accept_languages"], "vi-VN,vi,en-US,en");
+        assert_eq!(updated["other"], 42);
+
+        // Switching to "system" clears forced keys cleanly without losing other prefs
+        assert!(HubConfig::sync_webview_profile_language(&base, None, true));
+        let cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pref).unwrap()).unwrap();
+        assert!(cleared["intl"].get("selected_languages").is_none());
+        assert_eq!(cleared["other"], 42);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

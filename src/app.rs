@@ -3174,6 +3174,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
                     let close_kids_changed =
                         app.config.close_children_on_quit != cfg_copy.close_children_on_quit;
+                    let lang_changed = !app.config.app_language.eq_ignore_ascii_case(&cfg_copy.app_language);
                     let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
                         || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
                         || app.config.web_optimize_media != cfg_copy.web_optimize_media
@@ -3187,10 +3188,33 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
                     app.config.web_optimize_media = cfg_copy.web_optimize_media;
                     app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
+                    app.config.app_language = cfg_copy.app_language;
                     app.config.save();
-                    if web_changed {
+                    if web_changed || lang_changed {
                         app.web_engine.update_options(&app.config);
-                        need_web_push = true;
+                        if web_changed {
+                            need_web_push = true;
+                        }
+                    }
+                    if lang_changed {
+                        let accept = HubConfig::webview_language_spec_for(&app.config.app_language)
+                            .map(|s| s.2);
+                        // If no web tabs are currently open, release idle SharedWebEngine immediately so the
+                        // next opened tab boots straight into the newly selected language!
+                        if !app.tabs.iter().any(|t| t.is_web()) {
+                            app.cancel_web_env_idle_release();
+                            app.web_engine.shutdown_release_env();
+                        }
+                        HubConfig::sync_webview_profile_language(
+                            &HubConfig::shared_webview_data_dir(),
+                            accept,
+                            true,
+                        );
+                        HubConfig::sync_webview_profile_language(
+                            &HubConfig::child_shared_webview_data_dir(),
+                            accept,
+                            true,
+                        );
                     }
                     let cap = app.config.cap_background_cpu;
                     let close_kids = app.config.close_children_on_quit;

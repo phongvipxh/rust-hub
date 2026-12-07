@@ -250,6 +250,7 @@ pub struct WebOptConfig {
     pub adblock_enabled: bool,
     pub sponsorblock_enabled: bool,
     pub yt_codec_mode: String, // "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
+    pub app_language: String,  // "vi-VN" | "en-US" | "system"
     pub optimize_media: bool,
     pub whitelisted_hosts: Vec<String>,
     pub custom_cosmetic: HashMap<String, Vec<String>>,
@@ -261,6 +262,7 @@ impl WebOptConfig {
             adblock_enabled: cfg.web_adblock_enabled,
             sponsorblock_enabled: cfg.web_sponsorblock_enabled,
             yt_codec_mode: cfg.yt_codec_mode.clone(),
+            app_language: cfg.app_language.clone(),
             optimize_media: cfg.web_optimize_media,
             whitelisted_hosts: cfg
                 .adblock_whitelisted_hosts
@@ -1542,11 +1544,27 @@ impl SharedWebEngine {
                 Ok(())
             }));
 
-        // Pass Chromium optimization flags cleanly via COM `CoreWebView2EnvironmentOptions`
-        // + enable OS primary account SSO so Google/Microsoft sign-in cookies share seamlessly across tabs!
+        // Pass Chromium optimization flags + default locale (Vietnamese `vi-VN` by default!) via COM `CoreWebView2EnvironmentOptions`
+        // + sync existing `EBWebView\Default\Preferences` `intl` before launch so sites immediately serve Vietnamese!
+        let app_lang = self.opts.borrow().app_language.clone();
+        let lang_spec = HubConfig::webview_language_spec_for(&app_lang);
+        HubConfig::sync_webview_profile_language(
+            &user_data,
+            lang_spec.map(|s| s.2),
+            lang_spec.is_none(),
+        );
+        let browser_args = match lang_spec {
+            Some((_, cli_lang, accept_langs, _, _)) => {
+                format!("{SHARED_WEBVIEW_BROWSER_ARGS} --lang={cli_lang} --accept-lang={accept_langs}")
+            }
+            None => SHARED_WEBVIEW_BROWSER_ARGS.to_string(),
+        };
         let options_impl = CoreWebView2EnvironmentOptions::default();
         unsafe {
-            options_impl.set_additional_browser_arguments(SHARED_WEBVIEW_BROWSER_ARGS.to_string());
+            options_impl.set_additional_browser_arguments(browser_args);
+            if let Some((wv2_lang, _, _, _, _)) = lang_spec {
+                options_impl.set_language(wv2_lang.to_string());
+            }
             options_impl.set_allow_single_sign_on_using_os_primary_account(true);
         }
         let options_iface: ICoreWebView2EnvironmentOptions = options_impl.into();

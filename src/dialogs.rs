@@ -185,6 +185,23 @@ const SETTING_ROWS: [SettingRowDef; 5] = [
 ];
 
 const YT_CODEC_MODES: [&str; 4] = ["Auto", "BlockAv1", "H264Only", "H264_30fps"];
+const APP_LANG_MODES: [&str; 3] = ["vi-VN", "en-US", "system"];
+
+fn app_lang_label(mode: &str) -> &'static str {
+    match mode {
+        "en-US" => "English",
+        "system" => "Theo Windows",
+        _ => "Tiếng Việt ★",
+    }
+}
+
+fn app_lang_desc(mode: &str) -> &'static str {
+    match mode {
+        "en-US" => "Ép giao diện & Accept-Language tiếng Anh (en-US) cho WebView2 gộp và app con.",
+        "system" => "Giữ nguyên ngôn ngữ hiển thị mặc định của Windows cho WebView2 & app con.",
+        _ => "Mặc định Tiếng Việt (vi-VN) cho YouTube, Facebook, Messenger, fMess & app WebView2.",
+    }
+}
 
 fn yt_codec_label(mode: &str) -> &'static str {
     match mode {
@@ -209,17 +226,18 @@ struct SettingsD2dState {
     owner: HWND,
     values: [bool; 8], // 0..5 general, 5 = web_adblock, 6 = web_sponsorblock, 7 = web_optimize_media
     yt_codec_idx: usize,
+    app_lang_idx: usize,
     adblock_status: String,
     updating_filters: bool,
     filters_updated: bool,
     adblock_rx: Option<Receiver<AdblockUiMsg>>,
-    hover_row: Option<usize>, // 0..9 (0..8 toggles, 8 = yt_codec selector)
+    hover_row: Option<usize>, // 0..10 (0..8 toggles, 8 = yt_codec, 9 = app_language)
     focused_row: Option<usize>,
     hover_btn: Option<usize>, // 0 = Save, 1 = Cancel, 2 = Update Filters
     tracking_mouse: bool,
     done: bool,
     accepted: bool,
-    row_rects: [RECT; 9],
+    row_rects: [RECT; 10],
     section_y: i32,
     note_y: i32,
     scroll_y: i32,
@@ -301,7 +319,7 @@ impl SettingsD2dState {
         self.viewport_bottom = (h - 56).max(self.viewport_top + 80);
 
         // Compute total unshifted content bottom to determine scroll range cleanly on 768p & 1080p@150%
-        let content_total_h = 5 * 54 + 6 + 22 + 4 * 58 + 44; // 574 DIP
+        let content_total_h = 5 * 54 + 6 + 22 + 5 * 58 + 44; // 632 DIP
         let viewport_h = (self.viewport_bottom - self.viewport_top).max(1);
         self.max_scroll = (content_total_h - viewport_h).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
@@ -313,7 +331,7 @@ impl SettingsD2dState {
         }
         self.section_y = y + 6;
         y = self.section_y + 22;
-        for i in 5..9 {
+        for i in 5..10 {
             self.row_rects[i] = mk_rect(pad, y, row_w, 52);
             y += 58;
         }
@@ -526,9 +544,12 @@ impl SettingsD2dState {
                     let codec_mode = YT_CODEC_MODES[self.yt_codec_idx % YT_CODEC_MODES.len()];
                     let codec_label = yt_codec_label(codec_mode);
                     let codec_desc = yt_codec_desc(codec_mode);
+                    let lang_mode = APP_LANG_MODES[self.app_lang_idx % APP_LANG_MODES.len()];
+                    let lang_label = app_lang_label(lang_mode);
+                    let lang_desc = app_lang_desc(lang_mode);
 
-                    // 9 Setting card rows (0..8 toggles + row 8 YouTube Codec pill selector)
-                    for i in 0..9 {
+                    // 10 Setting card rows (0..8 toggles, 8 = YouTube Codec, 9 = Default App Language)
+                    for i in 0..10 {
                         let rr = r2f(self.row_rects[i]);
                         let hov = self.hover_row == Some(i);
                         let foc = self.focused_row == Some(i);
@@ -578,10 +599,11 @@ impl SettingsD2dState {
                                 "Tối ưu GPU/RAM media (YouTube · FB · IG · Threads)",
                                 "Tắt Ambient Mode 60fps YouTube & tự dừng video cuộn khuất màn hình.",
                             ),
-                            _ => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
+                            8 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
+                            _ => ("Ngôn ngữ mặc định cho ứng dụng & WebView2", lang_desc),
                         };
 
-                        let right_reserve = if i == 8 { 134.0 } else { 70.0 };
+                        let right_reserve = if i >= 8 { 134.0 } else { 70.0 };
                         let text_right = rr.right - right_reserve;
                         if let Some(ref fmt) = self.fmt_title {
                             draw_d2d_txt(
@@ -653,13 +675,18 @@ impl SettingsD2dState {
                                 br,
                             );
                         } else {
-                            // Row 8: Clickable Codec mode badge pill on the right
+                            // Row 8 (YouTube Codec) & Row 9 (Default Language): clickable badge pill on the right
+                            let (pill_label, is_default) = if i == 8 {
+                                (codec_label, codec_mode == "Auto")
+                            } else {
+                                (lang_label, lang_mode == "vi-VN")
+                            };
                             let pw = 112.0;
                             let ph = 26.0;
                             let pl = rr.right - 14.0 - pw;
                             let pt = rr.top + (rr.bottom - rr.top - ph) * 0.5;
                             let pr = frect(pl, pt, pl + pw, pt + ph);
-                            br.SetColor(&if codec_mode == "Auto" {
+                            br.SetColor(&if is_default {
                                 D2dTheme::rgb(42, 42, 50)
                             } else {
                                 D2dTheme::rgb(32, 52, 74)
@@ -672,7 +699,7 @@ impl SettingsD2dState {
                                 },
                                 br,
                             );
-                            br.SetColor(&if codec_mode == "Auto" {
+                            br.SetColor(&if is_default {
                                 D2dTheme::BORDER_HOVER
                             } else {
                                 D2dTheme::DOT_WEB
@@ -691,10 +718,10 @@ impl SettingsD2dState {
                                 draw_d2d_txt(
                                     rt,
                                     br,
-                                    codec_label,
+                                    pill_label,
                                     fmt,
                                     pr,
-                                    if codec_mode == "Auto" {
+                                    if is_default {
                                         D2dTheme::TEXT_PRIMARY
                                     } else {
                                         D2dTheme::DOT_WEB
@@ -711,7 +738,7 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + giới hạn V8 384 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc & chat luôn bật). Đổi Codec YouTube có hiệu lực khi tải lại trang (Ctrl+R).",
+                            "Luôn bật tự động: EcoQoS + Zero-Copy NVDEC + V8 384 MB + tắt SpareRenderer/BFCache (miễn throttle CPU/RAM cho app nhạc & chat luôn bật). Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
                             fmt,
                             note_r,
                             D2dTheme::TEXT_MUTED,
@@ -968,7 +995,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             left: 0,
             top: 0,
             right: (600.0 * scale).round() as i32,
-            bottom: (692.0 * scale).round() as i32,
+            bottom: (748.0 * scale).round() as i32,
         };
         adjust_window_rect_for_dpi(&mut rc, style, ex_style, dpi as u32);
         let w = (rc.right - rc.left).min((wa.right - wa.left - 24).max(420));
@@ -1002,6 +1029,10 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             .iter()
             .position(|&m| m.eq_ignore_ascii_case(&cfg.yt_codec_mode))
             .unwrap_or(0); // default Auto
+        let app_lang_idx = APP_LANG_MODES
+            .iter()
+            .position(|&m| m.eq_ignore_ascii_case(&cfg.app_language))
+            .unwrap_or(0); // default vi-VN (Tiếng Việt)
 
         let st = Box::new(RefCell::new(SettingsD2dState {
             hwnd: dlg,
@@ -1017,6 +1048,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
                 cfg.web_optimize_media,
             ],
             yt_codec_idx,
+            app_lang_idx,
             adblock_status: adblock::format_status_line(),
             updating_filters: false,
             filters_updated: false,
@@ -1027,7 +1059,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             tracking_mouse: false,
             done: false,
             accepted: false,
-            row_rects: [RECT::default(); 9],
+            row_rects: [RECT::default(); 10],
             section_y: 0,
             note_y: 0,
             scroll_y: 0,
@@ -1081,6 +1113,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
         let filters_updated = quit_code.is_none() && (*ptr).borrow().filters_updated;
         let vals = (*ptr).borrow().values;
         let codec_idx = (*ptr).borrow().yt_codec_idx;
+        let lang_idx = (*ptr).borrow().app_lang_idx;
 
         let _ = EnableWindow(owner, true);
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
@@ -1100,6 +1133,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             cfg.web_sponsorblock_enabled = vals[6];
             cfg.web_optimize_media = vals[7];
             cfg.yt_codec_mode = YT_CODEC_MODES[codec_idx % YT_CODEC_MODES.len()].to_string();
+            cfg.app_language = APP_LANG_MODES[lang_idx % APP_LANG_MODES.len()].to_string();
             (true, filters_updated)
         } else {
             (false, filters_updated)
@@ -1175,7 +1209,7 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let prev = (st.hover_row, st.hover_btn);
                 let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
                 st.hover_row = if in_vp {
-                    (0..9).find(|&i| pt_in_rect(st.row_rects[i], x, y))
+                    (0..10).find(|&i| pt_in_rect(st.row_rects[i], x, y))
                 } else {
                     None
                 };
@@ -1238,6 +1272,11 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
+                    if pt_in_rect(st.row_rects[9], x, y) {
+                        st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    }
                 }
                 if pt_in_rect(st.btn_update, x, y) {
                     st.start_filter_update();
@@ -1277,8 +1316,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let reverse = vk == VK_UP.0
                     || (vk == VK_TAB.0 && (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
                 let next = match st.focused_row {
-                    None => if reverse { 8 } else { 0 },
-                    Some(cur) => if reverse { (cur + 8) % 9 } else { (cur + 1) % 9 },
+                    None => if reverse { 9 } else { 0 },
+                    Some(cur) => if reverse { (cur + 9) % 10 } else { (cur + 1) % 10 },
                 };
                 st.focused_row = Some(next);
                 // Auto-scroll focused row into viewport cleanly when screen is compact
@@ -1299,6 +1338,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                         st.values[i] = !st.values[i];
                     } else if i == 8 {
                         st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
+                    } else if i == 9 {
+                        st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
                     }
                     let _ = InvalidateRect(hwnd, None, false);
                 }

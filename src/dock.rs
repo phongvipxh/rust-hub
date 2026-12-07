@@ -435,6 +435,7 @@ impl TabInstance {
         self.status_message = format!("Đang khởi động {}...", self.app.name);
 
         let app_clone = self.app.clone();
+        let app_lang = web_engine.current_options().app_language;
         let tab_uid = self.uid;
         let owner_raw = owner_hwnd.0 as usize;
         let gen_arc = self.launch_gen.clone();
@@ -475,17 +476,32 @@ impl TabInstance {
                 cmd.env("RUSTHUB_HOST", "1");
                 cmd.env("RUSTHUB_NO_TRAY", "1");
                 cmd.env("RUSTHUB_NO_TITLEBAR", "1");
-                // Zero-feature-loss WebView2 / Tauri optimization (fMess, Spotifast, Pake, etc.)
+                // Default locale & zero-feature-loss WebView2 / Tauri optimization (fMess, Spotifast, Pake, etc.)
+                let lang_spec = HubConfig::webview_language_spec_for(&app_lang);
+                if let Some((_, _, _, posix_loc, lang_env)) = lang_spec {
+                    cmd.env("LANG", posix_loc);
+                    cmd.env("LC_ALL", posix_loc);
+                    cmd.env("LANGUAGE", lang_env);
+                }
                 if std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_err() {
-                    cmd.env(
-                        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                        "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget --disable-background-networking --disable-component-update --disable-sync --no-pings --enable-gpu-rasterization --enable-zero-copy --num-raster-threads=2 --renderer-process-limit=2 --disk-cache-size=104857600 --media-cache-size=50331648 --js-flags=--max-old-space-size=384",
-                    );
+                    let base_args = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget --disable-background-networking --disable-component-update --disable-sync --no-pings --enable-gpu-rasterization --enable-zero-copy --num-raster-threads=2 --renderer-process-limit=2 --disk-cache-size=104857600 --media-cache-size=50331648 --js-flags=--max-old-space-size=384";
+                    let child_args = match lang_spec {
+                        Some((_, cli_lang, accept_langs, _, _)) => {
+                            format!("{base_args} --lang={cli_lang} --accept-lang={accept_langs}")
+                        }
+                        None => base_args.to_string(),
+                    };
+                    cmd.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", child_args);
                 }
                 if inject_shared_wv2 {
                     // Use dedicated ChildSharedWebView2 folder so child Tauri/Pake apps NEVER collide with RustHub's SharedWebView2!
                     let shared = HubConfig::child_shared_webview_data_dir();
                     let _ = std::fs::create_dir_all(&shared);
+                    HubConfig::sync_webview_profile_language(
+                        &shared,
+                        lang_spec.map(|s| s.2),
+                        lang_spec.is_none(),
+                    );
                     cmd.env("WEBVIEW2_USER_DATA_FOLDER", shared);
                 }
                 for env in &app_clone.environment {
