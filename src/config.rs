@@ -176,6 +176,10 @@ pub struct HubConfig {
     pub window_maximized: bool,
     #[serde(default)]
     pub apps: Vec<HubAppEntry>,
+    /// One-time migration marker so an already-installed local `fMess.exe` is auto-added once
+    /// without ever resurrecting it if the user later removes it from "Ứng dụng của tôi".
+    #[serde(default)]
+    pub discovered_fmess: bool,
     /// Set when `config.json` existed on disk but transiently failed to read (e.g. AV lock);
     /// blocks passive saves (`save_window_placement`) from wiping the user's real config!
     #[serde(skip)]
@@ -216,6 +220,7 @@ impl Default for HubConfig {
             window_height: 820,
             window_maximized: false,
             apps: Vec::new(),
+            discovered_fmess: false,
             preserve_disk_on_passive_save: false,
         }
     }
@@ -315,6 +320,21 @@ impl HubConfig {
                     a.sleep_after_minutes = 0;
                     changed = true;
                 }
+            } else if a.id.eq_ignore_ascii_case("fmess") {
+                if a.git_hub_repo.is_empty() {
+                    a.git_hub_repo = "toanbku/fmess".into();
+                    changed = true;
+                }
+                if a.asset_pattern.is_empty() {
+                    a.asset_pattern = "fMess-windows-portable.exe".into();
+                    changed = true;
+                }
+                if a.category.is_empty() || a.category == "Other" {
+                    a.category = "Social".into();
+                    a.sleep_policy = "Never".into();
+                    a.sleep_after_minutes = 0;
+                    changed = true;
+                }
             } else if a.id.eq_ignore_ascii_case("web-threads")
                 && (a.web_url.eq_ignore_ascii_case("https://www.threads.net")
                     || a.web_url.eq_ignore_ascii_case("https://threads.net"))
@@ -322,6 +342,44 @@ impl HubConfig {
                 // Migrate legacy threads.net URL to threads.com to avoid 301 redirect & favicon host mismatch
                 a.web_url = "https://www.threads.com".into();
                 changed = true;
+            }
+        }
+        if !cfg.discovered_fmess {
+            cfg.discovered_fmess = true;
+            changed = true;
+            let has_fmess = cfg.apps.iter().any(|a| {
+                a.id.eq_ignore_ascii_case("fmess")
+                    || a.git_hub_repo.eq_ignore_ascii_case("toanbku/fmess")
+                    || a.executable_path
+                        .to_ascii_lowercase()
+                        .ends_with("fmess.exe")
+            });
+            if !has_fmess {
+                let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+                let exe_path = PathBuf::from(local)
+                    .join("Programs")
+                    .join("fMess")
+                    .join("fMess.exe");
+                if exe_path.is_file() {
+                    cfg.apps.push(HubAppEntry {
+                        id: "fmess".into(),
+                        name: "fMess".into(),
+                        subtitle: "Rust · Tauri · toanbku/fmess".into(),
+                        executable_path: exe_path.to_string_lossy().into_owned(),
+                        web_url: String::new(),
+                        arguments: String::new(),
+                        wake_arguments: String::new(),
+                        open_on_startup: false,
+                        top_crop_px: 0,
+                        category: "Social".into(),
+                        sleep_policy: "Never".into(),
+                        sleep_after_minutes: 0,
+                        git_hub_repo: "toanbku/fmess".into(),
+                        asset_pattern: "fMess-windows-portable.exe".into(),
+                        installed_version: String::new(),
+                        environment: Vec::new(),
+                    });
+                }
             }
         }
         changed
@@ -418,6 +476,29 @@ impl HubConfig {
             installed_version: String::new(),
             environment: Vec::new(),
         });
+        cfg.apps.push(HubAppEntry {
+            id: "fmess".into(),
+            name: "fMess".into(),
+            subtitle: "Rust · Tauri · toanbku/fmess".into(),
+            executable_path: programs
+                .join("fMess")
+                .join("fMess.exe")
+                .to_string_lossy()
+                .into_owned(),
+            web_url: String::new(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Social".into(),
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
+            git_hub_repo: "toanbku/fmess".into(),
+            asset_pattern: "fMess-windows-portable.exe".into(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        });
+        cfg.discovered_fmess = true;
         cfg
     }
 }

@@ -178,6 +178,22 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             sleep_after_minutes: 0,
             default_env: vec![],
         },
+        CatalogAppItem {
+            id: "fmess".into(),
+            name: "fMess".into(),
+            description: "Facebook Messenger desktop siêu nhẹ bằng Rust · Tauri, hỗ trợ E2EE, thông báo & gộp dữ liệu WebView2.".into(),
+            category: "Social".into(),
+            stack_tag: "Rust · Tauri".into(),
+            git_hub_repo: "toanbku/fmess".into(),
+            asset_pattern: "fMess-windows-portable.exe".into(),
+            install_folder: "fMess".into(),
+            preferred_exe: "fMess.exe".into(),
+            web_url: String::new(),
+            wake_arguments: String::new(),
+            sleep_policy: "Never".into(),
+            sleep_after_minutes: 0,
+            default_env: vec![],
+        },
     ]
 }
 
