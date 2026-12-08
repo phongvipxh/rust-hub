@@ -154,6 +154,7 @@ pub struct HubLayoutRects {
     pub app_more_rects: Vec<RECT>,
     pub app_update_rects: Vec<RECT>,
     pub add_card_rect: RECT,
+    pub cat_sections: Vec<(String, i32, bool)>, // (section title, y_dip, is_webview_section)
     pub cat_card_rects: Vec<RECT>,
     pub cat_btn_rects: Vec<RECT>,
     pub retry_btn_rect: RECT,
@@ -874,12 +875,14 @@ impl Renderer {
             let total_rows = (idx / cols) + 1;
             lo.total_content_height = (y + state.scroll_y) + total_rows * (card_h + gap) + 56;
         } else {
-            // Discover category filter pills
+            // Discover category filter pills (separates Shared WebView2 vs Native Desktop + topic filters!)
             let filters = [
-                ("All", "Tất cả", 66),
+                ("All", "Tất cả", 62),
+                ("WebView2", "WebView2 gộp", 108),
+                ("Native", "App Native", 92),
+                ("Video", "Video", 62),
+                ("Music", "Âm nhạc", 76),
                 ("Social", "Mạng xã hội", 98),
-                ("Video", "Video", 64),
-                ("Music", "Âm nhạc", 78),
             ];
             let mut fx = pad_x;
             for (key, _label, fw) in filters {
@@ -892,18 +895,45 @@ impl Renderer {
             let cols = ((content_w + gap) / 310).clamp(1, 3);
             let card_w = (content_w - gap * (cols - 1)) / cols;
             let card_h = 122;
-            for (i, _) in state.catalog_cards.iter().enumerate() {
-                let col = (i as i32) % cols;
-                let row = (i as i32) / cols;
+
+            // Group cards into clear visual sections (WebView2 Video/Music, WebView2 Social, Native Apps)
+            let mut cur_group: Option<u8> = None;
+            let mut col = 0i32;
+            for cat in state.catalog_cards.iter() {
+                let grp = discover_card_group(&cat.item);
+                if cur_group != Some(grp) {
+                    if cur_group.is_some() {
+                        if col > 0 {
+                            y += card_h + gap;
+                            col = 0;
+                        }
+                        y += 8;
+                    }
+                    let (title, is_web_sec) = match grp {
+                        0 => ("WebView2 gộp · Video & Âm nhạc (Chung 1 nhân · Không cần cài app)", true),
+                        1 => ("WebView2 gộp · Mạng xã hội (Chung cookies · Chặn QC & tự ngủ nền)", true),
+                        _ => ("Ứng dụng Native (Rust / Desktop · Nhẹ tối đa & Tự cập nhật GitHub)", false),
+                    };
+                    lo.cat_sections.push((title.to_string(), y, is_web_sec));
+                    y += 26;
+                    cur_group = Some(grp);
+                }
                 let cx = pad_x + col * (card_w + gap);
-                let cy = y + row * (card_h + gap);
+                let cy = y;
                 let cr = mk_rect(cx, cy, card_w, card_h);
                 let br = mk_rect(cr.right - 108, cr.bottom - 34, 94, 24);
                 lo.cat_card_rects.push(cr);
                 lo.cat_btn_rects.push(br);
+                col += 1;
+                if col >= cols {
+                    col = 0;
+                    y += card_h + gap;
+                }
             }
-            let total_rows = ((state.catalog_cards.len() as i32 + cols - 1) / cols).max(1);
-            lo.total_content_height = (y + state.scroll_y) + total_rows * (card_h + gap) + 56;
+            if col > 0 {
+                y += card_h + gap;
+            }
+            lo.total_content_height = (y + state.scroll_y) + 56;
         }
         lo
     }
@@ -1671,7 +1701,14 @@ impl Renderer {
             );
         } else {
             // Discover category filters
-            let labels = [("All", "Tất cả"), ("Social", "Mạng xã hội"), ("Video", "Video"), ("Music", "Âm nhạc")];
+            let labels = [
+                ("All", "Tất cả"),
+                ("WebView2", "WebView2 gộp"),
+                ("Native", "App Native"),
+                ("Video", "Video"),
+                ("Music", "Âm nhạc"),
+                ("Social", "Mạng xã hội"),
+            ];
             for (i, (key, fr)) in lo.filter_rects.iter().enumerate() {
                 let active = state.discover_filter.eq_ignore_ascii_case(key);
                 let hov = state.hover_filter == Some(i);
@@ -1698,6 +1735,32 @@ impl Renderer {
                         D2dTheme::PRIMARY_FG
                     } else {
                         D2dTheme::TEXT_SECONDARY
+                    },
+                );
+            }
+
+            // Discover visual section headers
+            for (sec_title, sy, is_web_sec) in &lo.cat_sections {
+                let syf = *sy as f32;
+                let dot_c = if *is_web_sec {
+                    D2dTheme::DOT_WEB
+                } else {
+                    D2dTheme::DOT_LIVE
+                };
+                self.fill_circle(pad_x as f32 + 5.0, syf + 10.0, 3.2, dot_c);
+                self.draw_text(
+                    sec_title,
+                    &self.fmt_small,
+                    frect(
+                        (pad_x + 15) as f32,
+                        syf,
+                        (pad_x + content_w) as f32,
+                        syf + 20.0,
+                    ),
+                    if *is_web_sec {
+                        D2dTheme::DOT_WEB
+                    } else {
+                        D2dTheme::TEXT_PRIMARY
                     },
                 );
             }
@@ -2037,4 +2100,18 @@ pub fn frect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 
 pub fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// Groups Discover catalog cards into visual sections:
+/// `0` = Shared WebView2 (Video & Music), `1` = Shared WebView2 (Social), `2` = Native Desktop apps.
+pub fn discover_card_group(item: &crate::store::CatalogAppItem) -> u8 {
+    if !item.web_url.is_empty() {
+        if item.category.eq_ignore_ascii_case("Social") {
+            1
+        } else {
+            0
+        }
+    } else {
+        2
+    }
 }

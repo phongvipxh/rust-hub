@@ -82,6 +82,11 @@ const BUILTIN_CORE_RULES: &str = r#"
 ||mon-va.tiktokv.com/monitor_browser/
 ||mcs-sg.tiktokv.com/v1/list
 ||mcs-va.tiktokv.com/v1/list
+||adeventtracker.spotify.com^
+||log2.spotify.com^
+||spclient.wg.spotify.com/ads/
+||spclient.wg.spotify.com/ad-logic/
+||spclient.wg.spotify.com/gabo-receiver-service/
 ||admicro.vn^
 ||admicro1.vcmedia.vn^
 ||ads.zalo.me^
@@ -1186,6 +1191,8 @@ fn is_media_cdn_host_for_fast_skip(host: &str) -> bool {
         || host.ends_with("tiktokcdn.com")
         || host.ends_with("tiktokcdn-us.com")
         || host.ends_with("tiktokcdn-eu.com")
+        || host.ends_with("scdn.co")
+        || host.ends_with("spotifycdn.com")
 }
 
 fn extract_custom_webview_patterns_into(
@@ -1720,6 +1727,10 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         || req_host.ends_with("muscdn.com")
         || req_host.ends_with("ibytedtos.com")
         || req_host.ends_with("byteoversea.com")
+        || req_host.ends_with("scdn.co")
+        || req_host.ends_with("spotifycdn.com")
+        || req_host == "apresolve.spotify.com"
+        || req_host == "accounts.spotify.com"
         || req_host.starts_with("mssdk")
         || (req_host.ends_with("fbcdn.net")
             && (req_host.starts_with("scontent")
@@ -1776,7 +1787,37 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
             || url_lower.contains("/youtubei/v1/next")
             || url_lower.contains("/youtubei/v1/browse")
             || url_lower.contains("/youtubei/v1/search")
+            || url_lower.contains("/youtubei/v1/music/")
             || url_lower.contains("/s/player/"))
+    {
+        return true;
+    }
+    // Never network-block Spotify Web core Widevine DRM, audio storage, lyrics, Connect, or catalog APIs
+    // while still blocking Spotify ad/telemetry endpoints (`adeventtracker`, `log2`, `/ads/`, `/ad-logic/`, `/gabo-receiver-service/`).
+    if req_host.ends_with("spotify.com")
+        && req_host != "adeventtracker.spotify.com"
+        && req_host != "log2.spotify.com"
+        && !url_lower.contains("/ads/")
+        && !url_lower.contains("/ad-logic/")
+        && !url_lower.contains("/gabo-receiver-service/")
+        && (url_lower.contains("/widevine-license/")
+            || url_lower.contains("/melody/")
+            || url_lower.contains("/color-lyrics/")
+            || url_lower.contains("/connect-state/")
+            || url_lower.contains("/track-playback/")
+            || url_lower.contains("/pathfinder/")
+            || url_lower.contains("/storage-resolve/")
+            || url_lower.contains("/get_access_token")
+            || url_lower.contains("/api/token")
+            || url_lower.contains("/playback/")
+            || url_lower.contains("/state-machine/")
+            || url_lower.contains("/v1/me")
+            || url_lower.contains("/v1/tracks")
+            || url_lower.contains("/v1/playlists")
+            || url_lower.contains("/v1/albums")
+            || url_lower.contains("/v1/artists")
+            || url_lower.contains("/v1/browse")
+            || url_lower.contains("/v1/search"))
     {
         return true;
     }
@@ -1980,6 +2021,10 @@ mod tests {
             ("https://media1.admicro.vn/core/adm_tracking.js", "vnexpress.net"),
             ("https://adtima.vn/sdk/banner.js", "zingnews.vn"),
             ("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "dantri.com.vn"),
+            ("https://adeventtracker.spotify.com/v1/event", "open.spotify.com"),
+            ("https://spclient.wg.spotify.com/ads/v2/config", "open.spotify.com"),
+            ("https://spclient.wg.spotify.com/ad-logic/state/config", "open.spotify.com"),
+            ("https://spclient.wg.spotify.com/gabo-receiver-service/v3/events", "open.spotify.com"),
         ];
         for (url, doc) in must_block {
             assert!(eng.should_block(url, doc, RES_SCRIPT, false), "EXPECTED BLOCK: {url}");
@@ -2020,6 +2065,11 @@ mod tests {
             ("https://edge-chat.messenger.com/chat", "www.messenger.com"),
             ("https://scontent.cdninstagram.com/v/t51.2885-15/reel.mp4", "www.instagram.com"),
             ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "www.youtube.com"),
+            ("https://music.youtube.com/youtubei/v1/player?key=abc", "music.youtube.com"),
+            ("https://audio-ak.spotifycdn.com/audio/abc123", "open.spotify.com"),
+            ("https://i.scdn.co/image/ab67616d0000b273", "open.spotify.com"),
+            ("https://spclient.wg.spotify.com/widevine-license/v1/audio/license", "open.spotify.com"),
+            ("https://spclient.wg.spotify.com/connect-state/v1/devices/hobs_123", "open.spotify.com"),
         ];
         for (url, doc) in must_allow {
             let is_main = url.contains("/watch?v=");

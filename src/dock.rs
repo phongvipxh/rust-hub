@@ -155,6 +155,25 @@ pub fn parse_unread_from_title(title: &str, allow_phrase_fallback: bool) -> (u32
     (0, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepGlobalConfig {
+    pub enabled: bool,
+    pub never_with_media: bool,
+    pub when_hub_hidden: bool,
+    pub default_minutes: i32,
+}
+
+impl Default for SleepGlobalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            never_with_media: true,
+            when_hub_hidden: true,
+            default_minutes: 3,
+        }
+    }
+}
+
 pub struct TabInstance {
     pub uid: u64,
     pub app: HubAppEntry,
@@ -876,7 +895,7 @@ impl TabInstance {
     }
 
     pub fn sleep_now(&mut self) -> bool {
-        self.sleep_now_internal(false, true)
+        self.sleep_now_internal(false, true, false)
     }
 
     pub fn defer_auto_sleep_for_pip(&mut self) {
@@ -885,7 +904,12 @@ impl TabInstance {
         }
     }
 
-    pub fn sleep_now_internal(&mut self, allow_hidden_active: bool, force_manual: bool) -> bool {
+    pub fn sleep_now_internal(
+        &mut self,
+        allow_hidden_active: bool,
+        force_manual: bool,
+        protect_media: bool,
+    ) -> bool {
         if self.state != TabState::Embedded || self.is_sleeping || (self.is_active && !allow_hidden_active) {
             return false;
         }
@@ -900,7 +924,7 @@ impl TabInstance {
                 if skip {
                     return false;
                 }
-                WebTabSlot::try_suspend_rc(slot, force_manual);
+                WebTabSlot::try_suspend_rc(slot, force_manual, protect_media);
                 // Real sleeping state mirrors async TrySuspendCompletedHandler confirmation
                 self.is_sleeping = slot.borrow().is_suspended();
                 if self.is_sleeping {
@@ -1005,6 +1029,11 @@ impl TabInstance {
         ok
     }
 
+    pub fn is_audible_for_sleep(&self, shared_wv2_audio_active: bool) -> bool {
+        (self.has_active_audio && !self.is_audio_muted)
+            || (self.uses_shared_child_wv2 && shared_wv2_audio_active)
+    }
+
     pub fn update_audio_and_sleep(
         &mut self,
         audio_snapshot: &HashMap<u32, AudioState>,
@@ -1014,6 +1043,7 @@ impl TabInstance {
         hub_visible: bool,
         shared_wv2_exclusive_pids: &[u32],
         shared_wv2_audio_active: bool,
+        sleep_cfg: SleepGlobalConfig,
     ) -> (bool, bool) {
         let mut newly_started = false;
         if self.state != TabState::Embedded || self.is_sleeping {
@@ -1095,19 +1125,22 @@ impl TabInstance {
             changed = true;
         }
 
-        // Smart per-app auto-sleep for hidden/inactive tabs (including active tab while RustHub is minimized or in tray!)
-        if allow_auto_sleep
-            && !effectively_visible
-            && self.app.sleep_after_minutes > 0
-            && !self.app.sleep_policy.eq_ignore_ascii_case("Never")
-        {
-            let since = *self.inactive_since.get_or_insert_with(Instant::now);
-            let audible = (playing && !muted) || (self.uses_shared_child_wv2 && shared_wv2_audio_active);
-            if self.app.sleep_policy.eq_ignore_ascii_case("WhenSilent") && audible {
+        // Smart global + per-app auto-sleep for hidden/inactive tabs (including active tab while Hub is minimized/in tray if enabled)
+        if allow_auto_sleep && !effectively_visible && sleep_cfg.enabled && !self.app.is_sleep_exempt() {
+            if self.is_active && !hub_visible && !sleep_cfg.when_hub_hidden {
+                // Keep active tab warm while RustHub is minimized/in tray when user disabled hidden-Hub sleep
                 self.inactive_since = Some(Instant::now());
-            } else if since.elapsed() >= Duration::from_secs((self.app.sleep_after_minutes as u64) * 60) {
-                if self.sleep_now_internal(!hub_visible, false) {
-                    changed = true;
+            } else {
+                let wait_mins = self.app.effective_sleep_minutes(sleep_cfg.default_minutes);
+                let since = *self.inactive_since.get_or_insert_with(Instant::now);
+                let audible = self.is_audible_for_sleep(shared_wv2_audio_active);
+                let protect_media = self.app.should_protect_media(sleep_cfg.never_with_media);
+                if protect_media && audible {
+                    self.inactive_since = Some(Instant::now());
+                } else if since.elapsed() >= Duration::from_secs((wait_mins as u64) * 60) {
+                    if self.sleep_now_internal(!hub_visible, false, protect_media) {
+                        changed = true;
+                    }
                 }
             }
         }

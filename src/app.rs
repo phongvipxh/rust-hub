@@ -212,7 +212,7 @@ static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 enum PendingModal {
     OpenSettings,
     ShowAdblockPanel,
-    ShowCustomAdblockFilters(u64, String),
+    ShowCustomAdblockFilters(u64, String, bool), // (tab_uid, host, defer_reload_tab)
     AddApp,
     EditApp(String),        // stable app.id (immune to background Vec mutations)
     AttachWindow,
@@ -295,6 +295,8 @@ pub struct HubApp {
     pub page_index: usize, // 0 = My Apps, 1 = Discover
     pub discover_filter: String,
     pub scroll_y: i32,
+    pub scroll_wheel_rem: i32,
+    pub tab_wheel_rem: i32,
     pub tab_scroll_offset: usize,
     pub tab_scroll_follow_active: bool,
     pub banner_notice: String,
@@ -497,6 +499,8 @@ impl HubApp {
                 page_index: 0,
                 discover_filter: "All".into(),
                 scroll_y: 0,
+                scroll_wheel_rem: 0,
+                tab_wheel_rem: 0,
                 tab_scroll_offset: 0,
                 tab_scroll_follow_active: true,
                 banner_notice: String::new(),
@@ -1015,9 +1019,17 @@ impl HubApp {
     fn filtered_catalog(&self) -> Vec<CatalogCardVisual> {
         let mut out = Vec::new();
         for item in &self.catalog_all {
-            if self.discover_filter != "All"
-                && !item.category.eq_ignore_ascii_case(&self.discover_filter)
-            {
+            let is_web = !item.web_url.is_empty();
+            let keep = if self.discover_filter.eq_ignore_ascii_case("All") {
+                true
+            } else if self.discover_filter.eq_ignore_ascii_case("WebView2") {
+                is_web
+            } else if self.discover_filter.eq_ignore_ascii_case("Native") {
+                !is_web
+            } else {
+                item.category.eq_ignore_ascii_case(&self.discover_filter)
+            };
+            if !keep {
                 continue;
             }
             let installed = self.config.apps.iter().find(|a| {
@@ -1066,6 +1078,8 @@ impl HubApp {
                 busy_text: busy,
             });
         }
+        // Keep stable visual section order (0=WebView2 Video/Music, 1=WebView2 Social, 2=Native) matching d2d::compute_layout 1-to-1!
+        out.sort_by_key(|c| crate::d2d::discover_card_group(&c.item));
         out
     }
 
@@ -1086,11 +1100,33 @@ impl HubApp {
             } else if !exists {
                 ("Thiếu file .exe".into(), false, false)
             } else if app.is_web_app() {
-                ("WebView2 gộp".into(), false, false)
-            } else if app.sleep_policy.eq_ignore_ascii_case("Never") {
-                ("Sẵn sàng · Giữ nền".into(), false, false)
+                if !self.config.sleep_enabled {
+                    ("WebView2 gộp".into(), false, false)
+                } else if app.is_sleep_exempt() {
+                    ("WebView2 · Không ngủ".into(), false, false)
+                } else {
+                    (
+                        format!(
+                            "WebView2 · Ngủ {}p",
+                            app.effective_sleep_minutes(self.config.sleep_default_minutes)
+                        ),
+                        false,
+                        false,
+                    )
+                }
+            } else if !self.config.sleep_enabled {
+                ("Sẵn sàng".into(), false, false)
+            } else if app.is_sleep_exempt() {
+                ("Sẵn sàng · Không ngủ".into(), false, false)
             } else {
-                (format!("Sẵn sàng · Ngủ {}p", app.sleep_after_minutes), false, false)
+                (
+                    format!(
+                        "Sẵn sàng · Ngủ {}p",
+                        app.effective_sleep_minutes(self.config.sleep_default_minutes)
+                    ),
+                    false,
+                    false,
+                )
             };
 
             let upd_ver = if exists && !app.is_web_app() && !app.git_hub_repo.is_empty() {
@@ -2128,6 +2164,15 @@ impl HubApp {
 
     // --- Health, Audio, Smart Sleep & Hotkeys ---
 
+    fn sleep_global_config(&self) -> crate::dock::SleepGlobalConfig {
+        crate::dock::SleepGlobalConfig {
+            enabled: self.config.sleep_enabled,
+            never_with_media: self.config.sleep_never_with_media,
+            when_hub_hidden: self.config.sleep_when_hub_hidden,
+            default_minutes: self.config.sleep_default_minutes,
+        }
+    }
+
     fn on_health_tick(&mut self) {
         self.health_tick_count = self.health_tick_count.wrapping_add(1);
         self.update_health_timer();
@@ -2158,6 +2203,7 @@ impl HubApp {
 
         let allow_auto_sleep = !self.modal_open;
         let shared_wv2_audio = self.shared_wv2_audio_active;
+        let sleep_cfg = self.sleep_global_config();
         let mut unhidden_tab_idx: Option<usize> = None;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if unhidden_tab_idx.is_none() && t.check_self_unhidden(vis) {
@@ -2175,6 +2221,7 @@ impl HubApp {
                 vis,
                 &[],
                 shared_wv2_audio,
+                sleep_cfg,
             );
             if t.uses_shared_child_wv2 && t.is_sleeping != was_sleeping {
                 shared_child_sleep_changed = true;
@@ -2352,6 +2399,7 @@ impl HubApp {
         }
         let vis = self.is_hub_visible_and_unminimized();
         let shared_wv2_audio = self.shared_wv2_audio_active;
+        let sleep_cfg = self.sleep_global_config();
         let (changed, started) = self.tabs[idx].update_audio_and_sleep(
             &self.cached_audio_snap,
             self.cached_proc_map.as_ref(),
@@ -2360,6 +2408,7 @@ impl HubApp {
             vis,
             &[],
             shared_wv2_audio,
+            sleep_cfg,
         );
         if started && self.config.auto_mute_other_audio {
             self.mute_other_audio_tabs(idx);
@@ -3409,7 +3458,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         action,
         PendingModal::OpenSettings
             | PendingModal::ShowAdblockPanel
-            | PendingModal::ShowCustomAdblockFilters(_, _)
+            | PendingModal::ShowCustomAdblockFilters(_, _, _)
             | PendingModal::AddApp
             | PendingModal::EditApp(_)
             | PendingModal::AttachWindow
@@ -3451,39 +3500,73 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
     match action {
         PendingModal::OpenSettings => {
             let mut cfg_copy = cell.borrow().config.clone();
-            let (saved, filters_updated) = dialogs::show_settings_dialog(hub_hwnd, &mut cfg_copy);
-            let mut apply_web_slots: Option<(Vec<Rc<RefCell<WebTabSlot>>>, crate::webview::WebOptConfig)> = None;
-            if saved || filters_updated {
+            let res = dialogs::show_settings_dialog(hub_hwnd, &mut cfg_copy);
+            let mut apply_web_slots: Option<(Vec<(Rc<RefCell<WebTabSlot>>, bool)>, crate::webview::WebOptConfig)> = None;
+            if res.saved || res.filters_updated || res.open_custom_adblock_filters {
                 let mut app = cell.borrow_mut();
                 if app.torn_down {
                     return;
                 }
-                let mut need_web_push = filters_updated;
-                if saved {
+                let mut need_web_push = res.filters_updated;
+                let mut msgr_reload_needed = false;
+                if res.saved {
                     let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
                     let close_kids_changed =
                         app.config.close_children_on_quit != cfg_copy.close_children_on_quit;
                     let lang_changed = !app.config.app_language.eq_ignore_ascii_case(&cfg_copy.app_language);
+                    let sleep_enabled_changed = app.config.sleep_enabled != cfg_copy.sleep_enabled;
+                    let sleep_when_hidden_changed =
+                        app.config.sleep_when_hub_hidden != cfg_copy.sleep_when_hub_hidden;
+                    let sleep_media_changed =
+                        app.config.sleep_never_with_media != cfg_copy.sleep_never_with_media;
+                    let sleep_default_changed =
+                        app.config.sleep_default_minutes != cfg_copy.sleep_default_minutes;
+                    let global_sleep_tightened = (sleep_enabled_changed && cfg_copy.sleep_enabled)
+                        || (sleep_when_hidden_changed && cfg_copy.sleep_when_hub_hidden)
+                        || (sleep_media_changed && !cfg_copy.sleep_never_with_media)
+                        || sleep_default_changed;
+                    msgr_reload_needed =
+                        app.config.messenger_pinned_chats != cfg_copy.messenger_pinned_chats;
                     let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
                         || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
                         || app.config.web_optimize_media != cfg_copy.web_optimize_media
                         || app.config.web_auto_hd_video != cfg_copy.web_auto_hd_video
                         || app.config.yt_codec_mode != cfg_copy.yt_codec_mode
+                        || app.config.adblock_whitelisted_hosts != cfg_copy.adblock_whitelisted_hosts
                         || app.config.messenger_desktop_layout != cfg_copy.messenger_desktop_layout
-                        || app.config.messenger_block_typing != cfg_copy.messenger_block_typing;
+                        || app.config.messenger_pinned_chats != cfg_copy.messenger_pinned_chats
+                        || app.config.messenger_block_typing != cfg_copy.messenger_block_typing
+                        || app.config.messenger_hide_avatars != cfg_copy.messenger_hide_avatars
+                        || app.config.messenger_redact_mode != cfg_copy.messenger_redact_mode
+                        || app.config.messenger_spellcheck != cfg_copy.messenger_spellcheck;
                     app.config.close_to_tray = cfg_copy.close_to_tray;
                     app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
                     app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
+                    app.config.sleep_enabled = cfg_copy.sleep_enabled;
+                    app.config.sleep_never_with_media = cfg_copy.sleep_never_with_media;
+                    app.config.sleep_when_hub_hidden = cfg_copy.sleep_when_hub_hidden;
+                    app.config.sleep_default_minutes = cfg_copy.sleep_default_minutes.clamp(1, 180);
                     app.config.cap_background_cpu = cfg_copy.cap_background_cpu;
                     app.config.share_child_webview2_data = cfg_copy.share_child_webview2_data;
                     app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
                     app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
                     app.config.web_optimize_media = cfg_copy.web_optimize_media;
                     app.config.web_auto_hd_video = cfg_copy.web_auto_hd_video;
+                    app.config.adblock_whitelisted_hosts = cfg_copy.adblock_whitelisted_hosts;
                     app.config.messenger_desktop_layout = cfg_copy.messenger_desktop_layout;
+                    app.config.messenger_pinned_chats = cfg_copy.messenger_pinned_chats;
                     app.config.messenger_block_typing = cfg_copy.messenger_block_typing;
+                    app.config.messenger_hide_avatars = cfg_copy.messenger_hide_avatars;
+                    app.config.messenger_redact_mode = cfg_copy.messenger_redact_mode;
+                    app.config.messenger_spellcheck = cfg_copy.messenger_spellcheck;
                     app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
                     app.config.app_language = cfg_copy.app_language;
+                    for edited in &cfg_copy.apps {
+                        if let Some(dst) = app.config.apps.iter_mut().find(|a| a.id == edited.id) {
+                            dst.sleep_policy = edited.sleep_policy.clone();
+                            dst.sleep_after_minutes = edited.sleep_after_minutes.clamp(0, 180);
+                        }
+                    }
                     app.config.save();
                     if web_changed || lang_changed {
                         app.web_engine.update_options(&app.config);
@@ -3511,6 +3594,8 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     }
                     let cap = app.config.cap_background_cpu;
                     let close_kids = app.config.close_children_on_quit;
+                    let global_sleep_on = app.config.sleep_enabled;
+                    let mut eff_or_wake_dirty = cap_changed;
                     for t in &mut app.tabs {
                         if cap_changed {
                             t.set_cap_bg_cpu_enabled(cap);
@@ -3518,23 +3603,66 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         if close_kids_changed {
                             t.set_close_children_on_quit(close_kids);
                         }
+                        let mut pol_changed = false;
+                        let mut min_changed = false;
+                        if let Some(updated_app) = cfg_copy.apps.iter().find(|a| a.id == t.app.id) {
+                            pol_changed =
+                                !t.app.sleep_policy.eq_ignore_ascii_case(&updated_app.sleep_policy);
+                            min_changed =
+                                t.app.sleep_after_minutes != updated_app.sleep_after_minutes;
+                            if pol_changed || min_changed {
+                                t.app.sleep_policy = updated_app.sleep_policy.clone();
+                                t.app.sleep_after_minutes = updated_app.sleep_after_minutes.clamp(0, 180);
+                            }
+                        }
+                        if t.is_sleeping && (!global_sleep_on || t.app.is_sleep_exempt()) {
+                            // Immediately wake tabs that are now exempted or when global Auto-Sleep is turned OFF!
+                            t.wake_now();
+                            eff_or_wake_dirty = true;
+                        } else if !t.is_active
+                            && !t.is_sleeping
+                            && (global_sleep_tightened || pol_changed || min_changed)
+                        {
+                            // Reset stale idle timestamps so newly enabled/tightened Sleep rules count fresh from now!
+                            t.defer_auto_sleep_for_pip();
+                        }
+                        if pol_changed && !t.is_web() {
+                            t.apply_efficiency_for_state(!t.is_active);
+                            eff_or_wake_dirty = true;
+                        }
+                    }
+                    if eff_or_wake_dirty {
+                        app.schedule_web_and_child_efficiency();
                     }
                 }
                 if need_web_push {
                     let web_opt = app.web_engine.current_options();
-                    let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                    let slots: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = app
                         .tabs
                         .iter()
-                        .filter_map(|t| t.web_slot.clone())
+                        .filter_map(|t| {
+                            t.web_slot.clone().map(|s| {
+                                let reload = msgr_reload_needed
+                                    && crate::messenger::is_messenger_url(&t.app.web_url);
+                                (s, reload)
+                            })
+                        })
                         .collect();
                     apply_web_slots = Some((slots, web_opt));
+                }
+                if res.open_custom_adblock_filters {
+                    app.schedule_modal(PendingModal::ShowCustomAdblockFilters(
+                        0,
+                        String::new(),
+                        false,
+                    ));
                 }
                 app.invalidate();
             }
             // Drop HubApp borrow BEFORE calling WebView2 COM methods!
             if let Some((slots, web_opt)) = apply_web_slots {
-                for slot in slots {
-                    WebTabSlot::apply_live_options_rc(&slot, &web_opt);
+                for (slot, reload_after) in slots {
+                    WebTabSlot::apply_live_options_rc_with_reload(&slot, &web_opt, reload_after);
                 }
             }
         }
@@ -3581,6 +3709,8 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     if app.torn_down {
                         return;
                     }
+                    let reload_now = res.reload_tab && !res.open_custom_filters;
+                    let defer_reload = res.reload_tab && res.open_custom_filters;
                     if res.changed {
                         app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
                         app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
@@ -3591,7 +3721,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         let web_opt = app.web_engine.current_options();
                         let mut active_reloaded_via_script = false;
                         for t in &mut app.tabs {
-                            if t.uid == tab_uid && res.reload_tab {
+                            if t.uid == tab_uid && reload_now {
                                 let broken = t.state == TabState::Error
                                     || t.web_slot
                                         .as_ref()
@@ -3609,12 +3739,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             }
                         }
                         post_opt = Some(web_opt);
-                        if res.reload_tab && !active_reloaded_via_script {
+                        if reload_now && !active_reloaded_via_script {
                             if let Some(ti) = app.tabs.iter().position(|t| t.uid == tab_uid) {
                                 app.reload_web_tab(ti);
                             }
                         }
-                    } else if res.reload_tab {
+                    } else if reload_now {
                         if let Some(ti) = app.tabs.iter().position(|t| t.uid == tab_uid) {
                             app.reload_web_tab(ti);
                         }
@@ -3630,6 +3760,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         app.schedule_modal(PendingModal::ShowCustomAdblockFilters(
                             tab_uid,
                             info.host.clone(),
+                            defer_reload,
                         ));
                     } else if res.open_full_settings {
                         app.schedule_modal(PendingModal::OpenSettings);
@@ -3647,20 +3778,34 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 }
             }
         }
-        PendingModal::ShowCustomAdblockFilters(_tab_uid, host) => {
+        PendingModal::ShowCustomAdblockFilters(tab_uid, host, defer_reload) => {
             let mut cfg_copy = cell.borrow().config.clone();
             let changed = dialogs::show_custom_adblock_filters_dialog(hub_hwnd, &host, &mut cfg_copy);
             let mut apply_list: Option<(Vec<Rc<RefCell<WebTabSlot>>>, crate::webview::WebOptConfig)> = None;
+            let mut deferred_reload_slot: Option<(Rc<RefCell<WebTabSlot>>, crate::webview::WebOptConfig)> = None;
             if changed {
                 let mut app = cell.borrow_mut();
                 if app.torn_down {
                     return;
                 }
+                let net_changed = app.config.adblock_custom_rules != cfg_copy.adblock_custom_rules
+                    || app.config.adblock_custom_lists != cfg_copy.adblock_custom_lists;
+                let want_reload = tab_uid != 0 && (defer_reload || net_changed);
+                let reload_sid = if want_reload {
+                    app.tabs
+                        .iter()
+                        .find(|t| t.uid == tab_uid)
+                        .and_then(|t| t.web_slot_id())
+                        .unwrap_or(0) as usize
+                } else {
+                    0
+                };
                 app.config.adblock_custom_rules = cfg_copy.adblock_custom_rules;
                 app.config.adblock_custom_lists = cfg_copy.adblock_custom_lists;
                 app.config.adblock_custom_cosmetic = cfg_copy.adblock_custom_cosmetic;
                 app.config.save();
                 // Write custom rules/lists manifest atomically (<1 ms) and compile the full engine OFF the UI thread!
+                // Pass `reload_sid` via WPARAM so the originating tab reloads cleanly AFTER the new network engine is live!
                 adblock::write_custom_filters_to_disk(
                     &app.config.adblock_custom_rules,
                     &app.config.adblock_custom_lists,
@@ -3672,7 +3817,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         let _ = PostMessageW(
                             HWND(hub_raw as *mut _),
                             WM_ADBLOCK_ENGINE_READY,
-                            WPARAM(0),
+                            WPARAM(reload_sid),
                             LPARAM(0),
                         );
                     }
@@ -3686,12 +3831,39 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     .collect();
                 apply_list = Some((slots, web_opt));
                 app.invalidate();
+            } else if defer_reload && tab_uid != 0 {
+                // User toggled AdBlock in AdblockPanel before opening Custom Filters, then closed Custom Filters without edits -> flush deferred reload now!
+                let mut app = cell.borrow_mut();
+                if app.torn_down {
+                    return;
+                }
+                let web_opt = app.web_engine.current_options();
+                if let Some(ti) = app.tabs.iter().position(|t| t.uid == tab_uid) {
+                    let broken = app.tabs[ti].state == TabState::Error
+                        || app.tabs[ti]
+                            .web_slot
+                            .as_ref()
+                            .map(|s| s.borrow().error.is_some() || s.borrow().closed)
+                            .unwrap_or(true);
+                    if broken {
+                        app.reload_web_tab(ti);
+                    } else {
+                        app.tabs[ti].wake_now();
+                        if let Some(ref slot) = app.tabs[ti].web_slot {
+                            deferred_reload_slot = Some((slot.clone(), web_opt));
+                        }
+                    }
+                }
+                app.invalidate();
             }
             // Drop HubApp borrow BEFORE calling WebView2 COM STA methods!
             if let Some((slots, web_opt)) = apply_list {
                 for slot in slots {
                     WebTabSlot::apply_live_options_rc(&slot, &web_opt);
                 }
+            }
+            if let Some((slot, web_opt)) = deferred_reload_slot {
+                WebTabSlot::apply_live_options_rc_with_reload(&slot, &web_opt, true);
             }
         }
         PendingModal::AddApp => {
@@ -3754,6 +3926,11 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             }
                         } else {
                             let is_bg = !app.tabs[ti].is_active;
+                            let sleep_changed = !app.tabs[ti]
+                                .app
+                                .sleep_policy
+                                .eq_ignore_ascii_case(&updated.sleep_policy)
+                                || app.tabs[ti].app.sleep_after_minutes != updated.sleep_after_minutes;
                             let slot_broken = app.tabs[ti].state == TabState::Error
                                 || app.tabs[ti]
                                     .web_slot
@@ -3761,6 +3938,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                     .map(|s| s.borrow().error.is_some() || s.borrow().closed)
                                     .unwrap_or(false);
                             app.tabs[ti].app = updated;
+                            if app.tabs[ti].is_sleeping && app.tabs[ti].app.is_sleep_exempt() {
+                                app.tabs[ti].wake_now();
+                                app.schedule_web_and_child_efficiency();
+                            } else if is_bg && !app.tabs[ti].is_sleeping && sleep_changed {
+                                app.tabs[ti].defer_auto_sleep_for_pip();
+                            }
                             if url_changed {
                                 if slot_broken {
                                     // Recreate broken/errored WebView2 slot cleanly instead of calling Navigate on a dead slot!
@@ -4688,23 +4871,40 @@ unsafe extern "system" fn hub_wnd_proc(
                 let n = app.tabs.len();
                 let max_vis = app.layout.max_visible_tabs;
                 if dy >= 0 && dy < D2dTheme::TAB_BAR_H && max_vis > 0 && n > max_vis {
-                    let max_start = n - max_vis;
-                    let next = if delta > 0 {
-                        app.tab_scroll_offset.saturating_sub(1)
-                    } else {
-                        (app.tab_scroll_offset + 1).min(max_start)
-                    };
-                    if next != app.tab_scroll_offset {
-                        app.tab_scroll_offset = next;
-                        app.tab_scroll_follow_active = false;
-                        app.hide_tab_preview();
-                        app.invalidate();
+                    app.tab_wheel_rem += delta;
+                    let notches = app.tab_wheel_rem / 120;
+                    if notches != 0 {
+                        app.tab_wheel_rem -= notches * 120;
+                        let max_start = n - max_vis;
+                        let next = if notches > 0 {
+                            app.tab_scroll_offset.saturating_sub(notches as usize)
+                        } else {
+                            (app.tab_scroll_offset + (-notches) as usize).min(max_start)
+                        };
+                        if next != app.tab_scroll_offset {
+                            app.tab_scroll_offset = next;
+                            app.tab_scroll_follow_active = false;
+                            app.hide_tab_preview();
+                            app.invalidate();
+                        }
                     }
                 } else if app.active_tab.is_none() {
                     let (_, h) = app.client_size_dip();
                     let max_scroll = (app.layout.total_content_height - h).max(0);
-                    app.scroll_y = (app.scroll_y - delta / 3).clamp(0, max_scroll);
-                    app.invalidate();
+                    // Precision Touchpad / high-res wheel accumulator (never drops |delta| < 3!)
+                    app.scroll_wheel_rem += delta;
+                    let step = (app.scroll_wheel_rem * 40) / 120;
+                    if step != 0 {
+                        app.scroll_wheel_rem -= step * 3;
+                        let next = (app.scroll_y - step).clamp(0, max_scroll);
+                        if next == 0 || next == max_scroll {
+                            app.scroll_wheel_rem = 0;
+                        }
+                        if next != app.scroll_y {
+                            app.scroll_y = next;
+                            app.invalidate();
+                        }
+                    }
                 }
             }
             return LRESULT(0);
@@ -5169,16 +5369,26 @@ unsafe extern "system" fn hub_wnd_proc(
             return LRESULT(0);
         }
         WM_ADBLOCK_ENGINE_READY => {
-            if let Ok(app) = cell.try_borrow() {
+            let reload_sid = wparam.0 as u32;
+            if let Ok(mut app) = cell.try_borrow_mut() {
                 let web_opt = app.web_engine.current_options();
-                let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
-                    .tabs
-                    .iter()
-                    .filter_map(|t| t.web_slot.clone())
-                    .collect();
+                let mut slots: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = Vec::new();
+                for t in &mut app.tabs {
+                    if let Some(slot) = t.web_slot.clone() {
+                        let do_reload = reload_sid != 0 && t.web_slot_id() == Some(reload_sid);
+                        if do_reload {
+                            t.wake_now();
+                        }
+                        slots.push((slot, do_reload));
+                    }
+                }
                 drop(app);
-                for slot in slots {
-                    WebTabSlot::refresh_cosmetic_only_rc(&slot, &web_opt);
+                for (slot, do_reload) in slots {
+                    if do_reload {
+                        WebTabSlot::apply_live_options_rc_with_reload(&slot, &web_opt, true);
+                    } else {
+                        WebTabSlot::refresh_cosmetic_only_rc(&slot, &web_opt);
+                    }
                 }
             } else {
                 let _ = PostMessageW(hwnd, WM_ADBLOCK_ENGINE_READY, wparam, lparam);
@@ -5233,6 +5443,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     &[]
                 };
                 let shared_wv2_audio = a.shared_wv2_audio_active;
+                let sleep_cfg = a.sleep_global_config();
                 let mut changed = false;
                 let mut shared_child_eff_dirty = a.shared_wv2_audio_active != prev_shared_wv2_audio;
                 let mut newly_audio_idx: Option<usize> = None;
@@ -5246,6 +5457,7 @@ unsafe extern "system" fn hub_wnd_proc(
                             vis,
                             shared_wv2_exclusive_pids,
                             shared_wv2_audio,
+                            sleep_cfg,
                         );
                         if ac {
                             changed = true;
@@ -5401,15 +5613,20 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                     MONITOR_ACT_SLEEP_BG => {
                         let vis = app.is_hub_visible_and_unminimized();
+                        let global_protect_media = app.config.sleep_never_with_media;
+                        let allow_hidden_active = app.config.sleep_when_hub_hidden;
+                        let shared_wv2_audio = app.shared_wv2_audio_active;
                         let mut any_slept = false;
                         for t in &mut app.tabs {
+                            let protect_media = t.app.should_protect_media(global_protect_media);
+                            let audible = t.is_audible_for_sleep(shared_wv2_audio);
                             if t.state == TabState::Embedded
-                                && !(t.is_active && vis)
-                                && !t.has_active_audio
+                                && !(t.is_active && (vis || !allow_hidden_active))
+                                && !(protect_media && audible)
                                 && !t.is_sleeping
-                                && !t.app.sleep_policy.eq_ignore_ascii_case("Never")
+                                && !t.app.is_sleep_exempt()
                             {
-                                if t.sleep_now() {
+                                if t.sleep_now_internal(!vis && allow_hidden_active, false, protect_media) {
                                     any_slept = true;
                                 }
                             }
@@ -5494,6 +5711,8 @@ fn same_catalog_web_url(a: &str, b: &str) -> bool {
         low.replace("://www.threads.net", "://www.threads.com")
             .replace("://threads.net", "://www.threads.com")
             .replace("://threads.com", "://www.threads.com")
+            .replace("://youtube.com", "://www.youtube.com")
+            .replace("://spotify.com", "://open.spotify.com")
     };
     let na = norm(a);
     !na.is_empty() && na == norm(b)

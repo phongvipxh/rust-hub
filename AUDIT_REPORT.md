@@ -1,27 +1,27 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 47 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 50 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-08
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`, bổ sung `src/monitor.rs`) · **31,761 dòng code** (`31,063` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **47 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 47).
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **33,669 dòng code** (`32,971` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **50 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 50).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 5 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5 — Resource Monitor Thực Tế, Flush-Top Tabs, Adaptive Auto-HD, TikTok/Threads, Custom AdBlock Filter Manager & Thay Thế YouTube Bằng Stream Tube:** Round 45–47 · `12` lỗi -> **`AUDIT_CLEAN`** tại Round 47), tổng cộng **310 lỗi / nút thắt hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**17/17 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
+Qua 6 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6 — Phân loại Discover + YouTube/YT Music/Spotify WebView2, Trung tâm Cài đặt Sleep Toàn cục/Từng app & Giao diện Cài đặt 5 Danh mục:** Round 48–50 · `10` lỗi -> **`AUDIT_CLEAN`** tại Round 50), tổng cộng **320 lỗi / nút thắt hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**18/18 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Monitor + AdBlock + Messenger)** | **`1,511,424 bytes` (`1.44 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `CB363CECFE5138499AF55DAC2111A003DD5B27E49B6D92BFBA35B80942C736E2` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,564,672 bytes` (`1.49 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `42EAAD4BCCE625502FFF40FAAF61D0C89430F292514E1C26764EE4BEE1899816` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`17/17 passed`** (bao gồm PDH GPU live sampling `15` PID, multi-platform GitHub release selection, custom AdBlock rules/lists, Stream Tube & video quality migrations, SponsorBlock live, AdBlock 6/6 lists) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`12.74 MB` Private · `14.04 MB` Working Set** (`78 ms` CPU, `0 MB` host GPU VRAM) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`0.340 µs / check`** (`59,419` network + `18,710` cosmetic = `78,129` rules) |
-| **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên cả `RustHub.exe` và `streamtube.exe` |
-| **Kết quả Blind Audit Vòng 47 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`18/18 passed`** (bao gồm global/per-app Sleep policy & media-guard tests, Spotify DRM safelist & ad-block tests, PDH GPU live sampling `15` PID, multi-platform GitHub release selection, custom AdBlock rules/lists, SponsorBlock live, AdBlock 6/6 lists) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`14.88 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
+| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`0.358 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
+| **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
+| **Kết quả Blind Audit Vòng 50 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
@@ -71,6 +71,27 @@ Qua 5 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140`
 | :---: | :---: | --- |
 | **Round 45** | **7** | Sửa trần `navigator.connection.downlink <= 10 Mbps` trên Chromium khiến Auto-HD bị kẹt 1080p + đệm ABR + hẹn giờ hồi phục 61s sau stall; sửa regex nhận diện 60fps (`720p60`/`1080p60`/`2160p60`) khi người dùng chỉnh tay; tạo kho ưu tiên `custom_cosmetic_by_domain` tránh tràn 160 luật EasyList trên YT/FB; loại trừ pattern trùng `FAST_TARGETED_AD_PATTERNS` khi xóa luật tùy chỉnh; nạp danh sách tùy chỉnh offline qua `has_any_disk_lists()`; chặn sớm cú pháp chưa hỗ trợ (`##+js`, `#?#`, `#$#`, regex) tại `validate_custom_rule_supported`; chuyển tải danh sách HTTPS & reload engine sang luồng nền không khóa UI |
 | **Round 46** | **5** | Gắn `HWND` vào `WM_MONITOR_CLOSED` + re-post khi bận + `stop_and_join_worker()` trong `MonitorController::toggle` triệt tiêu race đóng/mở nhanh & ghi đè cờ `alive`; mở rộng trích xuất pattern `FastTargeted` cho cả danh sách HTTPS tùy chỉnh, `|https://...`, Case-C `/ads/...` và ký tự `^`; truyền `isMessengerTab` từ Rust tránh chạy trùng observer News Feed Facebook trên tab Messenger; bỏ qua sự kiện `waiting` trong 1.6s sau khi tua video/SponsorBlock để không hạ nhầm chất lượng Auto-HD; chuyển `ProcessTreeMap::capture()` của nút "Giải phóng RAM ngay" sang chạy đúng 1 lần trên luồng nền |
-| **Round 47** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs` và toàn bộ 17 module dưới `src/` |
+| **Round 47** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch Đợt 5 |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` = **310 lỗi thực tế đã vá** qua 47 vòng Blind Audit độc lập).*
+---
+
+## 5. Đợt 6: Phân Loại Discover + WebView2 Nhạc/Video, Trung Tâm Cài Đặt Sleep & Settings 5 Danh Mục (Round 48 → Round 50 · 10 Lỗi Đã Vá)
+
+1. **Phân loại trực quan Discover & bổ sung bản WebView2 gộp cho YouTube / YT Music / Spotify (`src/store.rs`, `src/d2d.rs`, `src/app.rs`):**
+   - Thêm 6 thẻ lọc (`Tất cả`, `WebView2 gộp`, `App Native`, `Video`, `Âm nhạc`, `Mạng xã hội`) và 3 tiêu đề phân khu màu rõ ràng (`WebView2 gộp · Video & Âm nhạc`, `WebView2 gộp · Mạng xã hội`, `Ứng dụng Native`), đồng bộ thứ tự 1:1 giữa hiển thị và hit-testing.
+   - Bổ sung **YouTube (WebView2)**, **YT Music (WebView2)** (`music.youtube.com`) và **Spotify (WebView2)** (`open.spotify.com`) cạnh các bản Native (`Stream Tube`, `YT Music (Native)`, `Spotifast (Native)`) mà không trùng nhận diện cài đặt.
+2. **Tối ưu sâu WebView2 cho YouTube Music & Spotify (`src/adblock.rs`, `src/webview.rs`):**
+   - Chạy chế độ 0-IPC `FastTargeted` chặn quảng cáo & telemetry Spotify (`adeventtracker`, `log2`, `/ads/`, `/ad-logic/`, `/gabo-receiver-service/`) + `sendBeacon` drop, bảo vệ 100% Widevine DRM (`/widevine-license/`, `widevinecdm.dll`), `scdn.co`, `spotifycdn.com`, lời bài hát và Spotify Connect.
+   - Đóng băng 0% GPU animation nền (`__rh_music_hidden`), tự dừng video lặp Spotify Canvas bị tắt tiếng sau 2.5s khi ẩn tab (giữ 100% luồng nhạc chạy mượt), ẩn gradient nặng trên YT Music, giải mã ảnh bìa bất đồng bộ (`decoding="async"` + `loading="lazy"`), giữ YT Music nhẹ ở chế độ nghe nhạc (không ép 4K video) và giữ nguyên SponsorBlock.
+3. **Trung tâm Cài đặt Ngủ tab (Auto-Sleep) toàn cục & từng app (`src/config.rs`, `src/dock.rs`, `src/webview.rs`, `src/app.rs`):**
+   - Công tắc tổng `Bật tự động ngủ tab chạy nền`, `Không ngủ khi đang phát media / cuộc gọi / PiP` (bảo vệ audio/video đang phát, PiP và cuộc gọi WebRTC `srcObject`, đồng thời vẫn cho phép ngủ tab đã bị tắt tiếng trên mixer), `Cho phép ngủ cả tab đang mở khi thu nhỏ xuống khay`, chọn nhanh thời gian mặc định toàn cục (`1p..30p`) + nút `"Áp dụng tất cả"`, và danh sách từng app cho phép bấm 1 phát bật/tắt ngoại lệ `"✓ Không ngủ"` & đặt thời gian riêng — đồng bộ trực tiếp vào mọi tab đang chạy/đang ngủ ngay lập tức.
+4. **Thiết kế lại Cài đặt khoa học 5 danh mục (`src/dialogs.rs`, Software Direct2D `0 MB` VRAM):**
+   - Bố cục 2 cột với thanh điều hướng trái 5 mục (**Chung & Cửa sổ** · **Ngủ tab & Hiệu năng** · **WebView2 & Video** · **Chặn quảng cáo** · **Messenger Desktop**), tích lũy cuộn Precision Touchpad mượt, điều hướng bàn phím đầy đủ tới mọi nút con, quản lý ngoại lệ Whitelist & nối thẳng sang Bộ lọc tùy chỉnh.
+
+| Vòng | Tổng lỗi | Trọng tâm các lỗi & nút thắt đã xử lý triệt để |
+| :---: | :---: | --- |
+| **Round 48** | **7** | Sửa công tắc toàn cục `sleep_never_with_media` bị `sleep_policy == "WhenSilent"` ghi đè (chuyển về `HubAppEntry::should_protect_media`); đồng bộ hóa logic `MONITOR_ACT_SLEEP_BG` theo `is_audible_for_sleep` (xử lý tab mute & multi shared-ChildWV2 audio); truyền `defer_reload` từ `AdblockPanel` qua `ShowCustomAdblockFilters` và reload tab sau khi engine biên dịch xong trên `WM_ADBLOCK_ENGINE_READY`; bổ sung bộ tích lũy `wheel_rem` cuộn touchpad chính xác cho cả Settings và Home/Discover; kẹp focus (`clamp_focus`) khi xóa dòng Whitelist; bổ sung `focus_stops()` điều hướng bàn phím đầy đủ mọi nút con trong Settings; mở rộng bố cục 2 tầng 88 DIP cho `ActionRow` và `Cycle` có nút phụ triệt tiêu cắt chữ |
+| **Round 49** | **3** | Đọc `b.is_muted` trong `WebTabSlot::try_suspend_rc` để tab WebView2 bị tắt tiếng bằng nút loa/Auto-Mute vẫn ngủ bình thường mà vẫn giữ nguyên cuộc gọi WebRTC & PiP; tự đánh thức tab đang ngủ & reset bộ đếm `inactive_since` + gọi `schedule_web_and_child_efficiency()` khi thay đổi luật Sleep trong `OpenSettings`/`EditApp`; chặn click vùng trống trên thẻ `ActionRow` tự kích hoạt tải bộ lọc |
+| **Round 50** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs`, tất cả 17 module `src/*.rs` và xác minh `widevinecdm.dll` có sẵn trong Evergreen Edge WebView2 |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` = **320 lỗi thực tế đã vá** qua 50 vòng Blind Audit độc lập).*

@@ -44,7 +44,8 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -146,46 +147,79 @@ pub fn browse_exe_file(owner: HWND) -> Option<String> {
 }
 
 // ============================================================================
-// 1. Direct2D Modern Dark Settings Dialog (zero Win32 checkbox clipping/overlap)
+// 1. Direct2D Modern 5-Category Dark Settings Dialog (0 MB GPU VRAM, PerMonitorV2)
 // ============================================================================
 
 const WM_ADBLOCK_UI: u32 = WM_USER + 290;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SettingsDialogResult {
+    pub saved: bool,
+    pub filters_updated: bool,
+    pub open_custom_adblock_filters: bool,
+}
 
 enum AdblockUiMsg {
     Progress(String),
     Done(bool, String),
 }
 
-struct SettingRowDef {
+struct SettingsCategoryMeta {
     title: &'static str,
-    subtitle: &'static str,
+    short_sub: &'static str,
+    heading: &'static str,
+    desc: &'static str,
 }
 
-const SETTING_ROWS: [SettingRowDef; 5] = [
-    SettingRowDef {
-        title: "Thu nhỏ vào System Tray khi đóng",
-        subtitle: "Bấm nút × chỉ ẩn RustHub xuống khay hệ thống thay vì thoát hẳn.",
+const SETTINGS_CATEGORIES: [SettingsCategoryMeta; 5] = [
+    SettingsCategoryMeta {
+        title: "Chung & Cửa sổ",
+        short_sub: "Khay · Ngôn ngữ",
+        heading: "Chung & Cửa sổ",
+        desc: "Hành vi đóng/ẩn khay hệ thống, âm thanh độc quyền và ngôn ngữ mặc định.",
     },
-    SettingRowDef {
-        title: "Đóng toàn bộ ứng dụng con khi thoát RustHub",
-        subtitle: "Tắt sạch mọi tiến trình con, không để app chạy ngầm tốn RAM.",
+    SettingsCategoryMeta {
+        title: "Ngủ tab & Hiệu năng",
+        short_sub: "Sleep · Ngoại lệ",
+        heading: "Ngủ tab (Sleep) & Hiệu năng nền",
+        desc: "Cài thời gian tự ngủ 0% CPU, bảo vệ media/cuộc gọi và danh sách app ngoại lệ.",
     },
-    SettingRowDef {
-        title: "Tự tắt tiếng tab cũ khi tab mới phát âm thanh",
-        subtitle: "Giữ chỉ một nguồn âm thanh phát cùng lúc (WASAPI & WebView2).",
+    SettingsCategoryMeta {
+        title: "WebView2 & Video",
+        short_sub: "HD · Codec · Media",
+        heading: "WebView2 gộp & Chất lượng Video",
+        desc: "Tối ưu mượt nhẹ cho YouTube, YT Music, Spotify, FB, IG, Threads và TikTok.",
     },
-    SettingRowDef {
-        title: "Giới hạn trần CPU 15% cho tab chạy nền",
-        subtitle: "Khóa trần bằng Windows Job Object (0% CPU kiểm tra · miễn cho app nhạc).",
+    SettingsCategoryMeta {
+        title: "Chặn quảng cáo",
+        short_sub: "6+ nguồn · Lọc",
+        heading: "Chặn quảng cáo & Bộ lọc tùy chỉnh",
+        desc: "ABPVN, uBlock Origin, EasyList, bộ lọc người dùng và trang web ngoại lệ.",
     },
-    SettingRowDef {
-        title: "Gộp thư mục WebView2 cho các app Tauri/Pake rời",
-        subtitle: "Dùng chung nhân WebView2 nếu bạn tự thêm nhiều app Tauri/Pake độc lập.",
+    SettingsCategoryMeta {
+        title: "Messenger Desktop",
+        short_sub: "fMess · Riêng tư",
+        heading: "Messenger Desktop (kiểu fMess)",
+        desc: "Bố cục gọn, ghim đoạn chat và các tùy chọn riêng tư cho tab Messenger gộp.",
     },
 ];
 
 const YT_CODEC_MODES: [&str; 4] = ["Auto", "BlockAv1", "H264Only", "H264_30fps"];
 const APP_LANG_MODES: [&str; 3] = ["vi-VN", "en-US", "system"];
+const GLOBAL_SLEEP_PRESETS: [i32; 7] = [1, 2, 3, 5, 10, 15, 30];
+const APP_SLEEP_PRESETS: [i32; 8] = [0, 1, 2, 3, 5, 10, 15, 30]; // 0 = follow global default
+
+fn next_in_presets(presets: &[i32], cur: i32) -> i32 {
+    if let Some(pos) = presets.iter().position(|&v| v == cur) {
+        presets[(pos + 1) % presets.len()]
+    } else {
+        presets
+            .iter()
+            .copied()
+            .find(|&v| v > cur)
+            .unwrap_or(presets[0])
+    }
+}
 
 fn app_lang_label(mode: &str) -> &'static str {
     match mode {
@@ -215,47 +249,183 @@ fn yt_codec_label(mode: &str) -> &'static str {
 fn yt_codec_desc(mode: &str) -> &'static str {
     match mode {
         "Auto" => "Nhanh nhất trên GPU hiện đại (RTX 30/40, Intel Xe) — giải mã cứng AV1/VP9/H.264.",
-        "H264Only" => "Dành cho máy/GPU cũ không hỗ trợ VP9/AV1 (tối đa 1080p, có thể tải chậm hơn trên GPU mới).",
+        "H264Only" => "Dành cho máy/GPU cũ không hỗ trợ VP9/AV1 (tối đa 1080p, nhẹ CPU hơn).",
         "H264_30fps" => "Dành cho máy yếu/pin (1080p 30fps, chặn 60fps + AV1 + VP9).",
         _ => "Giữ VP9/H.264 4K — chỉ bật nếu GPU cũ không có giải mã cứng AV1 (tránh CPU dav1d).",
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToggleKey {
+    CloseToTray,
+    CloseChildrenOnQuit,
+    AutoMuteOtherAudio,
+    SleepEnabled,
+    SleepNeverWithMedia,
+    SleepWhenHubHidden,
+    CapBackgroundCpu,
+    ShareChildWebView2Data,
+    WebAutoHdVideo,
+    WebOptimizeMedia,
+    WebSponsorblockEnabled,
+    WebAdblockEnabled,
+    MessengerDesktopLayout,
+    MessengerPinnedChats,
+    MessengerBlockTyping,
+    MessengerHideAvatars,
+    MessengerRedactMode,
+    MessengerSpellcheck,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CycleKey {
+    AppLanguage,
+    SleepDefaultMinutes,
+    YtCodec,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKey {
+    ApplyDefaultSleepAll,
+    UpdateFilters,
+    OpenCustomFilters,
+}
+
+#[derive(Clone)]
+struct AppSleepEditRow {
+    id: String,
+    name: String,
+    is_web: bool,
+    exempt: bool,
+    minutes: i32,
+    prev_non_never_policy: String,
+}
+
+#[derive(Clone)]
+enum SettingsItem {
+    SectionHeader {
+        title: String,
+        accent: bool,
+    },
+    Toggle {
+        key: ToggleKey,
+        title: String,
+        subtitle: String,
+        dimmed: bool,
+    },
+    Cycle {
+        key: CycleKey,
+        title: String,
+        subtitle: String,
+        pill_label: String,
+        pill_accent: bool,
+        extra_btn: Option<(ActionKey, String)>,
+        dimmed: bool,
+    },
+    ActionRow {
+        title: String,
+        subtitle: String,
+        buttons: Vec<(ActionKey, String, bool)>,
+    },
+    AppSleepRow {
+        app_idx: usize,
+        name: String,
+        is_web: bool,
+        exempt: bool,
+        after_idle: bool,
+        minutes: i32,
+        dimmed: bool,
+    },
+    WhitelistRow {
+        wl_idx: usize,
+        host: String,
+    },
+    InfoBanner {
+        text: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsHoverTarget {
+    Nav(usize),
+    Item(usize),
+    ItemSub(usize, u8), // sub-button inside a row: 0 = extra/first btn, 1 = second btn
+    FooterSave,
+    FooterCancel,
+}
+
 struct SettingsD2dState {
     hwnd: HWND,
     owner: HWND,
-    values: [bool; 11], // 0..5 general, 5=adblock, 6=sponsorblock, 7=opt_media, 8=auto_hd, 9=msgr_desktop, 10=msgr_block_typing
+    active_cat: usize,
+
+    // Live editable settings values
+    close_to_tray: bool,
+    close_children_on_quit: bool,
+    auto_mute_other_audio: bool,
+    sleep_enabled: bool,
+    sleep_never_with_media: bool,
+    sleep_when_hub_hidden: bool,
+    sleep_default_minutes: i32,
+    cap_background_cpu: bool,
+    share_child_webview2_data: bool,
+    web_adblock_enabled: bool,
+    web_sponsorblock_enabled: bool,
+    web_optimize_media: bool,
+    web_auto_hd_video: bool,
+    messenger_desktop_layout: bool,
+    messenger_pinned_chats: bool,
+    messenger_block_typing: bool,
+    messenger_hide_avatars: bool,
+    messenger_redact_mode: bool,
+    messenger_spellcheck: bool,
     yt_codec_idx: usize,
     app_lang_idx: usize,
+    app_sleep_rows: Vec<AppSleepEditRow>,
+    whitelisted_hosts: Vec<String>,
+    custom_rules_count: usize,
+    custom_lists_count: usize,
+    custom_cosmetic_count: usize,
+
     adblock_status: String,
+    footer_hint: String,
     updating_filters: bool,
     filters_updated: bool,
+    open_custom_adblock_filters: bool,
     adblock_rx: Option<Receiver<AdblockUiMsg>>,
-    hover_row: Option<usize>, // 0..13 (0..11 toggles, 11 = yt_codec, 12 = app_language)
-    focused_row: Option<usize>,
-    hover_btn: Option<usize>, // 0 = Save, 1 = Cancel, 2 = Update Filters
+
+    // Layout & interaction state
+    items: Vec<SettingsItem>,
+    item_rects: Vec<RECT>,
+    item_sub0_rects: Vec<RECT>,
+    item_sub1_rects: Vec<RECT>,
+    nav_rects: [RECT; 5],
+    hover: Option<SettingsHoverTarget>,
+    focused_item: Option<usize>,
+    focused_sub: Option<u8>,
     tracking_mouse: bool,
     done: bool,
     accepted: bool,
-    row_rects: [RECT; 13],
-    section_y: i32,
-    note_y: i32,
     scroll_y: i32,
+    wheel_rem: i32,
     max_scroll: i32,
+    sidebar_w: i32,
     viewport_top: i32,
     viewport_bottom: i32,
-    btn_update: RECT,
     btn_save: RECT,
     btn_cancel: RECT,
 
     rt: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fmt_heading: Option<IDWriteTextFormat>,
+    fmt_nav_title: Option<IDWriteTextFormat>,
+    fmt_nav_sub: Option<IDWriteTextFormat>,
     fmt_section: Option<IDWriteTextFormat>,
     fmt_title: Option<IDWriteTextFormat>,
     fmt_sub: Option<IDWriteTextFormat>,
     fmt_note: Option<IDWriteTextFormat>,
     fmt_btn: Option<IDWriteTextFormat>,
+    fmt_badge: Option<IDWriteTextFormat>,
     mem_dc: HDC,
     mem_bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -265,6 +435,436 @@ struct SettingsD2dState {
 }
 
 impl SettingsD2dState {
+    fn get_toggle(&self, key: ToggleKey) -> bool {
+        match key {
+            ToggleKey::CloseToTray => self.close_to_tray,
+            ToggleKey::CloseChildrenOnQuit => self.close_children_on_quit,
+            ToggleKey::AutoMuteOtherAudio => self.auto_mute_other_audio,
+            ToggleKey::SleepEnabled => self.sleep_enabled,
+            ToggleKey::SleepNeverWithMedia => self.sleep_never_with_media,
+            ToggleKey::SleepWhenHubHidden => self.sleep_when_hub_hidden,
+            ToggleKey::CapBackgroundCpu => self.cap_background_cpu,
+            ToggleKey::ShareChildWebView2Data => self.share_child_webview2_data,
+            ToggleKey::WebAutoHdVideo => self.web_auto_hd_video,
+            ToggleKey::WebOptimizeMedia => self.web_optimize_media,
+            ToggleKey::WebSponsorblockEnabled => self.web_sponsorblock_enabled,
+            ToggleKey::WebAdblockEnabled => self.web_adblock_enabled,
+            ToggleKey::MessengerDesktopLayout => self.messenger_desktop_layout,
+            ToggleKey::MessengerPinnedChats => self.messenger_pinned_chats,
+            ToggleKey::MessengerBlockTyping => self.messenger_block_typing,
+            ToggleKey::MessengerHideAvatars => self.messenger_hide_avatars,
+            ToggleKey::MessengerRedactMode => self.messenger_redact_mode,
+            ToggleKey::MessengerSpellcheck => self.messenger_spellcheck,
+        }
+    }
+
+    fn flip_toggle(&mut self, key: ToggleKey) {
+        match key {
+            ToggleKey::CloseToTray => self.close_to_tray = !self.close_to_tray,
+            ToggleKey::CloseChildrenOnQuit => self.close_children_on_quit = !self.close_children_on_quit,
+            ToggleKey::AutoMuteOtherAudio => self.auto_mute_other_audio = !self.auto_mute_other_audio,
+            ToggleKey::SleepEnabled => self.sleep_enabled = !self.sleep_enabled,
+            ToggleKey::SleepNeverWithMedia => self.sleep_never_with_media = !self.sleep_never_with_media,
+            ToggleKey::SleepWhenHubHidden => self.sleep_when_hub_hidden = !self.sleep_when_hub_hidden,
+            ToggleKey::CapBackgroundCpu => self.cap_background_cpu = !self.cap_background_cpu,
+            ToggleKey::ShareChildWebView2Data => self.share_child_webview2_data = !self.share_child_webview2_data,
+            ToggleKey::WebAutoHdVideo => self.web_auto_hd_video = !self.web_auto_hd_video,
+            ToggleKey::WebOptimizeMedia => self.web_optimize_media = !self.web_optimize_media,
+            ToggleKey::WebSponsorblockEnabled => self.web_sponsorblock_enabled = !self.web_sponsorblock_enabled,
+            ToggleKey::WebAdblockEnabled => self.web_adblock_enabled = !self.web_adblock_enabled,
+            ToggleKey::MessengerDesktopLayout => self.messenger_desktop_layout = !self.messenger_desktop_layout,
+            ToggleKey::MessengerPinnedChats => self.messenger_pinned_chats = !self.messenger_pinned_chats,
+            ToggleKey::MessengerBlockTyping => self.messenger_block_typing = !self.messenger_block_typing,
+            ToggleKey::MessengerHideAvatars => self.messenger_hide_avatars = !self.messenger_hide_avatars,
+            ToggleKey::MessengerRedactMode => self.messenger_redact_mode = !self.messenger_redact_mode,
+            ToggleKey::MessengerSpellcheck => self.messenger_spellcheck = !self.messenger_spellcheck,
+        }
+    }
+
+    fn cycle_value(&mut self, key: CycleKey) {
+        match key {
+            CycleKey::AppLanguage => {
+                self.app_lang_idx = (self.app_lang_idx + 1) % APP_LANG_MODES.len();
+            }
+            CycleKey::SleepDefaultMinutes => {
+                self.sleep_default_minutes =
+                    next_in_presets(&GLOBAL_SLEEP_PRESETS, self.sleep_default_minutes);
+            }
+            CycleKey::YtCodec => {
+                self.yt_codec_idx = (self.yt_codec_idx + 1) % YT_CODEC_MODES.len();
+            }
+        }
+    }
+
+    fn run_action(&mut self, act: ActionKey) {
+        match act {
+            ActionKey::ApplyDefaultSleepAll => {
+                let mut count = 0usize;
+                for row in &mut self.app_sleep_rows {
+                    if !row.exempt {
+                        row.minutes = 0;
+                        count += 1;
+                    }
+                }
+                self.footer_hint = format!(
+                    "Đã đưa {count} app về mặc định ({}p) — bấm 'Lưu cài đặt' để áp dụng.",
+                    self.sleep_default_minutes
+                );
+            }
+            ActionKey::UpdateFilters => {
+                self.start_filter_update();
+            }
+            ActionKey::OpenCustomFilters => {
+                self.accepted = true;
+                self.open_custom_adblock_filters = true;
+                self.done = true;
+            }
+        }
+    }
+
+    fn is_item_interactive(item: &SettingsItem) -> bool {
+        !matches!(
+            item,
+            SettingsItem::SectionHeader { .. } | SettingsItem::InfoBanner { .. }
+        )
+    }
+
+    /// Returns ordered keyboard focus stops `(item_idx, sub_btn)` across the active category,
+    /// exposing EVERY inline action button (`Áp dụng tất cả`, `Bộ lọc tùy chỉnh...`, per-app sleep presets).
+    fn focus_stops(&self) -> Vec<(usize, Option<u8>)> {
+        let mut out = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            match item {
+                SettingsItem::SectionHeader { .. } | SettingsItem::InfoBanner { .. } => {}
+                SettingsItem::Toggle { .. } | SettingsItem::WhitelistRow { .. } => {
+                    out.push((i, None));
+                }
+                SettingsItem::Cycle { extra_btn, .. } => {
+                    if extra_btn.is_some() {
+                        out.push((i, Some(1))); // primary cycle pill first
+                        out.push((i, Some(0))); // secondary action ("Áp dụng tất cả")
+                    } else {
+                        out.push((i, Some(1)));
+                    }
+                }
+                SettingsItem::ActionRow { buttons, .. } => {
+                    for b in 0..buttons.len().min(2) {
+                        out.push((i, Some(b as u8)));
+                    }
+                }
+                SettingsItem::AppSleepRow { exempt, .. } => {
+                    if !*exempt {
+                        out.push((i, Some(0))); // per-app timeout preset
+                    }
+                    out.push((i, Some(1))); // "Không ngủ" exemption toggle
+                }
+            }
+        }
+        out
+    }
+
+    /// Keeps `(focused_item, focused_sub)` valid whenever dynamic lists mutate (e.g. removing WhitelistRow
+    /// or toggling AppSleepRow exemption so timeout sub-button disables).
+    fn clamp_focus(&mut self) {
+        let Some(fi) = self.focused_item else {
+            self.focused_sub = None;
+            return;
+        };
+        let stops = self.focus_stops();
+        if stops.is_empty() {
+            self.focused_item = None;
+            self.focused_sub = None;
+            return;
+        }
+        if stops.iter().any(|&(idx, sub)| idx == fi && sub == self.focused_sub) {
+            return;
+        }
+        if let Some(&(idx, sub)) = stops.iter().find(|&&(idx, _)| idx == fi) {
+            self.focused_item = Some(idx);
+            self.focused_sub = sub;
+            return;
+        }
+        // Item removed (e.g. bottom WhitelistRow) -> move cleanly to nearest preceding interactive stop!
+        if let Some(&(idx, sub)) = stops.iter().rev().find(|&&(idx, _)| idx < fi) {
+            self.focused_item = Some(idx);
+            self.focused_sub = sub;
+        } else {
+            self.focused_item = Some(stops[0].0);
+            self.focused_sub = stops[0].1;
+        }
+    }
+
+    fn rebuild_items(&mut self) {
+        let mut items = Vec::new();
+        match self.active_cat {
+            0 => {
+                // Chung & Cửa sổ
+                items.push(SettingsItem::SectionHeader {
+                    title: "Cửa sổ, khay hệ thống & âm thanh".into(),
+                    accent: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::CloseToTray,
+                    title: "Thu nhỏ vào System Tray khi đóng".into(),
+                    subtitle: "Bấm nút × chỉ ẩn RustHub xuống khay hệ thống thay vì thoát hẳn.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::CloseChildrenOnQuit,
+                    title: "Đóng toàn bộ ứng dụng con khi thoát RustHub".into(),
+                    subtitle: "Tắt sạch mọi tiến trình con khi thoát hẳn, không để app chạy ngầm tốn RAM.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::AutoMuteOtherAudio,
+                    title: "Tự tắt tiếng tab cũ khi tab mới phát âm thanh".into(),
+                    subtitle: "Giữ chỉ một nguồn âm thanh phát cùng lúc (WASAPI & WebView2).".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::SectionHeader {
+                    title: "Ngôn ngữ hiển thị mặc định".into(),
+                    accent: true,
+                });
+                let lang_mode = APP_LANG_MODES[self.app_lang_idx % APP_LANG_MODES.len()];
+                items.push(SettingsItem::Cycle {
+                    key: CycleKey::AppLanguage,
+                    title: "Ngôn ngữ mặc định cho ứng dụng & WebView2".into(),
+                    subtitle: app_lang_desc(lang_mode).into(),
+                    pill_label: app_lang_label(lang_mode).into(),
+                    pill_accent: lang_mode != "vi-VN",
+                    extra_btn: None,
+                    dimmed: false,
+                });
+                items.push(SettingsItem::InfoBanner {
+                    text: "Đổi ngôn ngữ có hiệu lực khi mở lại tab WebView2 hoặc khởi động lại ứng dụng con. Cookies và phiên đăng nhập được giữ nguyên 100%.".into(),
+                });
+            }
+            1 => {
+                // Ngủ tab & Hiệu năng
+                let sleep_dim = !self.sleep_enabled;
+                items.push(SettingsItem::SectionHeader {
+                    title: "Cơ chế Tự động ngủ tab (Auto-Sleep · 0% CPU · nén RAM)".into(),
+                    accent: true,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::SleepEnabled,
+                    title: "Bật tự động ngủ tab chạy nền".into(),
+                    subtitle: "Đóng băng tab ẩn bằng TrySuspend (WebView2) & NtSuspend (app native) sau thời gian chờ.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::SleepNeverWithMedia,
+                    title: "Không ngủ khi đang phát media / cuộc gọi / PiP".into(),
+                    subtitle: "Giữ thức mọi tab đang phát nhạc, video, Picture-in-Picture hoặc cuộc gọi WebRTC.".into(),
+                    dimmed: sleep_dim,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::SleepWhenHubHidden,
+                    title: "Cho phép ngủ cả tab đang mở khi thu nhỏ xuống khay".into(),
+                    subtitle: "Khi ẩn RustHub xuống Taskbar/Tray, tab hiện tại cũng tự ngủ nếu đang im lặng.".into(),
+                    dimmed: sleep_dim,
+                });
+                items.push(SettingsItem::Cycle {
+                    key: CycleKey::SleepDefaultMinutes,
+                    title: "Thời gian chờ ngủ mặc định (toàn cục)".into(),
+                    subtitle: "Áp dụng cho app đặt 'Mặc định' (bấm đổi: 1p · 2p · 3p · 5p · 10p · 15p · 30p).".into(),
+                    pill_label: format!("{} phút", self.sleep_default_minutes),
+                    pill_accent: true,
+                    extra_btn: Some((ActionKey::ApplyDefaultSleepAll, "Áp dụng tất cả".into())),
+                    dimmed: sleep_dim,
+                });
+                items.push(SettingsItem::SectionHeader {
+                    title: "Giới hạn CPU & Bộ nhớ nền".into(),
+                    accent: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::CapBackgroundCpu,
+                    title: "Giới hạn trần CPU 15% cho tab chạy nền".into(),
+                    subtitle: "Khóa trần bằng Windows Job Object (0% CPU kiểm tra · miễn cho app âm nhạc & chat).".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::ShareChildWebView2Data,
+                    title: "Gộp thư mục WebView2 cho các app Tauri/Pake rời".into(),
+                    subtitle: "Dùng chung nhân WebView2 nếu bạn cài thêm nhiều app Tauri/Pake độc lập.".into(),
+                    dimmed: false,
+                });
+                let exempt_cnt = self.app_sleep_rows.iter().filter(|a| a.exempt).count();
+                items.push(SettingsItem::SectionHeader {
+                    title: format!(
+                        "Ngoại lệ & Thời gian ngủ từng app ({} app · {} ngoại lệ Không ngủ)",
+                        self.app_sleep_rows.len(),
+                        exempt_cnt
+                    ),
+                    accent: true,
+                });
+                if self.app_sleep_rows.is_empty() {
+                    items.push(SettingsItem::InfoBanner {
+                        text: "Chưa có ứng dụng nào trong 'Ứng dụng của tôi'.".into(),
+                    });
+                } else {
+                    for (idx, a) in self.app_sleep_rows.iter().enumerate() {
+                        items.push(SettingsItem::AppSleepRow {
+                            app_idx: idx,
+                            name: a.name.clone(),
+                            is_web: a.is_web,
+                            exempt: a.exempt,
+                            after_idle: !a.exempt && a.prev_non_never_policy.eq_ignore_ascii_case("AfterIdle"),
+                            minutes: a.minutes,
+                            dimmed: sleep_dim,
+                        });
+                    }
+                }
+                items.push(SettingsItem::InfoBanner {
+                    text: "Luôn chạy tự động: Windows 11 EcoQoS từng tab ẩn + xả Working Set + V8 512 MB + Cache 256/128 MB giữ nguyên chất lượng HD/4K.".into(),
+                });
+            }
+            2 => {
+                // WebView2 & Video
+                items.push(SettingsItem::SectionHeader {
+                    title: "Video HD thích ứng mạng & Tối ưu tài nguyên WebView2".into(),
+                    accent: true,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::WebAutoHdVideo,
+                    title: "Tự động cải thiện chất lượng video HD theo tốc độ mạng".into(),
+                    subtitle: "Tự nâng HD/FullHD/4K trên YouTube khi mạng khỏe và tự hạ mượt chống giật lag khi mạng yếu.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::WebOptimizeMedia,
+                    title: "Tối ưu GPU/RAM media (YT · YT Music · Spotify · FB · IG · Threads · TikTok)".into(),
+                    subtitle: "Tắt Ambient/Gradient nặng, dừng video ẩn & Canvas Spotify, đóng băng animation khi ẩn tab.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::WebSponsorblockEnabled,
+                    title: "SponsorBlock cho YouTube & YouTube Music".into(),
+                    subtitle: "Tự bỏ qua đoạn tài trợ, tự quảng bá, nhắc tương tác, intro/outro + nút Hoàn tác.".into(),
+                    dimmed: false,
+                });
+                let codec_mode = YT_CODEC_MODES[self.yt_codec_idx % YT_CODEC_MODES.len()];
+                items.push(SettingsItem::Cycle {
+                    key: CycleKey::YtCodec,
+                    title: "Codec video YouTube (giải mã phần cứng GPU / giảm tải CPU)".into(),
+                    subtitle: yt_codec_desc(codec_mode).into(),
+                    pill_label: yt_codec_label(codec_mode).into(),
+                    pill_accent: codec_mode != "Auto",
+                    extra_btn: None,
+                    dimmed: false,
+                });
+                items.push(SettingsItem::InfoBanner {
+                    text: "Tất cả trang WebView2 gộp (YouTube, YT Music, Spotify, Facebook, Messenger, Instagram, Threads, TikTok) chạy chung 1 nhân trình duyệt & cookies. Đổi Codec có hiệu lực sau khi Ctrl+R.".into(),
+                });
+            }
+            3 => {
+                // Chặn quảng cáo
+                items.push(SettingsItem::SectionHeader {
+                    title: "Bộ chặn quảng cáo WebView2 (ABPVN · uBlock Origin · EasyList)".into(),
+                    accent: true,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::WebAdblockEnabled,
+                    title: "Bật chặn quảng cáo & tracker trên WebView2".into(),
+                    subtitle: self.adblock_status.clone(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::ActionRow {
+                    title: "Nguồn bộ lọc & Luật tùy chỉnh của người dùng".into(),
+                    subtitle: format!(
+                        "{} luật tùy chỉnh · {} danh sách HTTPS ngoài · {} phần tử ẩn thủ công.",
+                        self.custom_rules_count,
+                        self.custom_lists_count,
+                        self.custom_cosmetic_count
+                    ),
+                    buttons: vec![
+                        (
+                            ActionKey::UpdateFilters,
+                            if self.updating_filters {
+                                "Đang cập nhật...".into()
+                            } else {
+                                "Cập nhật bộ lọc".into()
+                            },
+                            false,
+                        ),
+                        (
+                            ActionKey::OpenCustomFilters,
+                            "Bộ lọc tùy chỉnh...".into(),
+                            true,
+                        ),
+                    ],
+                });
+                items.push(SettingsItem::SectionHeader {
+                    title: format!(
+                        "Trang web đang tạm tắt AdBlock ({})",
+                        self.whitelisted_hosts.len()
+                    ),
+                    accent: false,
+                });
+                if self.whitelisted_hosts.is_empty() {
+                    items.push(SettingsItem::InfoBanner {
+                        text: "Chưa có trang nào trong danh sách ngoại lệ. Bấm biểu tượng Khiên trên thanh tab WebView2 để tạm tắt nhanh theo từng trang.".into(),
+                    });
+                } else {
+                    for (idx, host) in self.whitelisted_hosts.iter().enumerate() {
+                        items.push(SettingsItem::WhitelistRow {
+                            wl_idx: idx,
+                            host: host.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {
+                // Messenger Desktop
+                items.push(SettingsItem::SectionHeader {
+                    title: "Giao diện & Tiện ích Messenger Desktop (kiểu fMess)".into(),
+                    accent: true,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerDesktopLayout,
+                    title: "Giao diện Desktop gọn kiểu fMess".into(),
+                    subtitle: "Ẩn thanh điều hướng Facebook, mở rộng khung chat, double-click trả lời & zoom ảnh.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerPinnedChats,
+                    title: "Ghim đoạn chat lên đầu danh sách".into(),
+                    subtitle: "Hiển thị thanh ghim cuộc trò chuyện quan trọng (tự tải lại tab Messenger khi đổi).".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::SectionHeader {
+                    title: "Quyền riêng tư & Soạn thảo".into(),
+                    accent: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerBlockTyping,
+                    title: "Ẩn trạng thái đang gõ (Block Typing)".into(),
+                    subtitle: "Chặn gửi tín hiệu 'đang nhập...' cho đối phương khi bạn soạn tin nhắn.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerHideAvatars,
+                    title: "Ẩn ảnh đại diện (chỉ hiện chữ cái đầu)".into(),
+                    subtitle: "Thay ảnh đại diện bằng chữ cái viết tắt gọn mắt & riêng tư hơn.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerRedactMode,
+                    title: "Chế độ che mờ nội dung (Redact Mode)".into(),
+                    subtitle: "Làm mờ danh sách chat và nội dung tin nhắn, chỉ hiện rõ khi di chuột vào.".into(),
+                    dimmed: false,
+                });
+                items.push(SettingsItem::Toggle {
+                    key: ToggleKey::MessengerSpellcheck,
+                    title: "Kiểm tra chính tả khi gõ".into(),
+                    subtitle: "Bật/tắt gạch chân đỏ kiểm tra chính tả của trình duyệt trong ô nhập tin nhắn.".into(),
+                    dimmed: false,
+                });
+            }
+        }
+        self.items = items;
+    }
+
     fn init_d2d(&mut self) {
         if self.rt.is_some() {
             return;
@@ -301,46 +901,152 @@ impl SettingsD2dState {
                 return;
             };
 
-            self.fmt_heading = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.5, false, false);
-            self.fmt_section = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.6, false, false);
-            self.fmt_title = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.8, false, false);
-            self.fmt_sub = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.2, false, false);
+            self.fmt_heading = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0, false, false);
+            self.fmt_nav_title = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.6, false, false);
+            self.fmt_nav_sub = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 10.4, false, false);
+            self.fmt_section = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.4, false, false);
+            self.fmt_title = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.6, false, false);
+            self.fmt_sub = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.0, false, false);
             self.fmt_note = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_NORMAL, 11.0, false, true);
-            self.fmt_btn = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0, true, false);
+            self.fmt_btn = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.6, true, false);
+            self.fmt_badge = make_dlg_fmt(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.0, true, false);
             self.rt = Some(rt);
             self.brush = Some(brush);
         }
     }
 
     fn compute_layout(&mut self, w: i32, h: i32) {
-        let pad = 20;
-        let row_w = (w - pad * 2).max(200);
-        self.viewport_top = 52;
-        self.viewport_bottom = (h - 56).max(self.viewport_top + 80);
+        self.rebuild_items();
+        self.sidebar_w = 186;
+        let pad_x = 18;
+        let content_x = self.sidebar_w + pad_x;
+        let row_w = (w - content_x - pad_x).max(260);
+        self.viewport_top = 56;
+        self.viewport_bottom = (h - 54).max(self.viewport_top + 100);
 
-        // Compute total unshifted content bottom to determine scroll range cleanly on 768p & 1080p@150%
-        let content_total_h = 5 * 54 + 6 + 22 + 8 * 58 + 44; // 806 DIP
-        let viewport_h = (self.viewport_bottom - self.viewport_top).max(1);
-        self.max_scroll = (content_total_h - viewport_h).max(0);
+        // Sidebar category tabs
+        let mut ny = 60;
+        for i in 0..5 {
+            self.nav_rects[i] = mk_rect(10, ny, self.sidebar_w - 20, 42);
+            ny += 48;
+        }
+
+        // First pass: measure unshifted content height
+        let mut total_h = 4;
+        for item in &self.items {
+            total_h += match item {
+                SettingsItem::SectionHeader { .. } => 26,
+                SettingsItem::Toggle { .. } => 58,
+                SettingsItem::Cycle { extra_btn, .. } => {
+                    if extra_btn.is_some() { 94 } else { 60 }
+                }
+                SettingsItem::ActionRow { .. } => 94,
+                SettingsItem::AppSleepRow { .. } => 50,
+                SettingsItem::WhitelistRow { .. } => 42,
+                SettingsItem::InfoBanner { .. } => 48,
+            };
+        }
+        total_h += 10;
+
+        let vp_h = (self.viewport_bottom - self.viewport_top).max(1);
+        self.max_scroll = (total_h - vp_h).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
 
-        let mut y = self.viewport_top - self.scroll_y;
-        for i in 0..5 {
-            self.row_rects[i] = mk_rect(pad, y, row_w, 48);
-            y += 54;
+        // Second pass: compute item rects + inline sub-button rects
+        self.item_rects.clear();
+        self.item_sub0_rects.clear();
+        self.item_sub1_rects.clear();
+        let mut y = self.viewport_top + 4 - self.scroll_y;
+        for item in &self.items {
+            match item {
+                SettingsItem::SectionHeader { .. } => {
+                    self.item_rects.push(mk_rect(content_x, y + 4, row_w, 20));
+                    self.item_sub0_rects.push(RECT::default());
+                    self.item_sub1_rects.push(RECT::default());
+                    y += 26;
+                }
+                SettingsItem::Toggle { .. } => {
+                    self.item_rects.push(mk_rect(content_x, y, row_w, 52));
+                    self.item_sub0_rects.push(RECT::default());
+                    self.item_sub1_rects.push(RECT::default());
+                    y += 58;
+                }
+                SettingsItem::Cycle { extra_btn, .. } => {
+                    if extra_btn.is_some() {
+                        // Two-tier spacious card so title & full-length subtitle NEVER clip at 728 DIP!
+                        let r = mk_rect(content_x, y, row_w, 88);
+                        let by = r.bottom - 36;
+                        let pill_r = mk_rect(r.left + 13, by, 108, 26);
+                        let extra_r = mk_rect(pill_r.right + 10, by, 128, 26);
+                        self.item_rects.push(r);
+                        self.item_sub0_rects.push(extra_r);
+                        self.item_sub1_rects.push(pill_r);
+                        y += 94;
+                    } else {
+                        let r = mk_rect(content_x, y, row_w, 54);
+                        let pill_w = 108;
+                        let pill_r = mk_rect(r.right - 12 - pill_w, r.top + 14, pill_w, 26);
+                        self.item_rects.push(r);
+                        self.item_sub0_rects.push(RECT::default());
+                        self.item_sub1_rects.push(pill_r);
+                        y += 60;
+                    }
+                }
+                SettingsItem::ActionRow { buttons, .. } => {
+                    // Two-tier spacious card so title & custom filter/list/element counts span 100% width with 0 truncation!
+                    let r = mk_rect(content_x, y, row_w, 88);
+                    let by = r.bottom - 36;
+                    let b0_w = 148;
+                    let b1_w = 156;
+                    let b0 = if !buttons.is_empty() {
+                        mk_rect(r.left + 13, by, b0_w, 26)
+                    } else {
+                        RECT::default()
+                    };
+                    let b1 = if buttons.len() >= 2 {
+                        mk_rect(b0.right + 10, by, b1_w, 26)
+                    } else {
+                        RECT::default()
+                    };
+                    self.item_rects.push(r);
+                    self.item_sub0_rects.push(b0);
+                    self.item_sub1_rects.push(b1);
+                    y += 94;
+                }
+                SettingsItem::AppSleepRow { .. } => {
+                    let r = mk_rect(content_x, y, row_w, 44);
+                    let ex_w = 88;
+                    let tm_w = 104;
+                    let ex_r = mk_rect(r.right - 10 - ex_w, r.top + 9, ex_w, 26);
+                    let tm_r = mk_rect(ex_r.left - 8 - tm_w, r.top + 9, tm_w, 26);
+                    self.item_rects.push(r);
+                    self.item_sub0_rects.push(tm_r); // sub0 = timeout cycle
+                    self.item_sub1_rects.push(ex_r); // sub1 = Không ngủ exception toggle
+                    y += 50;
+                }
+                SettingsItem::WhitelistRow { .. } => {
+                    let r = mk_rect(content_x, y, row_w, 36);
+                    let rm_w = 78;
+                    let rm_r = mk_rect(r.right - 10 - rm_w, r.top + 6, rm_w, 24);
+                    self.item_rects.push(r);
+                    self.item_sub0_rects.push(rm_r);
+                    self.item_sub1_rects.push(RECT::default());
+                    y += 42;
+                }
+                SettingsItem::InfoBanner { .. } => {
+                    self.item_rects.push(mk_rect(content_x, y + 2, row_w, 42));
+                    self.item_sub0_rects.push(RECT::default());
+                    self.item_sub1_rects.push(RECT::default());
+                    y += 48;
+                }
+            }
         }
-        self.section_y = y + 6;
-        y = self.section_y + 22;
-        for i in 5..13 {
-            self.row_rects[i] = mk_rect(pad, y, row_w, 52);
-            y += 58;
-        }
-        self.note_y = y + 6;
 
-        let btn_y = h - 44;
-        self.btn_update = mk_rect(pad, btn_y, 176, 32);
-        self.btn_cancel = mk_rect(w - pad - 80, btn_y, 80, 32);
+        // Footer buttons (pinned bottom right)
+        let btn_y = h - 43;
+        self.btn_cancel = mk_rect(w - pad_x - 78, btn_y, 78, 32);
         self.btn_save = mk_rect(self.btn_cancel.left - 118, btn_y, 110, 32);
+        self.clamp_focus();
     }
 
     fn recompute_layout_from_client(&mut self) {
@@ -351,6 +1057,103 @@ impl SettingsD2dState {
             let w = (((cr.right - cr.left).max(1) as f32) / scale).round() as i32;
             let h = (((cr.bottom - cr.top).max(1) as f32) / scale).round() as i32;
             self.compute_layout(w, h);
+        }
+    }
+
+    fn switch_category(&mut self, cat: usize) {
+        let next = cat % SETTINGS_CATEGORIES.len();
+        if next != self.active_cat {
+            self.active_cat = next;
+            self.scroll_y = 0;
+            self.wheel_rem = 0;
+            self.focused_item = None;
+            self.focused_sub = None;
+            self.hover = None;
+            self.recompute_layout_from_client();
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<SettingsHoverTarget> {
+        if pt_in_rect(self.btn_save, x, y) {
+            return Some(SettingsHoverTarget::FooterSave);
+        }
+        if pt_in_rect(self.btn_cancel, x, y) {
+            return Some(SettingsHoverTarget::FooterCancel);
+        }
+        for i in 0..5 {
+            if pt_in_rect(self.nav_rects[i], x, y) {
+                return Some(SettingsHoverTarget::Nav(i));
+            }
+        }
+        if x >= self.sidebar_w && y >= self.viewport_top && y < self.viewport_bottom {
+            for (i, item) in self.items.iter().enumerate() {
+                if !Self::is_item_interactive(item) {
+                    continue;
+                }
+                if let Some(&r) = self.item_rects.get(i) {
+                    if pt_in_rect(r, x, y) {
+                        if let Some(&s0) = self.item_sub0_rects.get(i) {
+                            if s0.right > s0.left && pt_in_rect(s0, x, y) {
+                                return Some(SettingsHoverTarget::ItemSub(i, 0));
+                            }
+                        }
+                        if let Some(&s1) = self.item_sub1_rects.get(i) {
+                            if s1.right > s1.left && pt_in_rect(s1, x, y) {
+                                return Some(SettingsHoverTarget::ItemSub(i, 1));
+                            }
+                        }
+                        return Some(SettingsHoverTarget::Item(i));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn activate_item(&mut self, idx: usize, sub: Option<u8>) {
+        let Some(item) = self.items.get(idx).cloned() else {
+            return;
+        };
+        match item {
+            SettingsItem::Toggle { key, .. } => {
+                self.flip_toggle(key);
+            }
+            SettingsItem::Cycle { key, extra_btn, .. } => {
+                if sub == Some(0) {
+                    if let Some((act, _)) = extra_btn {
+                        self.run_action(act);
+                        return;
+                    }
+                }
+                self.cycle_value(key);
+            }
+            SettingsItem::ActionRow { buttons, .. } => {
+                if let Some(btn_idx) = sub.map(usize::from) {
+                    if let Some((act, _, _)) = buttons.get(btn_idx) {
+                        self.run_action(*act);
+                    }
+                }
+            }
+            SettingsItem::AppSleepRow { app_idx, .. } => {
+                if let Some(row) = self.app_sleep_rows.get_mut(app_idx) {
+                    if sub == Some(0) && !row.exempt {
+                        row.minutes = next_in_presets(&APP_SLEEP_PRESETS, row.minutes);
+                    } else {
+                        // Clicking the Exception pill (sub1) or the row body toggles "Không ngủ" exemption!
+                        row.exempt = !row.exempt;
+                    }
+                }
+            }
+            SettingsItem::WhitelistRow { wl_idx, .. } => {
+                if wl_idx < self.whitelisted_hosts.len() {
+                    let removed = self.whitelisted_hosts.remove(wl_idx);
+                    self.footer_hint = format!("Đã bật lại AdBlock cho {removed} — bấm 'Lưu cài đặt'.");
+                }
+            }
+            SettingsItem::SectionHeader { .. } | SettingsItem::InfoBanner { .. } => {}
         }
     }
 
@@ -379,7 +1182,6 @@ impl SettingsD2dState {
                 Err(e) => (false, e),
             };
             if ok && owner_raw != 0 {
-                // Notify Hub directly so open/sleeping WebView2 tabs refresh even if Settings was closed mid-download!
                 unsafe {
                     let _ = PostMessageW(
                         HWND(owner_raw as *mut _),
@@ -412,6 +1214,7 @@ impl SettingsD2dState {
                         self.updating_filters = false;
                         if ok {
                             self.filters_updated = true;
+                            self.footer_hint = "Đã cập nhật & áp dụng toàn bộ bộ lọc AdBlock mới nhất.".into();
                         }
                         clear_rx = true;
                     }
@@ -491,14 +1294,121 @@ impl SettingsD2dState {
                     rt.BeginDraw();
                     rt.Clear(Some(&D2dTheme::BG_CANVAS));
 
-                    // Header title + subtitle
+                    // 1. Left Sidebar Rail
+                    let sb_w = self.sidebar_w as f32;
+                    br.SetColor(&D2dTheme::BG_CHROME);
+                    rt.FillRectangle(&frect(0.0, 0.0, sb_w, h as f32), br);
+                    br.SetColor(&D2dTheme::BORDER_HAIRLINE);
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: sb_w - 0.5, y: 0.0 },
+                        D2D_POINT_2F { x: sb_w - 0.5, y: h as f32 },
+                        br,
+                        1.0,
+                        None,
+                    );
+
                     if let Some(ref fmt) = self.fmt_heading {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Cài đặt RustHub",
+                            "Cài đặt",
                             fmt,
-                            frect(20.0, 11.0, (w - 20) as f32, 34.0),
+                            frect(16.0, 12.0, sb_w - 12.0, 34.0),
+                            D2dTheme::TEXT_PRIMARY,
+                        );
+                    }
+                    if let Some(ref fmt) = self.fmt_nav_sub {
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            "RustHub · Phân loại khoa học",
+                            fmt,
+                            frect(16.0, 33.0, sb_w - 10.0, 48.0),
+                            D2dTheme::TEXT_MUTED,
+                        );
+                    }
+
+                    for (i, meta) in SETTINGS_CATEGORIES.iter().enumerate() {
+                        let nr = r2f(self.nav_rects[i]);
+                        let active = self.active_cat == i;
+                        let hov = self.hover == Some(SettingsHoverTarget::Nav(i));
+                        if active || hov {
+                            br.SetColor(&if active {
+                                D2dTheme::BG_SURFACE_HOVER
+                            } else {
+                                D2dTheme::BG_SURFACE
+                            });
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: nr,
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                },
+                                br,
+                            );
+                        }
+                        if active {
+                            br.SetColor(&D2dTheme::DOT_WEB);
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: frect(nr.left + 2.0, nr.top + 8.0, nr.left + 5.0, nr.bottom - 8.0),
+                                    radiusX: 1.5,
+                                    radiusY: 1.5,
+                                },
+                                br,
+                            );
+                        }
+                        if let Some(ref fmt) = self.fmt_nav_title {
+                            draw_d2d_txt(
+                                rt,
+                                br,
+                                meta.title,
+                                fmt,
+                                frect(nr.left + 12.0, nr.top + 5.0, nr.right - 8.0, nr.top + 22.0),
+                                if active {
+                                    D2dTheme::TEXT_PRIMARY
+                                } else {
+                                    D2dTheme::TEXT_SECONDARY
+                                },
+                            );
+                        }
+                        if let Some(ref fmt) = self.fmt_nav_sub {
+                            draw_d2d_txt(
+                                rt,
+                                br,
+                                meta.short_sub,
+                                fmt,
+                                frect(nr.left + 12.0, nr.top + 22.0, nr.right - 8.0, nr.bottom - 4.0),
+                                if active {
+                                    D2dTheme::DOT_WEB
+                                } else {
+                                    D2dTheme::TEXT_MUTED
+                                },
+                            );
+                        }
+                    }
+
+                    // Bottom left keyboard shortcut legend
+                    if let Some(ref fmt) = self.fmt_nav_sub {
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            "←/→ Đổi mục · Space Bật/Tắt",
+                            fmt,
+                            frect(14.0, (h - 32) as f32, sb_w - 8.0, (h - 14) as f32),
+                            D2dTheme::TEXT_MUTED,
+                        );
+                    }
+
+                    // 2. Right Content Header (pinned)
+                    let cat_meta = &SETTINGS_CATEGORIES[self.active_cat % SETTINGS_CATEGORIES.len()];
+                    if let Some(ref fmt) = self.fmt_heading {
+                        draw_d2d_txt(
+                            rt,
+                            br,
+                            cat_meta.heading,
+                            fmt,
+                            frect(sb_w + 18.0, 10.0, (w - 18) as f32, 33.0),
                             D2dTheme::TEXT_PRIMARY,
                         );
                     }
@@ -506,17 +1416,25 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Tối ưu tài nguyên chạy nền mà vẫn giữ nguyên 100% tính năng app con.",
+                            cat_meta.desc,
                             fmt,
-                            frect(20.0, 33.0, (w - 20) as f32, 49.0),
+                            frect(sb_w + 18.0, 32.0, (w - 18) as f32, 49.0),
                             D2dTheme::TEXT_MUTED,
                         );
                     }
+                    br.SetColor(&D2dTheme::BORDER_HAIRLINE);
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: sb_w, y: self.viewport_top as f32 - 0.5 },
+                        D2D_POINT_2F { x: w as f32, y: self.viewport_top as f32 - 0.5 },
+                        br,
+                        1.0,
+                        None,
+                    );
 
-                    // Scrollable cards + note viewport (clipped strictly between pinned header and pinned footer!)
+                    // 3. Scrollable Content Viewport
                     rt.PushAxisAlignedClip(
                         &frect(
-                            0.0,
+                            sb_w,
                             self.viewport_top as f32,
                             w as f32,
                             self.viewport_bottom as f32,
@@ -524,246 +1442,351 @@ impl SettingsD2dState {
                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     );
 
-                    // Section header for WebView2-specific optimizations
-                    if let Some(ref fmt) = self.fmt_section {
-                        draw_d2d_txt(
-                            rt,
-                            br,
-                            "Tối ưu riêng 5 app WebView2 (0% tài nguyên cho app Rust native)",
-                            fmt,
-                            frect(
-                                22.0,
-                                self.section_y as f32,
-                                (w - 20) as f32,
-                                (self.section_y + 20) as f32,
-                            ),
-                            D2dTheme::DOT_WEB,
-                        );
-                    }
-
-                    let codec_mode = YT_CODEC_MODES[self.yt_codec_idx % YT_CODEC_MODES.len()];
-                    let codec_label = yt_codec_label(codec_mode);
-                    let codec_desc = yt_codec_desc(codec_mode);
-                    let lang_mode = APP_LANG_MODES[self.app_lang_idx % APP_LANG_MODES.len()];
-                    let lang_label = app_lang_label(lang_mode);
-                    let lang_desc = app_lang_desc(lang_mode);
-
-                    // 13 Setting card rows (0..11 toggles, 11 = YouTube Codec, 12 = Default App Language)
-                    for i in 0..13 {
-                        let rr = r2f(self.row_rects[i]);
-                        let hov = self.hover_row == Some(i);
-                        let foc = self.focused_row == Some(i);
-
-                        br.SetColor(&if hov || foc {
-                            D2dTheme::BG_SURFACE_HOVER
-                        } else {
-                            D2dTheme::BG_SURFACE
-                        });
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: rr,
-                                radiusX: 9.0,
-                                radiusY: 9.0,
-                            },
-                            br,
-                        );
-                        br.SetColor(&if foc {
-                            D2dTheme::DOT_WEB
-                        } else if hov {
-                            D2dTheme::BORDER_HOVER
-                        } else {
-                            D2dTheme::BORDER_HAIRLINE
-                        });
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: rr,
-                                radiusX: 9.0,
-                                radiusY: 9.0,
-                            },
-                            br,
-                            if foc { 1.5 } else { 1.0 },
-                            None,
-                        );
-
-                        let (title_txt, sub_txt): (&str, &str) = match i {
-                            0..=4 => (SETTING_ROWS[i].title, SETTING_ROWS[i].subtitle),
-                            5 => (
-                                "Chặn quảng cáo & tracker WebView2",
-                                self.adblock_status.as_str(),
-                            ),
-                            6 => (
-                                "SponsorBlock cho YouTube (WebView2 gộp)",
-                                "Tự bỏ qua đoạn tài trợ, tự quảng bá, nhắc tương tác, intro/outro + Hoàn tác.",
-                            ),
-                            7 => (
-                                "Tối ưu GPU/RAM media (YouTube · FB · IG · Threads · TikTok)",
-                                "Tắt Ambient Mode YouTube, dừng video khuất màn hình & đóng băng animation nền.",
-                            ),
-                            8 => (
-                                "Tự động cải thiện chất lượng video HD theo tốc độ mạng",
-                                "Tự chọn HD/FullHD/4K khi mạng khỏe và tự hạ mượt chống giật lag khi mạng yếu.",
-                            ),
-                            9 => (
-                                "Messenger Desktop kiểu fMess (WebView2 gộp)",
-                                "Ẩn thanh top FB, ghim chat, double-click trả lời, zoom ảnh & chung cookies 100%.",
-                            ),
-                            10 => (
-                                "Messenger · Ẩn trạng thái đang gõ",
-                                "Chặn gửi tín hiệu đang gõ (chuột phải tab Messenger để bật Ẩn avatar / Che mờ).",
-                            ),
-                            11 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
-                            _ => ("Ngôn ngữ mặc định cho ứng dụng & WebView2", lang_desc),
+                    for (i, item) in self.items.iter().enumerate() {
+                        let Some(&rect_i) = self.item_rects.get(i) else {
+                            continue;
                         };
-
-                        let right_reserve = if i >= 11 { 134.0 } else { 70.0 };
-                        let text_right = rr.right - right_reserve;
-                        if let Some(ref fmt) = self.fmt_title {
-                            draw_d2d_txt(
-                                rt,
-                                br,
-                                title_txt,
-                                fmt,
-                                frect(rr.left + 14.0, rr.top + 5.0, text_right, rr.top + 24.0),
-                                D2dTheme::TEXT_PRIMARY,
-                            );
+                        if rect_i.bottom < self.viewport_top - 4 || rect_i.top > self.viewport_bottom + 4 {
+                            continue;
                         }
-                        if let Some(ref fmt) = self.fmt_sub {
-                            let sub_col = if i == 5 && self.updating_filters {
-                                D2dTheme::DOT_WEB
-                            } else {
-                                D2dTheme::TEXT_SECONDARY
-                            };
-                            draw_d2d_txt(
-                                rt,
-                                br,
-                                sub_txt,
-                                fmt,
-                                frect(rr.left + 14.0, rr.top + 25.0, text_right, rr.bottom - 5.0),
-                                sub_col,
-                            );
-                        }
+                        let rr = r2f(rect_i);
+                        let is_row_hov = matches!(
+                            self.hover,
+                            Some(SettingsHoverTarget::Item(k)) | Some(SettingsHoverTarget::ItemSub(k, _)) if k == i
+                        );
+                        let is_foc = self.focused_item == Some(i);
 
-                        if i < 11 {
-                            // Right pill toggle switch (44 x 24)
-                            let on = self.values[i];
-                            let sw_w = 44.0;
-                            let sw_h = 24.0;
-                            let sw_l = rr.right - 14.0 - sw_w;
-                            let sw_t = rr.top + (rr.bottom - rr.top - sw_h) * 0.5;
-                            let sw_r = frect(sw_l, sw_t, sw_l + sw_w, sw_t + sw_h);
-                            br.SetColor(&if on {
-                                D2dTheme::DOT_LIVE
-                            } else {
-                                D2dTheme::rgb(56, 56, 66)
-                            });
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: sw_r,
-                                    radiusX: 12.0,
-                                    radiusY: 12.0,
-                                },
-                                br,
-                            );
-                            let thumb_x = if on {
-                                sw_r.right - 12.0
-                            } else {
-                                sw_r.left + 12.0
-                            };
-                            let thumb_y = sw_r.top + 12.0;
-                            br.SetColor(&if on {
-                                D2dTheme::PRIMARY_BG_HOVER
-                            } else {
-                                D2dTheme::TEXT_PRIMARY
-                            });
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F {
-                                        x: thumb_x,
-                                        y: thumb_y,
+                        match item {
+                            SettingsItem::SectionHeader { title, accent } => {
+                                if let Some(ref fmt) = self.fmt_section {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        title,
+                                        fmt,
+                                        rr,
+                                        if *accent {
+                                            D2dTheme::DOT_WEB
+                                        } else {
+                                            D2dTheme::TEXT_SECONDARY
+                                        },
+                                    );
+                                }
+                            }
+                            SettingsItem::InfoBanner { text } => {
+                                br.SetColor(&D2dTheme::rgb(26, 26, 33));
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: rr,
+                                        radiusX: 7.0,
+                                        radiusY: 7.0,
                                     },
-                                    radiusX: 8.5,
-                                    radiusY: 8.5,
-                                },
-                                br,
-                            );
-                        } else {
-                            // Row 11 (YouTube Codec) & Row 12 (Default Language): clickable badge pill on the right
-                            let (pill_label, is_default) = if i == 11 {
-                                (codec_label, codec_mode == "Auto")
-                            } else {
-                                (lang_label, lang_mode == "vi-VN")
-                            };
-                            let pw = 112.0;
-                            let ph = 26.0;
-                            let pl = rr.right - 14.0 - pw;
-                            let pt = rr.top + (rr.bottom - rr.top - ph) * 0.5;
-                            let pr = frect(pl, pt, pl + pw, pt + ph);
-                            br.SetColor(&if is_default {
-                                D2dTheme::rgb(42, 42, 50)
-                            } else {
-                                D2dTheme::rgb(32, 52, 74)
-                            });
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: pr,
-                                    radiusX: 7.0,
-                                    radiusY: 7.0,
-                                },
-                                br,
-                            );
-                            br.SetColor(&if is_default {
-                                D2dTheme::BORDER_HOVER
-                            } else {
-                                D2dTheme::DOT_WEB
-                            });
-                            rt.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: pr,
-                                    radiusX: 7.0,
-                                    radiusY: 7.0,
-                                },
-                                br,
-                                1.0,
-                                None,
-                            );
-                            if let Some(ref fmt) = self.fmt_btn {
-                                draw_d2d_txt(
-                                    rt,
                                     br,
-                                    pill_label,
-                                    fmt,
-                                    pr,
-                                    if is_default {
-                                        D2dTheme::TEXT_PRIMARY
-                                    } else {
-                                        D2dTheme::DOT_WEB
-                                    },
                                 );
+                                if let Some(ref fmt) = self.fmt_note {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        text,
+                                        fmt,
+                                        frect(rr.left + 10.0, rr.top + 5.0, rr.right - 10.0, rr.bottom - 4.0),
+                                        D2dTheme::TEXT_MUTED,
+                                    );
+                                }
+                            }
+                            SettingsItem::Toggle {
+                                key,
+                                title,
+                                subtitle,
+                                dimmed,
+                            } => {
+                                draw_settings_card_bg(rt, br, rr, is_row_hov, is_foc);
+                                let title_col = if *dimmed {
+                                    D2dTheme::TEXT_SECONDARY
+                                } else {
+                                    D2dTheme::TEXT_PRIMARY
+                                };
+                                let sub_col = if *key == ToggleKey::WebAdblockEnabled && self.updating_filters {
+                                    D2dTheme::DOT_WEB
+                                } else if *dimmed {
+                                    D2dTheme::TEXT_MUTED
+                                } else {
+                                    D2dTheme::TEXT_SECONDARY
+                                };
+                                if let Some(ref fmt) = self.fmt_title {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        title,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 6.0, rr.right - 68.0, rr.top + 25.0),
+                                        title_col,
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_sub {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        subtitle,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 26.0, rr.right - 68.0, rr.bottom - 5.0),
+                                        sub_col,
+                                    );
+                                }
+                                draw_toggle_pill(rt, br, rr, self.get_toggle(*key), *dimmed);
+                            }
+                            SettingsItem::Cycle {
+                                title,
+                                subtitle,
+                                pill_label,
+                                pill_accent,
+                                extra_btn,
+                                dimmed,
+                                ..
+                            } => {
+                                draw_settings_card_bg(rt, br, rr, is_row_hov, is_foc);
+                                let s0 = self.item_sub0_rects[i];
+                                let s1 = self.item_sub1_rects[i];
+                                let two_tier = extra_btn.is_some();
+                                let text_right = if two_tier {
+                                    rr.right - 13.0
+                                } else {
+                                    s1.left as f32 - 10.0
+                                };
+                                let sub_bottom = if two_tier { rr.top + 46.0 } else { rr.bottom - 5.0 };
+                                if let Some(ref fmt) = self.fmt_title {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        title,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 7.0, text_right, rr.top + 26.0),
+                                        if *dimmed {
+                                            D2dTheme::TEXT_SECONDARY
+                                        } else {
+                                            D2dTheme::TEXT_PRIMARY
+                                        },
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_sub {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        subtitle,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 27.0, text_right, sub_bottom),
+                                        if *dimmed {
+                                            D2dTheme::TEXT_MUTED
+                                        } else {
+                                            D2dTheme::TEXT_SECONDARY
+                                        },
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_btn {
+                                    if let Some((_, lbl)) = extra_btn {
+                                        let hov0 = self.hover == Some(SettingsHoverTarget::ItemSub(i, 0));
+                                        let foc0 = is_foc && self.focused_sub == Some(0);
+                                        draw_small_pill(rt, br, fmt, r2f(s0), lbl, false, hov0, false, foc0);
+                                    }
+                                    let hov1 = self.hover == Some(SettingsHoverTarget::ItemSub(i, 1));
+                                    let foc1 = is_foc && self.focused_sub == Some(1);
+                                    draw_small_pill(
+                                        rt,
+                                        br,
+                                        fmt,
+                                        r2f(s1),
+                                        pill_label,
+                                        *pill_accent && !*dimmed,
+                                        hov1,
+                                        false,
+                                        foc1,
+                                    );
+                                }
+                            }
+                            SettingsItem::ActionRow {
+                                title,
+                                subtitle,
+                                buttons,
+                            } => {
+                                draw_settings_card_bg(rt, br, rr, is_row_hov, is_foc);
+                                let s0 = self.item_sub0_rects[i];
+                                let s1 = self.item_sub1_rects[i];
+                                let text_right = rr.right - 13.0;
+                                if let Some(ref fmt) = self.fmt_title {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        title,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 7.0, text_right, rr.top + 26.0),
+                                        D2dTheme::TEXT_PRIMARY,
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_sub {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        subtitle,
+                                        fmt,
+                                        frect(rr.left + 13.0, rr.top + 27.0, text_right, rr.top + 46.0),
+                                        D2dTheme::TEXT_SECONDARY,
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_btn {
+                                    if let Some((_, lbl, prim)) = buttons.first() {
+                                        let h0 = self.hover == Some(SettingsHoverTarget::ItemSub(i, 0));
+                                        let foc0 = is_foc && self.focused_sub == Some(0);
+                                        draw_small_pill(rt, br, fmt, r2f(s0), lbl, *prim, h0, *prim, foc0);
+                                    }
+                                    if let Some((_, lbl, prim)) = buttons.get(1) {
+                                        let h1 = self.hover == Some(SettingsHoverTarget::ItemSub(i, 1));
+                                        let foc1 = is_foc && self.focused_sub == Some(1);
+                                        draw_small_pill(rt, br, fmt, r2f(s1), lbl, *prim, h1, *prim, foc1);
+                                    }
+                                }
+                            }
+                            SettingsItem::AppSleepRow {
+                                name,
+                                is_web,
+                                exempt,
+                                after_idle,
+                                minutes,
+                                dimmed,
+                                ..
+                            } => {
+                                draw_settings_card_bg(rt, br, rr, is_row_hov, is_foc);
+                                let tm_r = self.item_sub0_rects[i];
+                                let ex_r = self.item_sub1_rects[i];
+                                let text_right = tm_r.left as f32 - 8.0;
+
+                                // Left badge: WebView2 vs Native
+                                let tag_r = frect(rr.left + 10.0, rr.top + 12.0, rr.left + 64.0, rr.top + 32.0);
+                                br.SetColor(&if *is_web {
+                                    D2dTheme::rgb(28, 40, 56)
+                                } else {
+                                    D2dTheme::rgb(30, 44, 36)
+                                });
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: tag_r,
+                                        radiusX: 5.0,
+                                        radiusY: 5.0,
+                                    },
+                                    br,
+                                );
+                                if let Some(ref fmt) = self.fmt_badge {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        if *is_web { "WebView2" } else { "Native" },
+                                        fmt,
+                                        tag_r,
+                                        if *is_web {
+                                            D2dTheme::DOT_WEB
+                                        } else {
+                                            D2dTheme::DOT_LIVE
+                                        },
+                                    );
+                                }
+
+                                if let Some(ref fmt) = self.fmt_title {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        name,
+                                        fmt,
+                                        frect(tag_r.right + 9.0, rr.top + 4.0, text_right, rr.top + 22.0),
+                                        if *dimmed {
+                                            D2dTheme::TEXT_SECONDARY
+                                        } else {
+                                            D2dTheme::TEXT_PRIMARY
+                                        },
+                                    );
+                                }
+                                let eff_mins = if *minutes == 0 { self.sleep_default_minutes } else { *minutes };
+                                let sub_line = if *exempt {
+                                    "Ngoại lệ — Luôn giữ thức".to_string()
+                                } else if *dimmed {
+                                    "Auto-Sleep toàn cục đang tắt".to_string()
+                                } else if *after_idle {
+                                    format!("Ngủ ép sau {} phút (kể cả media)", eff_mins)
+                                } else if *minutes == 0 {
+                                    format!("Theo mặc định ({} phút)", self.sleep_default_minutes)
+                                } else {
+                                    format!("Ngủ riêng sau {} phút", minutes)
+                                };
+                                if let Some(ref fmt) = self.fmt_sub {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        &sub_line,
+                                        fmt,
+                                        frect(tag_r.right + 9.0, rr.top + 22.0, text_right, rr.bottom - 4.0),
+                                        if *exempt {
+                                            D2dTheme::DOT_LIVE
+                                        } else {
+                                            D2dTheme::TEXT_MUTED
+                                        },
+                                    );
+                                }
+
+                                if let Some(ref fmt) = self.fmt_btn {
+                                    let tm_lbl = if *exempt {
+                                        "—".to_string()
+                                    } else if *minutes == 0 {
+                                        format!("Mặc định ({}p)", self.sleep_default_minutes)
+                                    } else {
+                                        format!("{} phút", minutes)
+                                    };
+                                    let hov_tm =
+                                        !*exempt && self.hover == Some(SettingsHoverTarget::ItemSub(i, 0));
+                                    let foc_tm = !*exempt && is_foc && self.focused_sub == Some(0);
+                                    draw_small_pill(
+                                        rt,
+                                        br,
+                                        fmt,
+                                        r2f(tm_r),
+                                        &tm_lbl,
+                                        !*exempt && *minutes > 0 && !*dimmed,
+                                        hov_tm,
+                                        false,
+                                        foc_tm,
+                                    );
+
+                                    let hov_ex = self.hover == Some(SettingsHoverTarget::ItemSub(i, 1));
+                                    let foc_ex = is_foc && self.focused_sub == Some(1);
+                                    draw_exempt_pill(rt, br, fmt, r2f(ex_r), *exempt, hov_ex, foc_ex);
+                                }
+                            }
+                            SettingsItem::WhitelistRow { host, .. } => {
+                                draw_settings_card_bg(rt, br, rr, is_row_hov, is_foc);
+                                let rm_r = self.item_sub0_rects[i];
+                                if let Some(ref fmt) = self.fmt_title {
+                                    draw_d2d_txt(
+                                        rt,
+                                        br,
+                                        host,
+                                        fmt,
+                                        frect(rr.left + 12.0, rr.top, rm_r.left as f32 - 8.0, rr.bottom),
+                                        D2dTheme::TEXT_PRIMARY,
+                                    );
+                                }
+                                if let Some(ref fmt) = self.fmt_btn {
+                                    let hov_rm = self.hover == Some(SettingsHoverTarget::ItemSub(i, 0));
+                                    draw_small_pill(rt, br, fmt, r2f(rm_r), "Bật lại", true, hov_rm, false, is_foc);
+                                }
                             }
                         }
                     }
 
-                    // Bottom info note inside scrollable body (full wrapped 2 lines, never truncated)
-                    let note_top = self.note_y as f32;
-                    let note_r = frect(20.0, note_top, (w - 20) as f32, note_top + 38.0);
-                    if let Some(ref fmt) = self.fmt_note {
-                        draw_d2d_txt(
-                            rt,
-                            br,
-                            "Luôn bật tự động: EcoQoS từng tab ẩn + xả Working Set + V8 512 MB + Cache 256/128 MB giữ nguyên chất lượng HD/4K + TrySuspend 0% CPU. Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
-                            fmt,
-                            note_r,
-                            D2dTheme::TEXT_MUTED,
-                        );
-                    }
-
-                    // Slim overlay scrollbar indicator when screen height requires scrolling
+                    // Slim overlay scrollbar
                     if self.max_scroll > 0 {
                         let vp_t = self.viewport_top as f32 + 2.0;
                         let vp_h = (self.viewport_bottom - self.viewport_top) as f32 - 4.0;
                         let total_h = vp_h + self.max_scroll as f32;
                         let thumb_h = ((vp_h / total_h) * vp_h).clamp(28.0, vp_h);
-                        let thumb_y = vp_t + ((self.scroll_y as f32) / (self.max_scroll as f32)) * (vp_h - thumb_h);
+                        let thumb_y =
+                            vp_t + ((self.scroll_y as f32) / (self.max_scroll as f32)) * (vp_h - thumb_h);
                         br.SetColor(&D2dTheme::rgb(82, 82, 96));
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -777,76 +1800,47 @@ impl SettingsD2dState {
 
                     rt.PopAxisAlignedClip();
 
-                    // Pinned footer hairline separator (keeps Update/Save/Cancel 100% visible at any DPI/resolution)
+                    // 4. Pinned Footer Bar
                     br.SetColor(&D2dTheme::BORDER_HAIRLINE);
                     rt.DrawLine(
-                        D2D_POINT_2F {
-                            x: 0.0,
-                            y: self.viewport_bottom as f32 + 0.5,
-                        },
-                        D2D_POINT_2F {
-                            x: w as f32,
-                            y: self.viewport_bottom as f32 + 0.5,
-                        },
+                        D2D_POINT_2F { x: sb_w, y: self.viewport_bottom as f32 + 0.5 },
+                        D2D_POINT_2F { x: w as f32, y: self.viewport_bottom as f32 + 0.5 },
                         br,
                         1.0,
                         None,
                     );
 
-                    // Action pill buttons
-                    if let Some(ref fmt) = self.fmt_btn {
-                        // Left: Update AdBlock Filters button
-                        let ur = r2f(self.btn_update);
-                        br.SetColor(&if self.updating_filters {
-                            D2dTheme::rgb(32, 46, 62)
-                        } else if self.hover_btn == Some(2) {
-                            D2dTheme::BG_SURFACE_HOVER
+                    if let Some(ref fmt) = self.fmt_sub {
+                        let hint = if !self.footer_hint.is_empty() {
+                            self.footer_hint.as_str()
+                        } else if self.updating_filters {
+                            self.adblock_status.as_str()
                         } else {
-                            D2dTheme::BG_SURFACE
-                        });
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: ur,
-                                radiusX: 7.0,
-                                radiusY: 7.0,
-                            },
-                            br,
-                        );
-                        br.SetColor(&if self.hover_btn == Some(2) || self.updating_filters {
-                            D2dTheme::DOT_WEB
-                        } else {
-                            D2dTheme::BORDER_HAIRLINE
-                        });
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: ur,
-                                radiusX: 7.0,
-                                radiusY: 7.0,
-                            },
-                            br,
-                            1.0,
-                            None,
-                        );
+                            "Mọi thay đổi có hiệu lực ngay khi bấm 'Lưu cài đặt'."
+                        };
                         draw_d2d_txt(
                             rt,
                             br,
-                            if self.updating_filters {
-                                "Đang cập nhật..."
-                            } else {
-                                "Cập nhật bộ lọc"
-                            },
+                            hint,
                             fmt,
-                            ur,
-                            if self.updating_filters {
+                            frect(
+                                sb_w + 18.0,
+                                (self.viewport_bottom + 2) as f32,
+                                self.btn_save.left as f32 - 12.0,
+                                (h - 4) as f32,
+                            ),
+                            if !self.footer_hint.is_empty() || self.updating_filters {
                                 D2dTheme::DOT_WEB
                             } else {
-                                D2dTheme::TEXT_PRIMARY
+                                D2dTheme::TEXT_MUTED
                             },
                         );
+                    }
 
+                    if let Some(ref fmt) = self.fmt_btn {
                         // Save (primary)
                         let sr = r2f(self.btn_save);
-                        br.SetColor(&if self.hover_btn == Some(0) {
+                        br.SetColor(&if self.hover == Some(SettingsHoverTarget::FooterSave) {
                             D2dTheme::PRIMARY_BG_HOVER
                         } else {
                             D2dTheme::PRIMARY_BG
@@ -863,7 +1857,7 @@ impl SettingsD2dState {
 
                         // Cancel (ghost)
                         let cr_f = r2f(self.btn_cancel);
-                        br.SetColor(&if self.hover_btn == Some(1) {
+                        br.SetColor(&if self.hover == Some(SettingsHoverTarget::FooterCancel) {
                             D2dTheme::BG_SURFACE_HOVER
                         } else {
                             D2dTheme::BG_SURFACE
@@ -898,6 +1892,219 @@ impl SettingsD2dState {
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
+}
+
+unsafe fn draw_settings_card_bg(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    rr: D2D_RECT_F,
+    hov: bool,
+    foc: bool,
+) {
+    br.SetColor(&if hov || foc {
+        D2dTheme::BG_SURFACE_HOVER
+    } else {
+        D2dTheme::BG_SURFACE
+    });
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: rr,
+            radiusX: 8.5,
+            radiusY: 8.5,
+        },
+        br,
+    );
+    br.SetColor(&if foc {
+        D2dTheme::DOT_WEB
+    } else if hov {
+        D2dTheme::BORDER_HOVER
+    } else {
+        D2dTheme::BORDER_HAIRLINE
+    });
+    rt.DrawRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: rr,
+            radiusX: 8.5,
+            radiusY: 8.5,
+        },
+        br,
+        if foc { 1.4 } else { 1.0 },
+        None,
+    );
+}
+
+unsafe fn draw_toggle_pill(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    rr: D2D_RECT_F,
+    on: bool,
+    dimmed: bool,
+) {
+    let sw_w = 42.0;
+    let sw_h = 22.0;
+    let sw_l = rr.right - 13.0 - sw_w;
+    let sw_t = rr.top + (rr.bottom - rr.top - sw_h) * 0.5;
+    let sw_r = frect(sw_l, sw_t, sw_l + sw_w, sw_t + sw_h);
+    br.SetColor(&if on {
+        if dimmed {
+            D2dTheme::rgb(52, 86, 68)
+        } else {
+            D2dTheme::DOT_LIVE
+        }
+    } else {
+        D2dTheme::rgb(56, 56, 66)
+    });
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: sw_r,
+            radiusX: 11.0,
+            radiusY: 11.0,
+        },
+        br,
+    );
+    let thumb_x = if on { sw_r.right - 11.0 } else { sw_r.left + 11.0 };
+    let thumb_y = sw_r.top + 11.0;
+    br.SetColor(&if on {
+        D2dTheme::PRIMARY_BG_HOVER
+    } else {
+        D2dTheme::TEXT_PRIMARY
+    });
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: thumb_x, y: thumb_y },
+            radiusX: 7.8,
+            radiusY: 7.8,
+        },
+        br,
+    );
+}
+
+unsafe fn draw_small_pill(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    fmt: &IDWriteTextFormat,
+    pr: D2D_RECT_F,
+    label: &str,
+    accent: bool,
+    hovered: bool,
+    solid_primary: bool,
+    focused: bool,
+) {
+    let fill = if solid_primary {
+        if hovered {
+            D2dTheme::PRIMARY_BG_HOVER
+        } else {
+            D2dTheme::PRIMARY_BG
+        }
+    } else if accent {
+        if hovered {
+            D2dTheme::rgb(38, 62, 88)
+        } else {
+            D2dTheme::rgb(30, 48, 68)
+        }
+    } else if hovered {
+        D2dTheme::rgb(52, 52, 62)
+    } else {
+        D2dTheme::rgb(40, 40, 48)
+    };
+    br.SetColor(&fill);
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: pr,
+            radiusX: 6.5,
+            radiusY: 6.5,
+        },
+        br,
+    );
+    if !solid_primary || focused {
+        br.SetColor(&if focused {
+            D2dTheme::DOT_WEB
+        } else if accent || hovered {
+            D2dTheme::DOT_WEB
+        } else {
+            D2dTheme::BORDER_HOVER
+        });
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: pr,
+                radiusX: 6.5,
+                radiusY: 6.5,
+            },
+            br,
+            if focused { 1.6 } else { 1.0 },
+            None,
+        );
+    }
+    let fg = if solid_primary {
+        D2dTheme::PRIMARY_FG
+    } else if accent {
+        D2dTheme::DOT_WEB
+    } else {
+        D2dTheme::TEXT_PRIMARY
+    };
+    draw_d2d_txt(rt, br, label, fmt, pr, fg);
+}
+
+unsafe fn draw_exempt_pill(
+    rt: &ID2D1DCRenderTarget,
+    br: &ID2D1SolidColorBrush,
+    fmt: &IDWriteTextFormat,
+    pr: D2D_RECT_F,
+    exempt: bool,
+    hovered: bool,
+    focused: bool,
+) {
+    let fill = if exempt {
+        if hovered {
+            D2dTheme::rgb(42, 82, 58)
+        } else {
+            D2dTheme::rgb(32, 66, 46)
+        }
+    } else if hovered {
+        D2dTheme::rgb(52, 52, 62)
+    } else {
+        D2dTheme::rgb(38, 38, 46)
+    };
+    br.SetColor(&fill);
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: pr,
+            radiusX: 6.5,
+            radiusY: 6.5,
+        },
+        br,
+    );
+    br.SetColor(&if focused {
+        D2dTheme::DOT_WEB
+    } else if exempt {
+        D2dTheme::DOT_LIVE
+    } else if hovered {
+        D2dTheme::BORDER_HOVER
+    } else {
+        D2dTheme::BORDER_HAIRLINE
+    });
+    rt.DrawRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: pr,
+            radiusX: 6.5,
+            radiusY: 6.5,
+        },
+        br,
+        if focused { 1.6 } else { 1.0 },
+        None,
+    );
+    draw_d2d_txt(
+        rt,
+        br,
+        if exempt { "✓ Không ngủ" } else { "Tự ngủ" },
+        fmt,
+        pr,
+        if exempt {
+            D2dTheme::DOT_LIVE
+        } else {
+            D2dTheme::TEXT_SECONDARY
+        },
+    );
 }
 
 impl Drop for SettingsD2dState {
@@ -975,12 +2182,12 @@ unsafe fn draw_d2d_txt(
 }
 
 static SETTINGS_CLS_ONCE: std::sync::Once = std::sync::Once::new();
-const SETTINGS_CLS: &str = "RustHubSettingsD2dV6";
+const SETTINGS_CLS: &str = "RustHubSettingsD2dV7";
 
-pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
+pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> SettingsDialogResult {
     unsafe {
         let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
-            return (false, false);
+            return SettingsDialogResult::default();
         };
         let cls_w = to_wide(SETTINGS_CLS);
         SETTINGS_CLS_ONCE.call_once(|| {
@@ -1002,20 +2209,22 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let ex_style = WS_EX_DLGMODALFRAME;
         let wa = monitor_work_area_for_window(owner);
-        let max_win_h = (wa.bottom - wa.top - 24).max(380);
+        let max_win_h = (wa.bottom - wa.top - 24).max(400);
         let mut rc = RECT {
             left: 0,
             top: 0,
-            right: (600.0 * scale).round() as i32,
-            bottom: (748.0 * scale).round() as i32,
+            right: (728.0 * scale).round() as i32,
+            bottom: (590.0 * scale).round() as i32,
         };
         adjust_window_rect_for_dpi(&mut rc, style, ex_style, dpi as u32);
-        let w = (rc.right - rc.left).min((wa.right - wa.left - 24).max(420));
+        let w = (rc.right - rc.left).min((wa.right - wa.left - 24).max(540));
         let h = (rc.bottom - rc.top).min(max_win_h);
         let mut pr = RECT::default();
         let _ = GetWindowRect(owner, &mut pr);
-        let x = (pr.left + ((pr.right - pr.left) - w) / 2).clamp(wa.left + 8, (wa.right - w - 8).max(wa.left + 8));
-        let y = (pr.top + ((pr.bottom - pr.top) - h) / 2).clamp(wa.top + 8, (wa.bottom - h - 8).max(wa.top + 8));
+        let x = (pr.left + ((pr.right - pr.left) - w) / 2)
+            .clamp(wa.left + 8, (wa.right - w - 8).max(wa.left + 8));
+        let y = (pr.top + ((pr.bottom - pr.top) - h) / 2)
+            .clamp(wa.top + 8, (wa.bottom - h - 8).max(wa.top + 8));
 
         let title_w = to_wide("Cài đặt RustHub");
         let Ok(dlg) = CreateWindowExW(
@@ -1032,7 +2241,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             hinst,
             None,
         ) else {
-            return (false, false);
+            return SettingsDialogResult::default();
         };
 
         apply_dwm_dark_chrome(dlg, DWMWCP_ROUND, Some(0x003E_3636));
@@ -1040,58 +2249,99 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
         let yt_codec_idx = YT_CODEC_MODES
             .iter()
             .position(|&m| m.eq_ignore_ascii_case(&cfg.yt_codec_mode))
-            .unwrap_or(0); // default Auto
+            .unwrap_or(0);
         let app_lang_idx = APP_LANG_MODES
             .iter()
             .position(|&m| m.eq_ignore_ascii_case(&cfg.app_language))
-            .unwrap_or(0); // default vi-VN (Tiếng Việt)
+            .unwrap_or(0);
+        let app_sleep_rows: Vec<AppSleepEditRow> = cfg
+            .apps
+            .iter()
+            .map(|a| {
+                let exempt = a.is_sleep_exempt();
+                let prev_pol = if exempt {
+                    "WhenSilent".to_string()
+                } else {
+                    a.sleep_policy.clone()
+                };
+                AppSleepEditRow {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    is_web: a.is_web_app(),
+                    exempt,
+                    minutes: a.sleep_after_minutes.clamp(0, 180),
+                    prev_non_never_policy: prev_pol,
+                }
+            })
+            .collect();
+        let custom_cosmetic_count: usize = cfg.adblock_custom_cosmetic.values().map(|v| v.len()).sum();
 
         let st = Box::new(RefCell::new(SettingsD2dState {
             hwnd: dlg,
             owner,
-            values: [
-                cfg.close_to_tray,
-                cfg.close_children_on_quit,
-                cfg.auto_mute_other_audio,
-                cfg.cap_background_cpu,
-                cfg.share_child_webview2_data,
-                cfg.web_adblock_enabled,
-                cfg.web_sponsorblock_enabled,
-                cfg.web_optimize_media,
-                cfg.web_auto_hd_video,
-                cfg.messenger_desktop_layout,
-                cfg.messenger_block_typing,
-            ],
+            active_cat: 0,
+            close_to_tray: cfg.close_to_tray,
+            close_children_on_quit: cfg.close_children_on_quit,
+            auto_mute_other_audio: cfg.auto_mute_other_audio,
+            sleep_enabled: cfg.sleep_enabled,
+            sleep_never_with_media: cfg.sleep_never_with_media,
+            sleep_when_hub_hidden: cfg.sleep_when_hub_hidden,
+            sleep_default_minutes: cfg.sleep_default_minutes.clamp(1, 180),
+            cap_background_cpu: cfg.cap_background_cpu,
+            share_child_webview2_data: cfg.share_child_webview2_data,
+            web_adblock_enabled: cfg.web_adblock_enabled,
+            web_sponsorblock_enabled: cfg.web_sponsorblock_enabled,
+            web_optimize_media: cfg.web_optimize_media,
+            web_auto_hd_video: cfg.web_auto_hd_video,
+            messenger_desktop_layout: cfg.messenger_desktop_layout,
+            messenger_pinned_chats: cfg.messenger_pinned_chats,
+            messenger_block_typing: cfg.messenger_block_typing,
+            messenger_hide_avatars: cfg.messenger_hide_avatars,
+            messenger_redact_mode: cfg.messenger_redact_mode,
+            messenger_spellcheck: cfg.messenger_spellcheck,
             yt_codec_idx,
             app_lang_idx,
+            app_sleep_rows,
+            whitelisted_hosts: cfg.adblock_whitelisted_hosts.clone(),
+            custom_rules_count: cfg.adblock_custom_rules.len(),
+            custom_lists_count: cfg.adblock_custom_lists.len(),
+            custom_cosmetic_count,
             adblock_status: adblock::format_status_line(),
+            footer_hint: String::new(),
             updating_filters: false,
             filters_updated: false,
+            open_custom_adblock_filters: false,
             adblock_rx: None,
-            hover_row: None,
-            focused_row: None,
-            hover_btn: None,
+            items: Vec::new(),
+            item_rects: Vec::new(),
+            item_sub0_rects: Vec::new(),
+            item_sub1_rects: Vec::new(),
+            nav_rects: [RECT::default(); 5],
+            hover: None,
+            focused_item: None,
+            focused_sub: None,
             tracking_mouse: false,
             done: false,
             accepted: false,
-            row_rects: [RECT::default(); 13],
-            section_y: 0,
-            note_y: 0,
             scroll_y: 0,
+            wheel_rem: 0,
             max_scroll: 0,
-            viewport_top: 52,
-            viewport_bottom: 636,
-            btn_update: RECT::default(),
+            sidebar_w: 186,
+            viewport_top: 56,
+            viewport_bottom: 536,
             btn_save: RECT::default(),
             btn_cancel: RECT::default(),
             rt: None,
             brush: None,
             fmt_heading: None,
+            fmt_nav_title: None,
+            fmt_nav_sub: None,
             fmt_section: None,
             fmt_title: None,
             fmt_sub: None,
             fmt_note: None,
             fmt_btn: None,
+            fmt_badge: None,
             mem_dc: HDC::default(),
             mem_bmp: HBITMAP::default(),
             old_bmp: HGDIOBJ::default(),
@@ -1124,37 +2374,68 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             PostQuitMessage(code);
         }
 
-        let accepted = quit_code.is_none() && (*ptr).borrow().accepted;
-        let filters_updated = quit_code.is_none() && (*ptr).borrow().filters_updated;
-        let vals = (*ptr).borrow().values;
-        let codec_idx = (*ptr).borrow().yt_codec_idx;
-        let lang_idx = (*ptr).borrow().app_lang_idx;
-
         let _ = EnableWindow(owner, true);
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         let _ = DestroyWindow(dlg);
         if quit_code.is_none() {
             let _ = SetForegroundWindow(owner);
         }
-        drop(Box::from_raw(ptr));
+        let state = Box::from_raw(ptr).into_inner();
+
+        let accepted = quit_code.is_none() && state.accepted;
+        let filters_updated = quit_code.is_none() && state.filters_updated;
+        let open_custom_adblock_filters = quit_code.is_none() && state.open_custom_adblock_filters;
 
         if accepted {
-            cfg.close_to_tray = vals[0];
-            cfg.close_children_on_quit = vals[1];
-            cfg.auto_mute_other_audio = vals[2];
-            cfg.cap_background_cpu = vals[3];
-            cfg.share_child_webview2_data = vals[4];
-            cfg.web_adblock_enabled = vals[5];
-            cfg.web_sponsorblock_enabled = vals[6];
-            cfg.web_optimize_media = vals[7];
-            cfg.web_auto_hd_video = vals[8];
-            cfg.messenger_desktop_layout = vals[9];
-            cfg.messenger_block_typing = vals[10];
-            cfg.yt_codec_mode = YT_CODEC_MODES[codec_idx % YT_CODEC_MODES.len()].to_string();
-            cfg.app_language = APP_LANG_MODES[lang_idx % APP_LANG_MODES.len()].to_string();
-            (true, filters_updated)
+            cfg.close_to_tray = state.close_to_tray;
+            cfg.close_children_on_quit = state.close_children_on_quit;
+            cfg.auto_mute_other_audio = state.auto_mute_other_audio;
+            cfg.sleep_enabled = state.sleep_enabled;
+            cfg.sleep_never_with_media = state.sleep_never_with_media;
+            cfg.sleep_when_hub_hidden = state.sleep_when_hub_hidden;
+            cfg.sleep_default_minutes = state.sleep_default_minutes.clamp(1, 180);
+            cfg.cap_background_cpu = state.cap_background_cpu;
+            cfg.share_child_webview2_data = state.share_child_webview2_data;
+            cfg.web_adblock_enabled = state.web_adblock_enabled;
+            cfg.web_sponsorblock_enabled = state.web_sponsorblock_enabled;
+            cfg.web_optimize_media = state.web_optimize_media;
+            cfg.web_auto_hd_video = state.web_auto_hd_video;
+            cfg.messenger_desktop_layout = state.messenger_desktop_layout;
+            cfg.messenger_pinned_chats = state.messenger_pinned_chats;
+            cfg.messenger_block_typing = state.messenger_block_typing;
+            cfg.messenger_hide_avatars = state.messenger_hide_avatars;
+            cfg.messenger_redact_mode = state.messenger_redact_mode;
+            cfg.messenger_spellcheck = state.messenger_spellcheck;
+            cfg.yt_codec_mode =
+                YT_CODEC_MODES[state.yt_codec_idx % YT_CODEC_MODES.len()].to_string();
+            cfg.app_language =
+                APP_LANG_MODES[state.app_lang_idx % APP_LANG_MODES.len()].to_string();
+            cfg.adblock_whitelisted_hosts = state.whitelisted_hosts.clone();
+            for row in &state.app_sleep_rows {
+                if let Some(a) = cfg.apps.iter_mut().find(|x| x.id == row.id) {
+                    a.sleep_policy = if row.exempt {
+                        "Never".to_string()
+                    } else if row.prev_non_never_policy.is_empty()
+                        || row.prev_non_never_policy.eq_ignore_ascii_case("Never")
+                    {
+                        "WhenSilent".to_string()
+                    } else {
+                        row.prev_non_never_policy.clone()
+                    };
+                    a.sleep_after_minutes = row.minutes.clamp(0, 180);
+                }
+            }
+            SettingsDialogResult {
+                saved: true,
+                filters_updated,
+                open_custom_adblock_filters,
+            }
         } else {
-            (false, filters_updated)
+            SettingsDialogResult {
+                saved: false,
+                filters_updated,
+                open_custom_adblock_filters: false,
+            }
         }
     }
 }
@@ -1175,8 +2456,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
             let wa = monitor_work_area_for_rect(*suggested);
-            let sw = (suggested.right - suggested.left).min((wa.right - wa.left - 24).max(420));
-            let sh = (suggested.bottom - suggested.top).min((wa.bottom - wa.top - 24).max(380));
+            let sw = (suggested.right - suggested.left).min((wa.right - wa.left - 24).max(540));
+            let sh = (suggested.bottom - suggested.top).min((wa.bottom - wa.top - 24).max(400));
             let _ = SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -1224,23 +2505,9 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                     };
                     let _ = TrackMouseEvent(&mut tme);
                 }
-                let prev = (st.hover_row, st.hover_btn);
-                let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
-                st.hover_row = if in_vp {
-                    (0..13).find(|&i| pt_in_rect(st.row_rects[i], x, y))
-                } else {
-                    None
-                };
-                st.hover_btn = if pt_in_rect(st.btn_save, x, y) {
-                    Some(0)
-                } else if pt_in_rect(st.btn_cancel, x, y) {
-                    Some(1)
-                } else if pt_in_rect(st.btn_update, x, y) {
-                    Some(2)
-                } else {
-                    None
-                };
-                if prev != (st.hover_row, st.hover_btn) {
+                let next = st.hit_test(x, y);
+                if next != st.hover {
+                    st.hover = next;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1250,11 +2517,20 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Ok(mut st) = cell.try_borrow_mut() {
                 if st.max_scroll > 0 {
-                    let next = (st.scroll_y - delta / 3).clamp(0, st.max_scroll);
-                    if next != st.scroll_y {
-                        st.scroll_y = next;
-                        st.recompute_layout_from_client();
-                        let _ = InvalidateRect(hwnd, None, false);
+                    // Precision Touchpad / high-res wheel accumulator (never drops |delta| < 3!)
+                    st.wheel_rem += delta;
+                    let step = (st.wheel_rem * 40) / 120;
+                    if step != 0 {
+                        st.wheel_rem -= step * 3;
+                        let next = (st.scroll_y - step).clamp(0, st.max_scroll);
+                        if next == 0 || next == st.max_scroll {
+                            st.wheel_rem = 0;
+                        }
+                        if next != st.scroll_y {
+                            st.scroll_y = next;
+                            st.recompute_layout_from_client();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             }
@@ -1263,9 +2539,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
         WM_MOUSELEAVE => {
             if let Ok(mut st) = cell.try_borrow_mut() {
                 st.tracking_mouse = false;
-                if st.hover_row.is_some() || st.hover_btn.is_some() {
-                    st.hover_row = None;
-                    st.hover_btn = None;
+                if st.hover.is_some() {
+                    st.hover = None;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1278,37 +2553,33 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let scale = st.dpi_scale.max(1.0);
                 let x = ((px as f32) / scale).round() as i32;
                 let y = ((py as f32) / scale).round() as i32;
-                let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
-                if in_vp {
-                    if let Some(i) = (0..11).find(|&i| pt_in_rect(st.row_rects[i], x, y)) {
-                        st.values[i] = !st.values[i];
-                        let _ = InvalidateRect(hwnd, None, false);
-                        return LRESULT(0);
+                match st.hit_test(x, y) {
+                    Some(SettingsHoverTarget::Nav(i)) => {
+                        st.switch_category(i);
                     }
-                    if pt_in_rect(st.row_rects[11], x, y) {
-                        st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
+                    Some(SettingsHoverTarget::Item(i)) => {
+                        st.focused_item = Some(i);
+                        st.focused_sub = None;
+                        st.activate_item(i, None);
+                        st.recompute_layout_from_client();
                         let _ = InvalidateRect(hwnd, None, false);
-                        return LRESULT(0);
                     }
-                    if pt_in_rect(st.row_rects[12], x, y) {
-                        st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
+                    Some(SettingsHoverTarget::ItemSub(i, sub)) => {
+                        st.focused_item = Some(i);
+                        st.focused_sub = Some(sub);
+                        st.activate_item(i, Some(sub));
+                        st.recompute_layout_from_client();
                         let _ = InvalidateRect(hwnd, None, false);
-                        return LRESULT(0);
                     }
-                }
-                if pt_in_rect(st.btn_update, x, y) {
-                    st.start_filter_update();
-                    return LRESULT(0);
-                }
-                if pt_in_rect(st.btn_save, x, y) {
-                    st.accepted = true;
-                    st.done = true;
-                    return LRESULT(0);
-                }
-                if pt_in_rect(st.btn_cancel, x, y) {
-                    st.accepted = false;
-                    st.done = true;
-                    return LRESULT(0);
+                    Some(SettingsHoverTarget::FooterSave) => {
+                        st.accepted = true;
+                        st.done = true;
+                    }
+                    Some(SettingsHoverTarget::FooterCancel) => {
+                        st.accepted = false;
+                        st.done = true;
+                    }
+                    None => {}
                 }
             }
             return LRESULT(0);
@@ -1329,36 +2600,58 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 st.accepted = true;
                 st.done = true;
                 return LRESULT(0);
+            } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                let mut st = cell.borrow_mut();
+                let n = SETTINGS_CATEGORIES.len();
+                let next = if vk == VK_LEFT.0 {
+                    (st.active_cat + n - 1) % n
+                } else {
+                    (st.active_cat + 1) % n
+                };
+                st.switch_category(next);
+                return LRESULT(0);
             } else if vk == VK_DOWN.0 || vk == VK_UP.0 || vk == VK_TAB.0 {
                 let mut st = cell.borrow_mut();
-                let reverse = vk == VK_UP.0
-                    || (vk == VK_TAB.0 && (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
-                let next = match st.focused_row {
-                    None => if reverse { 12 } else { 0 },
-                    Some(cur) => if reverse { (cur + 12) % 13 } else { (cur + 1) % 13 },
-                };
-                st.focused_row = Some(next);
-                // Auto-scroll focused row into viewport cleanly when screen is compact
-                let r = st.row_rects[next];
-                if r.top < st.viewport_top {
-                    st.scroll_y = (st.scroll_y - (st.viewport_top - r.top + 8)).clamp(0, st.max_scroll);
-                    st.recompute_layout_from_client();
-                } else if r.bottom > st.viewport_bottom {
-                    st.scroll_y = (st.scroll_y + (r.bottom - st.viewport_bottom + 8)).clamp(0, st.max_scroll);
-                    st.recompute_layout_from_client();
+                let stops = st.focus_stops();
+                if !stops.is_empty() {
+                    let reverse = vk == VK_UP.0
+                        || (vk == VK_TAB.0 && (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
+                    let cur_pos = st.focused_item.and_then(|fi| {
+                        stops
+                            .iter()
+                            .position(|&(idx, sub)| idx == fi && sub == st.focused_sub)
+                            .or_else(|| stops.iter().position(|&(idx, _)| idx == fi))
+                    });
+                    let (next_i, next_sub) = match cur_pos {
+                        None => if reverse { stops[stops.len() - 1] } else { stops[0] },
+                        Some(pos) => {
+                            if reverse {
+                                stops[(pos + stops.len() - 1) % stops.len()]
+                            } else {
+                                stops[(pos + 1) % stops.len()]
+                            }
+                        }
+                    };
+                    st.focused_item = Some(next_i);
+                    st.focused_sub = next_sub;
+                    if let Some(&r) = st.item_rects.get(next_i) {
+                        if r.top < st.viewport_top {
+                            st.scroll_y = (st.scroll_y - (st.viewport_top - r.top + 8)).clamp(0, st.max_scroll);
+                            st.recompute_layout_from_client();
+                        } else if r.bottom > st.viewport_bottom {
+                            st.scroll_y = (st.scroll_y + (r.bottom - st.viewport_bottom + 8)).clamp(0, st.max_scroll);
+                            st.recompute_layout_from_client();
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             } else if vk == VK_SPACE.0 {
                 let mut st = cell.borrow_mut();
-                if let Some(i) = st.focused_row {
-                    if i < 11 {
-                        st.values[i] = !st.values[i];
-                    } else if i == 11 {
-                        st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
-                    } else if i == 12 {
-                        st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
-                    }
+                if let Some(i) = st.focused_item {
+                    let sub = st.focused_sub;
+                    st.activate_item(i, sub);
+                    st.recompute_layout_from_client();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
@@ -2157,7 +3450,7 @@ pub fn show_app_editor_dialog(owner: HWND, existing: Option<&HubAppEntry>) -> Op
 
             mk_label(dlg, font, "Danh mục:", 20, y, 150, 18);
             mk_label(dlg, font, "Chính sách Ngủ tab:", 184, y, 174, 18);
-            mk_label(dlg, font, "Phút chờ ngủ:", 374, y, 144, 18);
+            mk_label(dlg, font, "Phút chờ ngủ (0=mặc định):", 374, y, 160, 18);
             y += 22;
             let cat_idx = cats
                 .iter()
@@ -3641,14 +4934,14 @@ pub fn show_adblock_panel(
                 cfg.toggle_host_adblock_whitelist(&host);
             }
             res.changed = true;
-            if !start_picker && !open_custom_filters {
+            if !start_picker {
                 res.reload_tab = true;
             }
         }
         if glob_ab != init_glob_ab {
             cfg.web_adblock_enabled = glob_ab;
             res.changed = true;
-            if !start_picker && !open_custom_filters {
+            if !start_picker {
                 res.reload_tab = true;
             }
         }

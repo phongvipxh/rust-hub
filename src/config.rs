@@ -68,7 +68,7 @@ fn default_category() -> String {
 }
 
 fn default_sleep_policy() -> String {
-    "AfterIdle".to_string()
+    "WhenSilent".to_string()
 }
 
 fn default_sleep_minutes() -> i32 {
@@ -101,6 +101,31 @@ impl Default for HubAppEntry {
 impl HubAppEntry {
     pub fn is_web_app(&self) -> bool {
         !self.web_url.trim().is_empty()
+    }
+
+    /// Returns `true` when this app is explicitly exempted from auto-sleeping (`SleepPolicy == "Never"`).
+    pub fn is_sleep_exempt(&self) -> bool {
+        self.sleep_policy.eq_ignore_ascii_case("Never")
+    }
+
+    /// Returns whether active audio/media/PiP/WebRTC should defer auto-sleep for this app:
+    /// - `"AfterIdle"` explicitly forces idle sleep even during media (per-app override).
+    /// - `"WhenSilent"` and standard policies obey the global `sleep_never_with_media` toggle.
+    pub fn should_protect_media(&self, global_never_with_media: bool) -> bool {
+        if self.sleep_policy.eq_ignore_ascii_case("AfterIdle") {
+            false
+        } else {
+            global_never_with_media
+        }
+    }
+
+    /// Effective auto-sleep idle delay in minutes (`0` inherits `global_default_minutes`, clamped `1..=180`).
+    pub fn effective_sleep_minutes(&self, global_default_minutes: i32) -> i32 {
+        if self.sleep_after_minutes > 0 {
+            self.sleep_after_minutes.clamp(1, 180)
+        } else {
+            global_default_minutes.clamp(1, 180)
+        }
     }
 
     pub fn resolved_executable_path(&self) -> String {
@@ -154,6 +179,18 @@ pub struct HubConfig {
     pub auto_mute_other_audio: bool,
     #[serde(default = "default_true")]
     pub cap_background_cpu: bool,
+    /// Global Auto-Sleep master toggle (suspends inactive background tabs to 0% CPU after idle).
+    #[serde(default = "default_true")]
+    pub sleep_enabled: bool,
+    /// Never auto-sleep tabs while audio, video, Picture-in-Picture, or live WebRTC calls are active.
+    #[serde(default = "default_true")]
+    pub sleep_never_with_media: bool,
+    /// Also allow auto-sleeping the active tab when RustHub is minimized or hidden in the System Tray.
+    #[serde(default = "default_true")]
+    pub sleep_when_hub_hidden: bool,
+    /// Global default idle minutes before auto-sleeping non-exempt apps whose per-app delay is `0` (Default).
+    #[serde(default = "default_global_sleep_minutes")]
+    pub sleep_default_minutes: i32,
     #[serde(default)]
     pub share_child_webview2_data: bool,
     #[serde(default = "default_true")]
@@ -232,6 +269,9 @@ pub struct HubConfig {
 fn default_true() -> bool {
     true
 }
+fn default_global_sleep_minutes() -> i32 {
+    3
+}
 fn default_yt_codec() -> String {
     "Auto".to_string()
 }
@@ -255,6 +295,10 @@ impl Default for HubConfig {
             close_children_on_quit: true,
             auto_mute_other_audio: false,
             cap_background_cpu: true,
+            sleep_enabled: true,
+            sleep_never_with_media: true,
+            sleep_when_hub_hidden: true,
+            sleep_default_minutes: default_global_sleep_minutes(),
             share_child_webview2_data: false,
             web_adblock_enabled: true,
             web_sponsorblock_enabled: true,
@@ -1337,5 +1381,36 @@ mod tests {
         assert!(cfg.remove_custom_adblock_rule("||tracker.example.com^"));
         assert!(cfg.remove_custom_adblock_list("https://filters.example.com/custom.txt"));
         assert_eq!(cfg.total_custom_adblock_count("example.com"), 1);
+    }
+
+    #[test]
+    fn global_and_per_app_sleep_policy_and_defaults() {
+        // Legacy JSON missing the 4 new Sleep fields must cleanly inherit safe defaults!
+        let legacy: HubConfig = serde_json::from_str(r#"{"CloseToTray":true}"#).unwrap();
+        assert!(legacy.sleep_enabled);
+        assert!(legacy.sleep_never_with_media);
+        assert!(legacy.sleep_when_hub_hidden);
+        assert_eq!(legacy.sleep_default_minutes, 3);
+
+        let mut app = super::HubAppEntry {
+            name: "Demo".into(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 0,
+            ..Default::default()
+        };
+        assert!(!app.is_sleep_exempt());
+        assert!(app.should_protect_media(true));
+        assert!(!app.should_protect_media(false)); // Turning off global toggle must take effect on WhenSilent apps!
+        assert_eq!(app.effective_sleep_minutes(legacy.sleep_default_minutes), 3);
+        assert_eq!(app.effective_sleep_minutes(10), 10);
+        assert_eq!(app.effective_sleep_minutes(0), 1); // clamped lower bound
+        assert_eq!(app.effective_sleep_minutes(999), 180); // clamped upper bound
+
+        app.sleep_after_minutes = 7;
+        assert_eq!(app.effective_sleep_minutes(15), 7);
+        app.sleep_policy = "AfterIdle".into();
+        assert!(!app.should_protect_media(true)); // Per-app AfterIdle forces sleep even when global toggle is ON
+        app.sleep_policy = "Never".into();
+        assert!(app.is_sleep_exempt());
     }
 }

@@ -158,6 +158,12 @@ const FAST_TARGETED_AD_PATTERNS: &[&str] = &[
     "*://mon*.tiktokv.com/monitor_browser/*",
     "*://mcs-*.tiktokv.com/v1/list*",
     "*://log*.tiktokv.com/service/2/app_log/*",
+    "*://adeventtracker.spotify.com/*",
+    "*://log2.spotify.com/*",
+    "*://spclient.wg.spotify.com/ads/*",
+    "*://spclient.wg.spotify.com/ad-logic/*",
+    "*://spclient.wg.spotify.com/gabo-receiver-service/*",
+    "*://*.spotify.com/api/v1/ads/*",
     "*://connect.facebook.net/*/fbevents.js*",
 ];
 
@@ -174,6 +180,7 @@ const FULL_ABP_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
 fn is_fast_targeted_host(host: &str) -> bool {
     adblock::host_matches_domain(host, "youtube.com")
         || adblock::host_matches_domain(host, "youtu.be")
+        || adblock::host_matches_domain(host, "spotify.com")
         || adblock::host_matches_domain(host, "facebook.com")
         || adblock::host_matches_domain(host, "messenger.com")
         || adblock::host_matches_domain(host, "instagram.com")
@@ -602,8 +609,8 @@ impl WebTabSlot {
         }
     }
 
-    pub fn try_suspend_rc(slot: &Rc<RefCell<WebTabSlot>>, force_manual: bool) {
-        let (wv, susp_flag, pend_flag, gen_arc, vis_flag, fail_at, hub, sid, was_playing) = {
+    pub fn try_suspend_rc(slot: &Rc<RefCell<WebTabSlot>>, force_manual: bool, protect_media: bool) {
+        let (wv, susp_flag, pend_flag, gen_arc, vis_flag, fail_at, hub, sid, was_playing, is_tab_muted) = {
             let mut b = slot.borrow_mut();
             if b.closed
                 || b.is_suspended.load(Ordering::Relaxed)
@@ -631,6 +638,7 @@ impl WebTabSlot {
                 b.hub_hwnd,
                 b.slot_id,
                 b.is_playing_audio,
+                b.is_muted,
             )
         };
         // 1. Hide controller FIRST (so document.hidden becomes true before flushing media & calling TrySuspend)
@@ -642,7 +650,9 @@ impl WebTabSlot {
         pend_flag.store(true, Ordering::SeqCst);
 
         // 2. Await ExecuteScript completion BEFORE invoking TrySuspend():
-        // - Auto-sleep (`force_manual == false`): abort cleanly with code 2 if Picture-in-Picture is active (never freeze muted PiP!).
+        // - Auto-sleep (`force_manual == false`): abort cleanly with code 2 if Picture-in-Picture is active,
+        //   OR when `protect_media` is enabled and a live WebRTC call (`srcObject`) or unmuted audio/video
+        //   (when the tab itself is not browser-muted via `SetIsMuted(true)`) is playing!
         // - Manual sleep (`force_manual == true`): exits PiP & pauses active media cleanly.
         // - If active media/PiP was just paused/exited, give Chromium's AudioStreamMonitor a short async settle window
         //   via WM_WEBVIEW_TAB_SUSPEND_RETRY instead of immediately hitting a false 60s backoff!
@@ -661,7 +671,7 @@ impl WebTabSlot {
                 return Ok(());
             }
             let trimmed = json.trim();
-            if !force_manual && trimmed == "\"pip\"" {
+            if !force_manual && (trimmed == "\"pip\"" || (protect_media && trimmed == "\"media\"")) {
                 pend_outer.store(false, Ordering::SeqCst);
                 unsafe {
                     let _ = PostMessageW(
@@ -695,6 +705,10 @@ impl WebTabSlot {
 
         let flush = to_wide(if force_manual {
             "(function(){try{if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(true);}catch(e){}return 'ok';})()"
+        } else if protect_media && !is_tab_muted {
+            "(function(){try{if(document.pictureInPictureElement)return 'pip';var ms=document.querySelectorAll('video,audio');for(var i=0;i<ms.length;i++){var m=ms[i];if(!m.paused&&!m.ended&&(m.srcObject||(!m.muted&&m.volume>0)))return 'media';}if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(false);}catch(e){}return 'ok';})()"
+        } else if protect_media {
+            "(function(){try{if(document.pictureInPictureElement)return 'pip';var ms=document.querySelectorAll('video,audio');for(var i=0;i<ms.length;i++){var m=ms[i];if(!m.paused&&!m.ended&&m.srcObject)return 'media';}if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(false);}catch(e){}return 'ok';})()"
         } else {
             "(function(){try{if(document.pictureInPictureElement)return 'pip';if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(false);}catch(e){}return 'ok';})()"
         });
@@ -3482,6 +3496,9 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
   var host = (location.hostname || '').toLowerCase();
   var path = location.pathname || '';
   var isYT = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  var isYTM = host === 'music.youtube.com';
+  var isSpotify = host === 'open.spotify.com' || host.endsWith('.spotify.com');
+  var isMusicWeb = isYTM || isSpotify;
   var isIG = host === 'instagram.com' || host.endsWith('.instagram.com');
   var isThreads = host === 'threads.net' || host.endsWith('.threads.net')
                || host === 'threads.com' || host.endsWith('.threads.com');
@@ -3494,8 +3511,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
   var isTop = (window === window.top);
   var isYtEmbed = isYT && path.indexOf('/embed/') === 0;
 
-  // Drop Instagram / Threads / TikTok pure telemetry beacons BEFORE network serialization (0 quality or feature impact!)
-  if ((isIG || isThreads || isTikTok) && navigator && typeof navigator.sendBeacon === 'function') {{
+  // Drop Instagram / Threads / TikTok / YouTube Music / Spotify pure telemetry beacons BEFORE network serialization (0 quality or feature impact!)
+  if ((isIG || isThreads || isTikTok || isMusicWeb) && navigator && typeof navigator.sendBeacon === 'function') {{
     try {{
       var origBeacon = navigator.sendBeacon.bind(navigator);
       navigator.sendBeacon = function(url, data) {{
@@ -3507,7 +3524,13 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
               || u.indexOf('/api/v1/loom/') !== -1
               || u.indexOf('/monitor_browser/') !== -1
               || u.indexOf('/service/2/app_log/') !== -1
-              || (u.indexOf('tiktokv.com/v1/list') !== -1)) {{
+              || u.indexOf('tiktokv.com/v1/list') !== -1
+              || u.indexOf('adeventtracker.spotify.com') !== -1
+              || u.indexOf('log2.spotify.com') !== -1
+              || u.indexOf('/gabo-receiver-service/') !== -1
+              || u.indexOf('/ad-logic/') !== -1
+              || u.indexOf('/api/stats/ads') !== -1
+              || u.indexOf('/ptracking') !== -1) {{
             return true;
           }}
         }}
@@ -3676,6 +3699,27 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       // Keep .ytp-ad-module visible so .ytp-skip-ad-button remains clickable if an SSAI ad ever slips through!
       rules.push('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-action-companion-ad-renderer, ytd-companion-slot-renderer, ytd-merch-shelf-renderer, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytp-ad-image-overlay {{ display: none !important; }}');
     }}
+    if (isYTM && opt.adblock) {{
+      rules.push('ytmusic-mealbar-promo-renderer, ytmusic-upsell-dialog-renderer, .ytmusic-nav-bar-upsell {{ display: none !important; }}');
+    }}
+    if (isSpotify && opt.adblock) {{
+      rules.push('[data-testid="billboard-ad"], [data-testid="leaderboard-ad"], [data-testid="ad-slot"], [data-testid="hpto-parent"], [class*="AdSlot"] {{ display: none !important; }}');
+    }}
+    if (isMusicWeb && opt.optMedia) {{
+      if (isYTM) {{
+        rules.push('ytmusic-responsive-list-item-renderer, ytmusic-two-row-item-renderer {{ contain: layout style; }}');
+        rules.push('ytmusic-player-page .background-gradient, .ytmusic-player-page .background-gradient {{ display: none !important; }}');
+      }}
+      if (isSpotify) {{
+        rules.push('[data-testid="tracklist-row"] {{ contain: layout style; }}');
+        rules.push('html {{ scrollbar-width: thin; }}');
+      }}
+      // Freeze CSS visualizers, glow pulses & skeleton animations to 0% GPU when tab is hidden while keeping audio 100% uninterrupted!
+      rules.push('html.__rh_music_hidden *, html.__rh_music_hidden *::before, html.__rh_music_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      if (document.documentElement) document.documentElement.classList.toggle('__rh_music_hidden', Boolean(document.hidden));
+    }} else if (isMusicWeb && document.documentElement) {{
+      document.documentElement.classList.remove('__rh_music_hidden');
+    }}
     if (isSocial && opt.adblock) {{
       rules.push('.__rh_meta_ad_hidden {{ display: none !important; }}');
     }}
@@ -3709,6 +3753,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     if (window.__rhRestoreAdMute && !opt.adblock) window.__rhRestoreAdMute();
     if (window.__rhSbRefresh) window.__rhSbRefresh();
     if (window.__rhMetaRefresh) window.__rhMetaRefresh();
+    if (window.__rhMusicRefresh) window.__rhMusicRefresh();
     if (window.__rhAutoHdRefresh) window.__rhAutoHdRefresh();
   }};
 
@@ -4405,7 +4450,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         }}, 61000);
       }}
       function applyYtAdaptiveQuality(allowStepDownOnly) {{
-        if (!isYT || !window.__RH_OPT || !window.__RH_OPT.autoHd) return;
+        // Keep YouTube Music ultra-lightweight in song/audio mode instead of forcing 4K video tracks!
+        if (!isYT || isYTM || !window.__RH_OPT || !window.__RH_OPT.autoHd) return;
         var p = document.getElementById('movie_player');
         if (!p || typeof p.getAvailableQualityLevels !== 'function' || typeof p.setPlaybackQualityRange !== 'function') return;
         var vid = '';
@@ -4593,6 +4639,89 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
           }}, 4000);
         }}
       }});
+    }}
+
+    // Low-resource optimizer for YouTube Music & Spotify WebView2:
+    // - Async image decode + lazy off-screen album art loading (cuts main-thread decode & RAM spikes on giant playlists)
+    // - Pauses hidden muted looping Spotify Canvas <video> decoders (0% GPU) while keeping music audio 100% uninterrupted!
+    if (isTop && isMusicWeb) {{
+      function optimizeMusicImg(img) {{
+        if (!img || img.tagName !== 'IMG') return;
+        if (img.decoding !== 'async') {{
+          try {{ img.decoding = 'async'; }} catch(e) {{}}
+        }}
+        if (!img.complete && !img.getAttribute('loading')) {{
+          if (!img.closest || !img.closest('header, nav, [data-testid="now-playing-widget"], ytmusic-player-bar')) {{
+            try {{ img.loading = 'lazy'; }} catch(e) {{}}
+          }}
+        }}
+      }}
+      function scanMusicNode(root) {{
+        if (!root || !root.querySelectorAll || !window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+        if (root.tagName === 'IMG') optimizeMusicImg(root);
+        var imgs = root.querySelectorAll('img');
+        for (var i = 0; i < imgs.length; i++) optimizeMusicImg(imgs[i]);
+      }}
+      function scanMusic() {{
+        if (document.hidden || !window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+        scanMusicNode(document);
+      }}
+      window.__rhMusicRefresh = scanMusic;
+      scanMusic();
+      var musicCanvasTimer = 0;
+      document.addEventListener('visibilitychange', function() {{
+        if (musicCanvasTimer) {{ clearTimeout(musicCanvasTimer); musicCanvasTimer = 0; }}
+        var optOn = Boolean(window.__RH_OPT && window.__RH_OPT.optMedia);
+        if (document.documentElement) {{
+          document.documentElement.classList.toggle('__rh_music_hidden', Boolean(document.hidden && optOn));
+        }}
+        if (document.hidden && optOn) {{
+          // Pause hidden muted looping Canvas <video> elements only — NEVER touch <audio> or unmuted video playback!
+          musicCanvasTimer = setTimeout(function() {{
+            musicCanvasTimer = 0;
+            if (!document.hidden || !window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+            var pipEl = document.pictureInPictureElement || null;
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {{
+              var v = vids[i];
+              if (!v || v.paused || v.srcObject || (pipEl && v === pipEl)) continue;
+              if (v.muted || v.volume === 0) {{
+                try {{ v.pause(); }} catch(e) {{}}
+              }}
+            }}
+          }}, 2500);
+        }} else if (!document.hidden && optOn) {{
+          scanMusic();
+        }}
+      }});
+      var musicTimer = 0;
+      var musicRoots = new Set();
+      var musicObs = new MutationObserver(function(mutations) {{
+        if (document.hidden || !window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+        for (var m = 0; m < mutations.length; m++) {{
+          var nodes = mutations[m].addedNodes;
+          for (var k = 0; k < nodes.length; k++) {{
+            if (nodes[k] && nodes[k].nodeType === 1) musicRoots.add(nodes[k]);
+          }}
+        }}
+        if (!musicRoots.size || musicTimer) return;
+        musicTimer = setTimeout(function() {{
+          musicTimer = 0;
+          if (document.hidden || !window.__RH_OPT || !window.__RH_OPT.optMedia) {{ musicRoots.clear(); return; }}
+          if (musicRoots.size > 24) {{
+            musicRoots.clear();
+            scanMusicNode(document);
+          }} else {{
+            var arr = Array.from(musicRoots);
+            musicRoots.clear();
+            for (var r = 0; r < arr.length; r++) {{
+              if (arr[r].isConnected) scanMusicNode(arr[r]);
+            }}
+          }}
+        }}, 650);
+      }});
+      var musicEl = document.body || document.documentElement;
+      if (musicEl) musicObs.observe(musicEl, {{ subtree: true, childList: true }});
     }}
   }});
 }})();"#,
