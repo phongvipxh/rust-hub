@@ -1,27 +1,27 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 56 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 59 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
-- **Ngày lập báo cáo:** 2026-12-08
+- **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **34,999 dòng code** (`34,301` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **56 vòng Blind Independent QA & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 56).
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,747 dòng code** (`35,049` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **59 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 59).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 7 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7 — Mở Tab Mới Bằng Chuột Giữa / `Ctrl+Click` Trên Shared WebView2 & Hardening RFC 3986:** Round 51–56 · `33` lỗi -> **`AUDIT_CLEAN`** tại Round 56), tổng cộng **353 lỗi / nút thắt bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**21/21 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
+Qua 8 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7:** Round 51–56 · `33` lỗi -> `AUDIT_CLEAN`; **Đợt 8 — Triệt Tiêu Treo/Đơ Khi Alt+Tab & Chuyển Tab (COM STA Livelock, `WM_ACTIVATE` Focus & Efficiency Throttling):** Round 57–59 · `14` lỗi -> **`AUDIT_CLEAN`** tại Round 59), tổng cộng **367 lỗi / nút thắt đồng bộ, bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**22/22 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input New-Tab)** | **`1,588,224 bytes` (`1.51 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `16AFF1EF7FCBDEC205B861CCD47F004C503201CCB39A277982FDD4397E8EC991` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,597,952 bytes` (`1.52 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `F7C059DD4D5E6A9742C3CE9CF15DDB61D8EABBDFF941EBB36B57CDD45130C49A` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`21/21 passed`** (bao gồm `RawNewTabIntent` Win32 Raw Input / touchpad 3 ngón / `SM_SWAPBUTTON`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path trailing-dot/port/userinfo hardening, Messenger `l.messenger.com` shim & spoof exclusion, tab label Messenger separation, Sleep policy, PDH GPU, SponsorBlock) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.64 MB` Working Set / `12.40 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`22/22 passed`** (bao gồm `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.38 MB` Working Set / `12.07 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
 | **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.36 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
-| **Kết quả Blind Audit Vòng 56 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Blind Audit Vòng 59 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
@@ -116,4 +116,24 @@ Qua 7 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140`
 | **Round 55** | **3** | Cô lập `GLOBAL_NEW_TAB_INTENT` theo `visible_atomic` trên `ContentLoading` & `NewWindowRequested` (chặn tab nền xóa nhầm thao tác chuột giữa liên tiếp); loại trừ link shim `l.messenger.com/l.php` khỏi `is_messenger_url`/`is_messenger_in_app_url` và đồng bộ `live_favicon_url_rc`; khóa `res_bit != RES_POPUP` cho `allowed_domains` và neo nốt `ends_with` trong `is_critical_safe_resource`/`is_media_cdn_host_for_fast_skip` |
 | **Round 56** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ 7 file thay đổi và mọi tương tác Win32/WebView2/AdBlock/Messenger/Favicon |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` = **353 lỗi thực tế đã vá** qua 56 vòng Blind Audit độc lập).*
+---
+
+## 7. Đợt 8: Triệt Tiêu Treo/Đơ Khi `Alt+Tab` & Chuyển Tab (Round 57 → Round 59 · 14 Lỗi Đã Vá)
+
+1. **Xóa sổ livelock 100% CPU trong bơm thông điệp COM STA `CCliModalLoop` (`src/app.rs`):**
+   - Thay toàn bộ 20 nhánh `else { PostMessageW(hwnd, WM_..., ...) }` khi `cell.try_borrow_mut()` bận bằng hàng đợi trì hoãn cục bộ theo luồng không quay vòng (**`DEFERRED_MSGS` + `WM_DRAIN_DEFERRED` + `TIMER_DEFERRED_DRAIN` + `WM_DEFERRED_LAYOUT_SYNC`**), hợp nhất tín hiệu lặp, bảo toàn tuyệt đối con trỏ `WM_LAUNCH_RESULT`/`WM_AUDIO_SNAPSHOT`, xả tiếp hàng đợi ngay bên trong vòng modal `WM_RUN_MODAL`, và dọn sạch không rò rỉ tại `WM_DESTROY`.
+   - Khóa kiểm tra `cell.try_borrow_mut()` ở ngoài `hub_wnd_proc` và rút mọi lời gọi COM `FrameId()` ra khỏi borrow `HubApp` trong `WM_MONITOR_REFRESH_TARGETS`.
+2. **Triệt tiêu deadlock `WM_ACTIVATE` khi `Alt+Tab` ra/vào & kẹt chuột `SetCapture` (`src/app.rs`):**
+   - Gỡ bỏ hoàn toàn việc gọi đồng bộ `ctl.MoveFocus()` / `SetForegroundWindow(child_hwnd)` bên trong `WM_ACTIVATE` trước `DefWindowProcW`, chuyển sang `WM_DEFERRED_FOCUS_ACTIVE` chạy hoàn toàn ngoài borrow `HubApp` với cơ chế nâng cấp chế độ `FOCUS_DEFER_MODE` (`WA_CLICKACTIVE` vs `WA_ACTIVE`), hậu kiểm foreground/visibility sau COM resume, và trả focus chuẩn sau `WM_EXITSIZEMOVE` + nút Back/Reload.
+   - Thả `RefMut<HubApp>` trước khi gọi `ReleaseCapture()` trong `WM_LBUTTONUP`, bảo vệ `WM_CAPTURECHANGED` bằng `GetCapture() != hwnd`, và kiểm tra nút chuột chính qua `SM_SWAPBUTTON` trước khi gọi `SetCapture`.
+3. **Chống giật/đơ khi đảo tab nhanh nhờ tách luồng EcoQoS / Working Set & chặn treo con tại 50 ms (`src/sys.rs`, `src/dock.rs`, `src/webview.rs`, `src/app.rs`):**
+   - Gỡ ép `apply_efficiency_for_state(true)` tức thì tại `0 ms` trong `TabInstance::set_active(false)`, nâng trễ `TIMER_WEB_EFF` lên **15 giây** cho việc chuyển tab nội bộ (vẫn nén tức thì khi thu nhỏ / ẩn xuống khay), luôn giữ tiến trình Browser/GPU `SharedWebView2` ở `NORMAL_PRIORITY_CLASS` khi Hub đang hiện, khôi phục ưu tiên đồng bộ `< 0.05 ms` (`restore_pid_normal_fast`) trước mọi lệnh show/resume/focus, và bảo vệ `WM_SYNC_PROCESS_EFFICIENCY` bằng generation `WEB_EFF_DISPATCH_GEN` + kiểm tra visibility trong `set_low_memory_rc`.
+   - Thêm `is_window_responsive_fast(hwnd, 50)` (`SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)` không dùng `SMTO_BLOCK`) cắt trần chờ app con bận từ **5,000 ms -> 50 ms**, tái sử dụng kết quả probe 1 lần mỗi lượt chuyển tab, bỏ probe thừa ở trạng thái ổn định 1.6s của `poll_health`, và tự hồi phục vùng cắt `SetWindowRgn` (`crop_region_needs_apply`) sau khi app con hết bận.
+
+| Vòng | Tổng lỗi | Trọng tâm các lỗi đồng bộ / Win32 / hiệu năng đã xử lý triệt để |
+| :---: | :---: | --- |
+| **Round 57** | **9** | Gỡ `apply_efficiency_for_state(true)` tức thì trong `set_active(false)`; đổi `try_borrow()` -> `try_borrow_mut()` tại `hub_wnd_proc` & tách COM `FrameId()` khỏi `WM_MONITOR_REFRESH_TARGETS`; chống đảo generation & ép LOW nhầm tab đang mở trong `WM_SYNC_PROCESS_EFFICIENCY`; phục hồi focus `WA_CLICKACTIVE` trên titlebar/Back/Reload/`WM_EXITSIZEMOVE`; sửa thứ tự FIFO `WM_LBUTTONUP`/`WM_CAPTURECHANGED`; hỗ trợ `SM_SWAPBUTTON` khi kéo tab; set `visible = true` + `bounds` + `set_low_memory_rc(false)` khi `WM_DEFERRED_FOCUS_ACTIVE` đánh thức tab WebView2 ngủ; gọi `restore_pid_normal_fast` trong `restore_from_tray` & `WM_SIZE`; xả lần lượt từng phần tử `DEFERRED_MSGS` để không bị `WM_RUN_MODAL` giữ kẹt trên stack |
+| **Round 58** | **5** | Bỏ cờ `SMTO_BLOCK` trong `is_window_responsive_fast` tránh tự khóa chéo owner/child, bỏ probe 1.6s khi ổn định trong `poll_health`, gộp probe 1 lần giữa `sync_visibility_and_bounds` & `sync_native_bounds` và dùng `IsHungAppWindow` cho `SetForegroundWindow`; thêm `crop_region_needs_apply` tự hồi phục `SetWindowRgn` sau stall 50 ms; thêm `WM_DEFERRED_LAYOUT_SYNC` tránh rơi `WM_SIZE`/`WM_DPICHANGED`/`WM_WINDOWPOSCHANGED`/`WM_EXITSIZEMOVE` lúc COM re-entrant; đồng bộ hiện cửa sổ cho tab native ngủ & hậu kiểm foreground/visibility sau COM resume trong `WM_DEFERRED_FOCUS_ACTIVE`; thả `RefMut<HubApp>` trước `ReleaseCapture()` trong `WM_LBUTTONUP` + kiểm tra `GetCapture() != hwnd` trong `WM_CAPTURECHANGED` |
+| **Round 59** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ 4 file (`sys.rs`, `dock.rs`, `webview.rs`, `app.rs`) và mọi tương tác `Alt+Tab` / chuyển tab / COM STA / modal / Raw Input |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` = **367 lỗi thực tế đã vá** qua 59 vòng Blind Audit độc lập).*

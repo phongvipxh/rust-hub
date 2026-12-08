@@ -229,12 +229,18 @@ impl RawNewTabIntent {
     }
 }
 
+static RAW_MOUSE_TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Enables/disables OS Raw Mouse Input strictly while a WebView2 tab is active & RustHub is foreground.
 /// Uses `RIDEV_INPUTSINK` only while foreground because a focused child WebView2 (`msedgewebview2.exe`)
 /// owns the cross-process foreground input thread, and calls `RIDEV_REMOVE` immediately on blur/switch/modal!
 pub fn set_raw_mouse_tracking(hub_hwnd: HWND, enable: bool) {
     if !enable {
         global_new_tab_intent().clear();
+    }
+    let prev = RAW_MOUSE_TRACKING_ACTIVE.swap(enable, Ordering::SeqCst);
+    if prev == enable {
+        return;
     }
     let dev = [RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -256,8 +262,14 @@ pub fn clear_new_tab_intent() {
     global_new_tab_intent().clear();
 }
 
-/// Fast zero-allocation `WM_INPUT` mouse button handler (returns immediately on pure mouse moves!).
+/// Fast zero-allocation `WM_INPUT` mouse button handler (exits before `GetRawInputData` when not foreground,
+/// and returns immediately on pure mouse moves!).
 pub fn handle_raw_mouse_input(hub_hwnd: HWND, lparam: LPARAM) {
+    // Fast-exit BEFORE issuing GetRawInputData if Hub is no longer foreground (e.g. racing Alt-Tab before RIDEV_REMOVE)
+    if unsafe { GetForegroundWindow() } != hub_hwnd {
+        global_new_tab_intent().clear();
+        return;
+    }
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     let header_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
@@ -275,11 +287,6 @@ pub fn handle_raw_mouse_input(hub_hwnd: HWND, lparam: LPARAM) {
     }
     let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
     if flags == 0 {
-        return;
-    }
-    // Strictly ignore stray packets if Hub is no longer foreground (e.g. racing Alt-Tab before RIDEV_REMOVE)
-    if unsafe { GetForegroundWindow() } != hub_hwnd {
-        global_new_tab_intent().clear();
         return;
     }
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -1042,6 +1049,10 @@ impl WebTabSlot {
             if b.closed || b.last_low_memory == Some(low) {
                 return;
             }
+            // Never force an active, visible tab into LOW memory pressure (guards against stale re-entrancy loops!)
+            if low && (b.visible || b.visible_atomic.load(Ordering::Relaxed)) {
+                return;
+            }
             let Some(wv) = b.webview.clone() else {
                 return;
             };
@@ -1687,14 +1698,17 @@ impl SharedWebEngine {
     }
 
     /// True per-renderer Windows 11 EcoQoS + Working Set Trimming via `ICoreWebView2Environment13::GetProcessExtendedInfos`:
-    /// - When ALL web tabs are hidden/tray/minimized & silent: trims the entire `SharedWebView2` process tree (~450 MB -> ~40-90 MB WS).
-    /// - When a web tab IS active (e.g. YouTube) and others sit in background (e.g. Facebook/Instagram): keeps Browser/GPU/active renderer
-    ///   at 100% NORMAL priority while immediately trimming & EcoQoS-throttling ONLY the inactive background renderer PIDs!
+    /// - Keeps SharedWebView2 Browser/GPU/Utility broker processes at `NORMAL_PRIORITY_CLASS` whenever Hub is visible
+    ///   (so switching from Stream Tube/Home back to Messenger/Facebook NEVER stalls on throttled COM IPC!).
+    /// - When Hub is minimized/hidden to tray & silent: gently trims Browser/GPU (preserving NORMAL priority) and
+    ///   aggressively EcoQoS-trims all renderers (~450 MB -> ~40-90 MB WS).
+    /// - When Hub is visible: trims & EcoQoS-throttles ONLY inactive background renderer PIDs after idle debounce!
     pub fn sync_process_efficiency(
         &self,
         live_frame_ids: Vec<u32>,
         any_web_visible: bool,
         any_web_audio: bool,
+        hub_visible: bool,
         trim_bg_now: bool,
     ) {
         let my_gen = self.web_eff_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -1708,7 +1722,7 @@ impl SharedWebEngine {
         let gen_arc = self.web_eff_gen.clone();
         let lock_arc = self.web_eff_lock.clone();
         let all_hidden_silent = !any_web_visible && !any_web_audio;
-        if all_hidden_silent && !trim_bg_now {
+        if all_hidden_silent && !hub_visible && !trim_bg_now {
             return;
         }
 
@@ -1721,6 +1735,7 @@ impl SharedWebEngine {
                     return Ok(());
                 };
                 let mut normal_pids: Vec<u32> = Vec::new();
+                let mut bg_gentle_pids: Vec<u32> = Vec::new();
                 let mut bg_eco_pids: Vec<u32> = Vec::new();
                 unsafe {
                     let mut count = 0u32;
@@ -1742,16 +1757,22 @@ impl SharedWebEngine {
                         let _ = pinfo.Kind(&mut kind);
                         let pid = pid_i as u32;
 
-                        if all_hidden_silent {
-                            if trim_bg_now {
-                                bg_eco_pids.push(pid);
+                        if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                            // Keep Browser, GPU, Utility, Audio broker processes responsive whenever Hub is visible
+                            // or any web tab is active/audible; when Hub is hidden/minimized & silent, apply gentle
+                            // Working Set trim WITHOUT lowering to BELOW_NORMAL so restore never stalls COM IPC!
+                            if hub_visible || !all_hidden_silent {
+                                normal_pids.push(pid);
+                            } else if trim_bg_now {
+                                bg_gentle_pids.push(pid);
                             }
                             continue;
                         }
 
-                        if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
-                            // Browser, GPU, Utility, Audio processes stay NORMAL while any Web tab is visible or playing audio!
-                            normal_pids.push(pid);
+                        if all_hidden_silent {
+                            if trim_bg_now {
+                                bg_eco_pids.push(pid);
+                            }
                             continue;
                         }
 
@@ -1797,19 +1818,30 @@ impl SharedWebEngine {
                         }
                     }
                 }
-                if normal_pids.is_empty() && bg_eco_pids.is_empty() {
+                if normal_pids.is_empty() && bg_gentle_pids.is_empty() && bg_eco_pids.is_empty() {
                     return Ok(());
                 }
                 let g_bg = gen_arc.clone();
                 let l_bg = lock_arc.clone();
                 std::thread::spawn(move || {
-                    crate::sys::apply_pids_efficiency(
-                        &normal_pids,
-                        &bg_eco_pids,
-                        false,
-                        Some((&g_bg, my_gen)),
-                        Some(&l_bg),
-                    );
+                    if !normal_pids.is_empty() || !bg_eco_pids.is_empty() {
+                        crate::sys::apply_pids_efficiency(
+                            &normal_pids,
+                            &bg_eco_pids,
+                            false,
+                            Some((&g_bg, my_gen)),
+                            Some(&l_bg),
+                        );
+                    }
+                    if !bg_gentle_pids.is_empty() {
+                        crate::sys::apply_pids_efficiency(
+                            &[],
+                            &bg_gentle_pids,
+                            true,
+                            Some((&g_bg, my_gen)),
+                            Some(&l_bg),
+                        );
+                    }
                 });
                 Ok(())
             }));

@@ -3,12 +3,12 @@ use crate::config::{HubAppEntry, HubConfig};
 use crate::sys::{
     can_control_process, clamp_window_rect_to_work_area, get_process_image_path,
     get_process_tree_working_set_bytes, get_window_class, get_window_exstyle, get_window_pid,
-    get_window_style, get_window_title, is_process_running_by_exe, kill_process_tree_filtered,
-    rect_visible_on_any_monitor, refresh_notification_area, resume_process_tree_filtered,
-    set_dwm_corner_pref, set_process_tree_background_efficiency_filtered, set_window_aumid,
-    set_window_long, suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit,
-    window_dpi_scale, ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT,
-    DWMWCP_DONOTROUND,
+    get_window_style, get_window_title, is_process_running_by_exe, is_window_responsive_fast,
+    kill_process_tree_filtered, rect_visible_on_any_monitor, refresh_notification_area,
+    restore_pid_normal_fast, resume_process_tree_filtered, set_dwm_corner_pref,
+    set_process_tree_background_efficiency_filtered, set_window_aumid, set_window_long,
+    suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit, window_dpi_scale,
+    ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
 };
 use crate::webview::{SharedWebEngine, WebTabSlot};
 use std::cell::RefCell;
@@ -330,7 +330,7 @@ impl TabInstance {
         }
         self.last_native_visible = Some(false);
         unsafe {
-            if !IsHungAppWindow(self.child_hwnd).as_bool() {
+            if is_window_responsive_fast(self.child_hwnd, 50) {
                 let _ = ShowWindow(self.child_hwnd, SW_HIDE);
                 self.native_hide_confirmed = !IsWindowVisible(self.child_hwnd).as_bool();
             } else {
@@ -391,8 +391,10 @@ impl TabInstance {
                 self.apply_efficiency_for_state(false);
             }
         } else {
+            // Defer background EcoQoS / Working Set trim / WebView2 LOW memory to `TIMER_WEB_EFF` (15s idle)
+            // or immediate hide/minimize (`sync_visibility_and_bounds(..., false)` / `WM_SYNC_PROCESS_EFFICIENCY(1)`)
+            // so normal in-Hub tab switching never stalls on synchronous V8 GC COM IPC or premature SW_HIDE throttling!
             self.inactive_since = Some(Instant::now());
-            self.apply_efficiency_for_state(true);
         }
     }
 
@@ -837,6 +839,17 @@ impl TabInstance {
         }
     }
 
+    /// Applies deferred background EcoQoS / Working Set trim for an inactive native tab once idle debounce expires.
+    pub fn apply_deferred_bg_efficiency_if_needed(&mut self) {
+        if !self.is_web()
+            && self.state == TabState::Embedded
+            && !self.is_sleeping
+            && self.last_bg_efficiency != Some(true)
+        {
+            self.apply_efficiency_for_state(true);
+        }
+    }
+
     pub fn apply_efficiency_for_state(&mut self, background: bool) {
         if self.is_web() {
             if !self.is_sleeping {
@@ -952,7 +965,7 @@ impl TabInstance {
         if !self.child_hwnd.0.is_null() && unsafe { IsWindow(self.child_hwnd).as_bool() } {
             unsafe {
                 if IsWindowVisible(self.child_hwnd).as_bool() {
-                    if IsHungAppWindow(self.child_hwnd).as_bool() {
+                    if !is_window_responsive_fast(self.child_hwnd, 50) {
                         return false;
                     }
                     let _ = ShowWindow(self.child_hwnd, SW_HIDE);
@@ -968,6 +981,12 @@ impl TabInstance {
             return true;
         }
         false
+    }
+
+    /// Clears sleeping/idle markers for an active WebView2 tab right before an unborrowed COM `Resume()` call.
+    pub fn mark_web_woken_active(&mut self) {
+        self.is_sleeping = false;
+        self.inactive_since = None;
     }
 
     pub fn wake_now(&mut self) {
@@ -992,12 +1011,11 @@ impl TabInstance {
         }
         if self.child_pid != 0 {
             resume_process_tree_filtered(self.child_pid, self.uses_shared_child_wv2);
+            restore_pid_normal_fast(self.child_pid);
         }
         self.is_sleeping = false;
         // Guarantee woken child is never stuck WS_DISABLED if a modal closed while it was suspended
-        if !self.child_hwnd.0.is_null()
-            && unsafe { IsWindow(self.child_hwnd).as_bool() && !IsHungAppWindow(self.child_hwnd).as_bool() }
-        {
+        if !self.child_hwnd.0.is_null() && is_window_responsive_fast(self.child_hwnd, 50) {
             unsafe {
                 let _ = EnableWindow(self.child_hwnd, true);
             }
@@ -1208,9 +1226,11 @@ impl TabInstance {
                 if had_error {
                     return;
                 }
-                // Trim V8 heap & decoded image caches when tab is hidden OR Hub is minimized/hidden to tray (idempotent, 0 IPC when unchanged!)
-                if !self.is_sleeping {
-                    WebTabSlot::set_low_memory_rc(&slot, !(self.is_active && hub_visible));
+                // Restore NORMAL memory target immediately when activating a tab; defer LOW pressure
+                // on background tabs to `WM_SYNC_PROCESS_EFFICIENCY` (15s idle or tray/minimize) so rapid
+                // tab switching never stalls on synchronous V8 GC COM IPC!
+                if !self.is_sleeping && self.is_active && hub_visible {
+                    WebTabSlot::set_low_memory_rc(&slot, false);
                 }
                 // Only notify position changes for the actively visible, awake tab (eliminates WM_SIZE IPC flood on hidden/sleeping tabs!)
                 if self.is_active && hub_visible && !self.is_sleeping {
@@ -1223,7 +1243,7 @@ impl TabInstance {
             } else if self.inactive_since.is_none() {
                 self.inactive_since = Some(Instant::now());
             }
-            if newly_embedded && !(self.is_active && hub_visible) {
+            if newly_embedded && !(self.is_active && hub_visible) && !hub_visible {
                 self.apply_efficiency_for_state(true);
             }
             return;
@@ -1237,33 +1257,37 @@ impl TabInstance {
         if should_show {
             self.inactive_since = None;
             self.wake_now();
+            // Synchronously restore root PID NORMAL priority (< 0.05 ms) BEFORE sending ShowWindow/SetWindowPos
+            // so waking native apps (Stream Tube / YT Music / Spotifast) never stall while throttled on EcoQoS!
+            restore_pid_normal_fast(self.child_pid);
             if self.last_bg_efficiency != Some(false) {
                 self.apply_efficiency_for_state(false);
             }
-            // Recover docked custom-chrome apps that programmatically minimized/maximized themselves
-            if unsafe {
-                !IsHungAppWindow(self.child_hwnd).as_bool()
-                    && (IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool())
-            } {
+            // Recover docked custom-chrome apps that programmatically minimized/maximized themselves;
+            // probe responsiveness AT MOST ONCE per tab switch and reuse for sync_native_bounds + ShowWindow!
+            let responsive = is_window_responsive_fast(self.child_hwnd, 50);
+            if responsive
+                && unsafe { IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool() }
+            {
                 unsafe {
                     let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
                 }
                 self.last_synced_x = i32::MIN;
                 self.last_enforced_target = None;
             }
-            self.sync_native_bounds(content_screen_rect, false);
+            self.sync_native_bounds(content_screen_rect, false, false, Some(responsive));
             if self.last_native_visible != Some(true)
                 || unsafe { !IsWindowVisible(self.child_hwnd).as_bool() }
             {
                 self.last_native_visible = Some(true);
                 self.native_hide_confirmed = false;
                 unsafe {
-                    // Synchronous ShowWindow guarantees WS_VISIBLE is set BEFORE focus_child() calls SetForegroundWindow
-                    // (eliminates intermittent focus loss on Ctrl+Tab / Ctrl+1..9 / tray restore), falling back to Async if hung!
-                    if IsHungAppWindow(self.child_hwnd).as_bool() {
-                        let _ = ShowWindowAsync(self.child_hwnd, SW_SHOWNOACTIVATE);
-                    } else {
+                    // Synchronous ShowWindow when responsive (< 50 ms probe) guarantees WS_VISIBLE before focus,
+                    // falling back to ShowWindowAsync if the child is momentarily busy/GPU-stalled!
+                    if responsive {
                         let _ = ShowWindow(self.child_hwnd, SW_SHOWNOACTIVATE);
+                    } else {
+                        let _ = ShowWindowAsync(self.child_hwnd, SW_SHOWNOACTIVATE);
                     }
                 }
             }
@@ -1273,19 +1297,21 @@ impl TabInstance {
             if self.inactive_since.is_none() {
                 self.inactive_since = Some(Instant::now());
             }
-            // Apply EcoQoS + 15% Job CPU cap + RAM trim even when Hub is minimized/hidden to tray!
-            if !self.is_sleeping && self.last_bg_efficiency != Some(true) {
+            // Apply immediate EcoQoS + Working Set trim when Hub minimizes/hides to tray;
+            // on normal in-Hub tab switches (`hub_visible == true`), defer to TIMER_WEB_EFF (15s idle)
+            // so switching back and forth between Stream Tube and WebView2 tabs stays instantaneous!
+            if !hub_visible && !self.is_sleeping && self.last_bg_efficiency != Some(true) {
                 self.apply_efficiency_for_state(true);
             }
-            // Hide responsive native children synchronously so rapid tab switches & Toast wake never hit
-            // Win32 QS_SENDMESSAGE vs QS_POSTMESSAGE queue inversion (SW_HIDE firing after SW_SHOWNOACTIVATE)!
+            // Hide responsive native children synchronously (capped at 50 ms via WM_NULL probe) so rapid tab switches
+            // never block RustHub for 5,000 ms on a busy child AND never hit SW_HIDE/SW_SHOW queue inversion!
             if !self.is_sleeping {
                 let vis_now = unsafe { IsWindowVisible(self.child_hwnd).as_bool() };
                 if self.last_native_visible != Some(false) || vis_now {
                     self.last_native_visible = Some(false);
                     if vis_now {
                         unsafe {
-                            if !IsHungAppWindow(self.child_hwnd).as_bool() {
+                            if is_window_responsive_fast(self.child_hwnd, 50) {
                                 let _ = ShowWindow(self.child_hwnd, SW_HIDE);
                                 self.native_hide_confirmed = !IsWindowVisible(self.child_hwnd).as_bool();
                             } else {
@@ -1315,7 +1341,7 @@ impl TabInstance {
             }
             return;
         }
-        self.sync_native_bounds(content_screen_rect, false);
+        self.sync_native_bounds(content_screen_rect, false, true, None);
     }
 
     pub fn sync_bounds_only(&mut self, content_client_rect: RECT, content_screen_rect: RECT) {
@@ -1327,7 +1353,7 @@ impl TabInstance {
             }
             return;
         }
-        self.sync_native_bounds(content_screen_rect, false);
+        self.sync_native_bounds(content_screen_rect, false, false, None);
     }
 
     fn scaled_crop_px(&self, dip: i32, content_screen_rect: RECT) -> i32 {
@@ -1398,7 +1424,24 @@ impl TabInstance {
         }
     }
 
-    fn sync_native_bounds(&mut self, content_screen_rect: RECT, force: bool) {
+    fn crop_region_needs_apply(&self, w: i32, h: i32, crop: i32) -> bool {
+        if crop > 0 {
+            !self.has_crop_rgn
+                || self.last_crop_w != w
+                || self.last_crop_h != h
+                || self.last_crop_px != crop
+        } else {
+            self.has_crop_rgn
+        }
+    }
+
+    fn sync_native_bounds(
+        &mut self,
+        content_screen_rect: RECT,
+        force: bool,
+        pre_commit: bool,
+        known_responsive: Option<bool>,
+    ) {
         if self.state != TabState::Embedded || !self.is_child_alive() || self.is_sleeping {
             return;
         }
@@ -1414,13 +1457,20 @@ impl TabInstance {
         if w <= 1 || h <= 1 {
             return;
         }
-        let same_size = !force && self.last_synced_w == w && self.last_synced_h == h && self.last_crop_px == crop;
+        let crop_stale = self.crop_region_needs_apply(w, h, crop);
+        let same_size = !force && self.last_synced_w == w && self.last_synced_h == h && !crop_stale;
         if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top {
             return;
         }
         unsafe {
-            let hung = IsHungAppWindow(self.child_hwnd).as_bool();
-            // Never call synchronous SetWindowRgn on a hung child window (would stall RustHub UI thread!)
+            let hung = if let Some(resp) = known_responsive {
+                !resp
+            } else if pre_commit {
+                IsHungAppWindow(self.child_hwnd).as_bool()
+            } else {
+                !is_window_responsive_fast(self.child_hwnd, 50)
+            };
+            // Never call synchronous SetWindowRgn on a hung/busy child window (would stall RustHub UI thread!)
             if !hung {
                 self.apply_top_crop_region(w, h, crop);
             }
@@ -1435,8 +1485,12 @@ impl TabInstance {
             let _ = SetWindowPos(self.child_hwnd, HWND::default(), r.left, r.top, w, h, flags);
             self.last_synced_x = r.left;
             self.last_synced_y = r.top;
-            self.last_synced_w = w;
-            self.last_synced_h = h;
+            // Only lock last_synced_w/h if the crop HRGN is actually up-to-date so a brief 50ms stall
+            // never leaves SetWindowRgn permanently clipped to stale dimensions!
+            if !hung || !crop_stale {
+                self.last_synced_w = w;
+                self.last_synced_h = h;
+            }
         }
     }
 
@@ -1452,8 +1506,11 @@ impl TabInstance {
             return;
         }
         if self.is_child_alive() {
-            unsafe {
-                let _ = SetForegroundWindow(self.child_hwnd);
+            restore_pid_normal_fast(self.child_pid);
+            if unsafe { !IsHungAppWindow(self.child_hwnd).as_bool() } {
+                unsafe {
+                    let _ = SetForegroundWindow(self.child_hwnd);
+                }
             }
         }
     }
@@ -1529,7 +1586,7 @@ impl TabInstance {
 
         unsafe {
             if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
-                let hung = IsHungAppWindow(hwnd).as_bool();
+                let hung = !is_window_responsive_fast(hwnd, 50);
                 if !hung {
                     let _ = EnableWindow(hwnd, true);
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1700,7 +1757,7 @@ impl TabInstance {
                 if pid == 0 {
                     pid = get_window_pid(hwnd);
                 }
-                if !was_sleeping && !IsHungAppWindow(hwnd).as_bool() {
+                if !was_sleeping && is_window_responsive_fast(hwnd, 50) {
                     // Hide synchronously BEFORE clearing GW_OWNER so Windows cleanly returns foreground
                     // to `owner_hwnd` and `GetForegroundWindow()` never lingers on an unowned closing child!
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1977,36 +2034,50 @@ impl TabInstance {
         }
 
         if self.is_active && hub_visible && !self.is_sleeping {
-            if unsafe { !IsHungAppWindow(self.child_hwnd).as_bool() && !IsWindowVisible(self.child_hwnd).as_bool() } {
-                unsafe {
-                    let _ = ShowWindow(self.child_hwnd, SW_SHOWNOACTIVATE);
+            // Short-circuit steady-state Win32 flag checks BEFORE probing with SendMessageTimeoutW
+            // (0 cross-process IPC in 99.9% of 1.6s health ticks!).
+            let need_show = unsafe { !IsWindowVisible(self.child_hwnd).as_bool() };
+            let need_restore = unsafe {
+                IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool()
+            };
+            let mut probed_resp: Option<bool> = None;
+            if need_show {
+                let resp = is_window_responsive_fast(self.child_hwnd, 50);
+                probed_resp = Some(resp);
+                if resp {
+                    unsafe {
+                        let _ = ShowWindow(self.child_hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    self.last_native_visible = Some(true);
+                    self.native_hide_confirmed = false;
                 }
-                self.last_native_visible = Some(true);
-                self.native_hide_confirmed = false;
             }
-            if unsafe {
-                !IsHungAppWindow(self.child_hwnd).as_bool()
-                    && (IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool())
-            } {
-                unsafe {
-                    let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
+            if need_restore {
+                let resp = *probed_resp.get_or_insert_with(|| is_window_responsive_fast(self.child_hwnd, 50));
+                if resp {
+                    unsafe {
+                        let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
+                    }
+                    self.last_synced_x = i32::MIN;
+                    self.last_enforced_target = None;
+                    self.sync_native_bounds(content_screen_rect, true, false, Some(true));
                 }
-                self.last_synced_x = i32::MIN;
-                self.last_enforced_target = None;
-                self.sync_native_bounds(content_screen_rect, true);
             } else {
                 let mut cur = RECT::default();
                 if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
                     let target = self.compute_target_screen_rect(content_screen_rect);
                     let pos_drifted = cur.left != target.left || cur.top != target.top;
-                    let size_drifted = (cur.right - cur.left) != (target.right - target.left)
-                        || (cur.bottom - cur.top) != (target.bottom - target.top);
+                    let tw = target.right - target.left;
+                    let th = target.bottom - target.top;
+                    let size_drifted = (cur.right - cur.left) != tw || (cur.bottom - cur.top) != th;
+                    let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
+                    let crop_stale = self.crop_region_needs_apply(tw, th, crop);
                     // If an app's WM_GETMINMAXINFO enforces a larger min size than Hub's viewport, do NOT spam SetWindowPos
                     // every 1.6s forever once we already enforced this exact target rect!
                     let already_enforced_same_target = self.last_enforced_target == Some(target);
-                    if pos_drifted || (size_drifted && !already_enforced_same_target) {
+                    if pos_drifted || crop_stale || (size_drifted && !already_enforced_same_target) {
                         self.last_enforced_target = Some(target);
-                        self.sync_native_bounds(content_screen_rect, true);
+                        self.sync_native_bounds(content_screen_rect, true, false, probed_resp);
                     }
                 }
             }

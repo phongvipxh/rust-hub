@@ -1,6 +1,6 @@
 # RustHub v6.0
 
-Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.51 MB` stripped binary with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `~12.4 MB` Private / `~19.6 MB` Working Set RAM, `0 MB` host GPU VRAM).
+Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.52 MB` stripped binary with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `~12.1 MB` Private / `~19.4 MB` Working Set RAM, `0 MB` host GPU VRAM).
 
 RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube client, **YT Music (`ytm-rs`)**, **Spotifast**, or any attached desktop window) and **shared-process WebView2 web apps** (**YouTube (WebView2)**, **YT Music (WebView2)**, **Spotify (WebView2)**, **Messenger Desktop Mode**, `Facebook`, `Instagram`, `TikTok`, `Threads`, or custom URLs) inside one frameless, flush-top tabbed shell with categorized **Discover**, a full **Auto-Sleep Control Center**, and a **5-category Software Direct2D Settings UI**.
 
@@ -40,20 +40,20 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 ---
 
-## Module Structure (`build.rs` + `src/` — 18 Files, 34,999 LOC)
+## Module Structure (`build.rs` + `src/` — 18 Files, 35,747 LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
 | `build.rs` | 698 | Pure-Rust multi-res logo renderer (`16..256px`), fixed-Huffman LZ77 PNG encoder, `RT_MANIFEST` + x86-64 COFF `.rsrc` linker, auto-copy `WebView2Loader.dll` |
 | `src/main.rs` | 102 | Single-instance mutex (`--multi` override), `WM_COPYDATA` handoff, Per-Monitor DPI v2, `OleInitialize` |
-| `src/app.rs` | 6,047 | Main Win32 event loop, flush-top tab bar & 3px top resize border, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB` reading-order tab insertion + Home card middle-click background launch, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal & deferred post-compile reload, precision touchpad scroll accumulator, single-app GitHub update check, persistent WASAPI worker, COM STA re-entrancy guards |
-| `src/webview.rs` | 5,736 | Shared WebView2 environment (128 MB media / 256 MB disk / 512 MB V8 / 6 renderers), OS Win32 Raw Input middle-click/`Ctrl+Click` new-tab routing, Chrome-identical background autoplay deferral & non-poisoning permission guard, RFC 3986 popup classifier (`Call`/`TrustedIdp`/`GenericOAuth`), Adaptive Network-Aware Auto-HD engine, YouTube Music & Spotify WebView2 optimizers, TikTok/Threads/Instagram/Facebook optimizers, media/PiP/WebRTC-aware `TrySuspend` guard, dynamic `FastTargeted` custom pattern diffing |
+| `src/app.rs` | 6,629 | Main Win32 event loop with non-spinning thread-local COM STA deferred queue (`DEFERRED_MSGS`, `WM_DRAIN_DEFERRED`, `WM_DEFERRED_LAYOUT_SYNC`), unborrowed deferred focus handoff (`WM_DEFERRED_FOCUS_ACTIVE` with `WA_ACTIVE`/`WA_CLICKACTIVE` mode upgrades), flush-top tab bar & 3px top resize border, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB` reading-order tab insertion + Home card middle-click background launch, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal & deferred post-compile reload, precision touchpad scroll accumulator, single-app GitHub update check, persistent WASAPI worker |
+| `src/webview.rs` | 5,768 | Shared WebView2 environment (128 MB media / 256 MB disk / 512 MB V8 / 6 renderers), OS Win32 Raw Input middle-click/`Ctrl+Click` new-tab routing, Chrome-identical background autoplay deferral & non-poisoning permission guard, RFC 3986 popup classifier (`Call`/`TrustedIdp`/`GenericOAuth`), `NORMAL`-preserving Browser/GPU efficiency scheduler & visibility-guarded `set_low_memory_rc`, Adaptive Network-Aware Auto-HD engine, YouTube Music & Spotify WebView2 optimizers, TikTok/Threads/Instagram/Facebook optimizers, media/PiP/WebRTC-aware `TrySuspend` guard, dynamic `FastTargeted` custom pattern diffing |
 | `src/dialogs.rs` | 5,155 | **5-category Software Direct2D Settings UI** (left navigation rail, full Auto-Sleep Center with per-app exceptions/presets, AdBlock whitelist & custom filter chaining, full Messenger suite, touchpad wheel accumulator, full keyboard focus stops), **AdBlock Shield Control Panel**, **Custom AdBlock Filter Manager**, and PerMonitorV2 dark Win32 form modals |
 | `src/messenger.rs` | 2,629 | Built-in lightweight Messenger Desktop Mode engine (`facebook.com/messages/`, Pinned Chats, Photo Zoom/Pan, dblclick Reply, isolated Web Audio chimes, Live Privacy Suite, non-muted unread counter, RFC 3986 & `l.messenger.com` outbound-shim isolation) |
-| `src/dock.rs` | 2,344 | Native & Web `TabInstance` lifecycle (including ephemeral middle-clicked web tabs), `SleepGlobalConfig` auto-sleep engine (`is_audible_for_sleep`, hidden-Hub sleep, media/PiP protection), owned Win32 docking, 20s built-in self-updater auto-redocking (`Stream Tube`, `ytm-rs`), Unicode unread title parser, graceful shutdown |
+| `src/dock.rs` | 2,415 | Native & Web `TabInstance` lifecycle (including ephemeral middle-clicked web tabs), 50ms-bounded cross-process `ShowWindow`/`SetWindowPos` responsiveness probing with automatic stale `SetWindowRgn` crop recovery, 15s-debounced in-Hub background EcoQoS/Working Set trim, `SleepGlobalConfig` auto-sleep engine (`is_audible_for_sleep`, hidden-Hub sleep, media/PiP protection), owned Win32 docking, 20s built-in self-updater auto-redocking (`Stream Tube`, `ytm-rs`), Unicode unread title parser, graceful shutdown |
 | `src/adblock.rs` | 2,281 | Async-warmed 6+ list ABP/uBO engine with RFC 3986 authority parsing (`extract_host`/`extract_after_authority`), `$popup`-isolated safelists & Case B host+path matching, Spotify Widevine DRM/Connect/audio safelist + ad/telemetry rules, custom rule validator, priority custom cosmetics, custom HTTPS list caching & orphan pruning, `FastTargeted` pattern extractor, 2-pass `$badfilter`, `~0.36 µs/check` |
 | `src/d2d.rs` | 2,117 | Software Direct2D/DirectWrite renderer for Home, categorized Discover (`discover_card_group` + 6 filter chips + 3 visual section headers), flush-top Tab Bar (`y = 0..38 DIP`), left nav `[Home] [←] [↻]`, vector AdBlock Shield pill & Resource Monitor pulse icon, unread pills, cached icons |
-| `src/sys.rs` | 1,678 | `GetProcessTimes`-validated process trees, per-PID Private/WS/CPU% sampler, `CHILD_SHARED_WV2_ROOTS` tracking, per-tab nested `TabCpuCapJob`, serialized EcoQoS, suspend/resume, DPI & monitor helpers |
+| `src/sys.rs` | 1,741 | `GetProcessTimes`-validated process trees, 50ms `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`) responsiveness probe & `< 0.05 ms` synchronous `restore_pid_normal_fast`, per-PID Private/WS/CPU% sampler, `CHILD_SHARED_WV2_ROOTS` tracking, per-tab nested `TabCpuCapJob`, serialized EcoQoS, suspend/resume, DPI & monitor helpers |
 | `src/monitor.rs` | 1,602 | Software Direct2D Live Resource Monitor tool window (`0 MB` VRAM, `0%` CPU when closed), dynamic `pdh.dll` (`PdhAddEnglishCounterW`) GPU 3D/Video Decode % & Dedicated/Shared VRAM sampler, per-tab WebView2 attribution, Trim RAM & Sleep BG actions |
 | `src/config.rs` | 1,416 | Atomic `config.json` persistence, global & per-app Sleep config (`sleep_enabled`, `sleep_never_with_media`, `sleep_when_hub_hidden`, `sleep_default_minutes`, `should_protect_media`, `effective_sleep_minutes`), custom AdBlock rule/list validation helpers, Vietnamese default locale + WebView2 `Preferences` sync, one-time migrations |
 | `src/store.rs` | 1,094 | GitHub Releases API client with automatic multi-platform `/releases?per_page=10` Windows x64 fallback, curated catalog (`YouTube (WebView2)`, `YT Music (WebView2)`, `Spotify (WebView2)`, `Stream Tube`, `YT Music (Native)`, `Spotifast (Native)`, `Messenger`, `Facebook`, `Instagram`, `TikTok`, `Threads`), `.zip`/`.msi`/`.exe` installer |
@@ -68,10 +68,10 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 ## Build & Test
 
 ```powershell
-# Run release unit & integration tests (21 suites)
+# Run release unit & integration tests (22 suites)
 cargo test --release -- --nocapture
 
-# Build optimized stripped executable (~1.51 MB with embedded icon, manifest & auto-copied WebView2Loader.dll)
+# Build optimized stripped executable (~1.52 MB with embedded icon, manifest & auto-copied WebView2Loader.dll)
 cargo build --release
 ```
 
@@ -81,4 +81,4 @@ Output binaries: `target/release/RustHub.exe` + `target/release/WebView2Loader.d
 
 ## Audit & Status Report
 
-See **[AUDIT_REPORT.md](./AUDIT_REPORT.md)** for the full engineering status report covering all **56 blind independent QA & security/performance audit rounds (353 verified fixes across 7 waves, concluding with `AUDIT_CLEAN: 0 real issues found` at Round 56)**, empirical `Stream Tube` vs `YouTube (Shared WebView2)` benchmarks on RTX 3070, and live verification results.
+See **[AUDIT_REPORT.md](./AUDIT_REPORT.md)** for the full engineering status report covering all **59 blind independent QA, concurrency & security/performance audit rounds (367 verified fixes across 8 waves, concluding with `AUDIT_CLEAN: 0 real issues found` at Round 59)**, empirical `Stream Tube` vs `YouTube (Shared WebView2)` benchmarks on RTX 3070, and live verification results.

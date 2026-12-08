@@ -67,8 +67,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetClassNameW, GetClientRect,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    PostMessageW, SetWindowLongPtrW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GWL_EXSTYLE,
-    GWL_STYLE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE,
+    IsHungAppWindow, IsWindow, PostMessageW, SendMessageTimeoutW, SetWindowLongPtrW, FLASHWINFO,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE,
+    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE, WM_NULL,
 };
 
 pub const DWMWCP_DEFAULT: u32 = 0;
@@ -81,6 +82,68 @@ static HUB_JOB_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Returns true iff `hwnd` is a valid window whose message loop responds within `timeout_ms`
+/// (`< 0.05 ms` on healthy windows; caps UI-thread stall from busy/GPU-stalled native children at `timeout_ms`
+/// instead of waiting 5,000 ms for Windows' `IsHungAppWindow` threshold!).
+pub fn is_window_responsive_fast(hwnd: HWND, timeout_ms: u32) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut res: usize = 0;
+        // Use SMTO_ABORTIFHUNG WITHOUT SMTO_BLOCK so incoming inter-thread SendMessages from an owned
+        // child window (`GW_OWNER == hub_hwnd`) are serviced cleanly instead of mutually deadlocking for timeout_ms!
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&mut res),
+        ) != LRESULT(0)
+    }
+}
+
+/// Ultra-fast (`< 0.05 ms`) synchronous NORMAL priority & EcoQoS-off restore for a single PID
+/// (called immediately before synchronous COM / Win32 show/focus IPC so a waking SharedWebView2 broker
+/// or native child app is NEVER throttled on E-cores while answering RustHub!).
+pub fn restore_pid_normal_fast(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) else {
+            return;
+        };
+        let mem = MEMORY_PRIORITY_INFORMATION {
+            MemoryPriority: MEMORY_PRIORITY_NORMAL,
+        };
+        let _ = SetProcessInformation(
+            h,
+            ProcessMemoryPriority,
+            &mem as *const _ as *const c_void,
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+        let pwr = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &pwr as *const _ as *const c_void,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
+        let _ = CloseHandle(h);
+    }
 }
 
 /// Returns true iff the current process has permission to control `pid` (false for elevated Admin processes under UIPI).

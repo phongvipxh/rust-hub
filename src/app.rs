@@ -23,9 +23,9 @@ use crate::sys::{
     kill_process_tree_filtered, monitor_dpi_scale_for_point, monitor_full_rect_for_window,
     monitor_work_area_for_point, monitor_work_area_for_rect, monitor_work_area_for_window,
     rect_visible_on_any_monitor, refresh_notification_area, resolve_shortcut_or_exe,
-    send_media_next, send_media_play_pause, send_media_prev, set_dwm_corner_pref, to_wide,
-    trim_self_memory, wait_pid_exit, window_dpi_scale, ProcessTreeMap, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND,
+    restore_pid_normal_fast, send_media_next, send_media_play_pause, send_media_prev,
+    set_dwm_corner_pref, to_wide, trim_self_memory, wait_pid_exit, window_dpi_scale,
+    ProcessTreeMap, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use crate::tray::{
     load_hub_icons, show_tray_context_menu, TrayHost, CMD_TRAY_EXIT, CMD_TRAY_MEDIA_NEXT,
@@ -39,11 +39,11 @@ use crate::webview::{
     WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE, WM_WEBVIEW_TAB_SUSPEND_DONE,
     WM_WEBVIEW_TAB_SUSPEND_RETRY,
 };
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -59,22 +59,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, RegisterHotKey, ReleaseCapture,
+    SetCapture, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
-    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, IsChild, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsChild, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA,
     GWL_STYLE, GW_OWNER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     WINDOWPLACEMENT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
@@ -97,12 +100,136 @@ const TIMER_PREVIEW: usize = 3;
 const TIMER_WEB_ENV_IDLE: usize = 4;
 const TIMER_ADBLOCK_BADGE: usize = 5;
 const TIMER_WEB_EFF: usize = 6;
+const TIMER_DEFERRED_DRAIN: usize = 7;
 const WM_STORE_EVENT: u32 = WM_USER + 230;
 const WM_FG_CHANGED: u32 = WM_USER + 231;
 const WM_RUN_MODAL: u32 = WM_USER + 232;
 const WM_AUDIO_SNAPSHOT: u32 = WM_USER + 233;
 const WM_SYNC_PROCESS_EFFICIENCY: u32 = WM_USER + 237;
+const WM_DEFERRED_FOCUS_ACTIVE: u32 = WM_USER + 245;
+const WM_DRAIN_DEFERRED: u32 = WM_USER + 246;
+const WM_DEFERRED_LAYOUT_SYNC: u32 = WM_USER + 247;
 const MAX_OPEN_TABS: usize = 40;
+static FG_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+/// `0` = idle, `1` = focus only if `GetFocus() == hub_hwnd` (WA_CLICKACTIVE), `2` = force focus active tab.
+static FOCUS_DEFER_MODE: AtomicU8 = AtomicU8::new(0);
+/// Monotonic generation guarding `WM_SYNC_PROCESS_EFFICIENCY` against stale COM re-entrancy inversions.
+static WEB_EFF_DISPATCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn is_primary_mouse_button_down() -> bool {
+    unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(vk.0 as i32) < 0
+    }
+}
+
+thread_local! {
+    /// Non-spinning thread-local queue for messages arriving while `RefCell<HubApp>` is mutably borrowed
+    /// during an out-of-process WebView2 COM STA nested message pump (`CCliModalLoop`).
+    /// Eliminates the `PostMessageW` -> `PeekMessageW` 100% CPU livelock completely!
+    static DEFERRED_MSGS: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> = const { RefCell::new(VecDeque::new()) };
+    static DEFERRED_DRAIN_POSTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_idempotent_deferred_msg(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_FG_CHANGED
+            | WM_FAVICON_READY
+            | WM_RUN_MODAL
+            | WM_WEBVIEW_ENV_READY
+            | WM_WEBVIEW_NEW_TAB
+            | WM_WEBVIEW_SB_RESULT
+            | WM_WEBVIEW_COSMETIC_PICKED
+            | WM_STORE_EVENT
+            | WM_CLOSE
+            | WM_MONITOR_REFRESH_TARGETS
+            | WM_DEFERRED_LAYOUT_SYNC
+    )
+}
+
+fn enqueue_deferred_msg(q: &mut VecDeque<(u32, WPARAM, LPARAM)>, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    if msg == WM_SYNC_PROCESS_EFFICIENCY {
+        if let Some((_, wp, _)) = q.iter_mut().find(|(m, _, _)| *m == WM_SYNC_PROCESS_EFFICIENCY) {
+            wp.0 |= wparam.0;
+            return;
+        }
+    } else if msg == WM_DEFERRED_FOCUS_ACTIVE {
+        if let Some((_, wp, _)) = q.iter_mut().find(|(m, _, _)| *m == WM_DEFERRED_FOCUS_ACTIVE) {
+            wp.0 = wp.0.max(wparam.0);
+            return;
+        }
+    } else if is_idempotent_deferred_msg(msg) {
+        if q.iter().any(|&(m, _, _)| m == msg) {
+            return;
+        }
+    }
+    let has_owned_ptr = msg == WM_LAUNCH_RESULT || msg == WM_AUDIO_SNAPSHOT;
+    if !has_owned_ptr && q.len() >= 64 {
+        return;
+    }
+    q.push_back((msg, wparam, lparam));
+}
+
+/// Buffers a re-entrant message WITHOUT calling `PostMessageW` immediately (preventing COM STA
+/// `CCliModalLoop` `PeekMessageW` infinite spin!), arming only a 16ms fallback timer until the
+/// outermost `HubApp` borrow drops and triggers `schedule_deferred_drain_if_needed`.
+fn defer_reentrant_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    DEFERRED_MSGS.with(|cell| {
+        enqueue_deferred_msg(&mut cell.borrow_mut(), msg, wparam, lparam);
+    });
+    let already_posted = DEFERRED_DRAIN_POSTED.with(|f| f.get());
+    if !already_posted && !hwnd.0.is_null() {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_DEFERRED_DRAIN, 16, None);
+        }
+    }
+}
+
+/// Called right after `hub_wnd_proc_inner` returns when `RefCell<HubApp>` is unborrowed:
+/// posts ONE `WM_DRAIN_DEFERRED` so buffered messages replay on the next main-loop tick (< 0.1 ms).
+fn schedule_deferred_drain_if_needed(hwnd: HWND) {
+    let has_any = DEFERRED_MSGS.with(|q| !q.borrow().is_empty());
+    if !has_any || hwnd.0.is_null() {
+        return;
+    }
+    let should_post = DEFERRED_DRAIN_POSTED.with(|f| {
+        if f.get() {
+            false
+        } else {
+            f.set(true);
+            true
+        }
+    });
+    if should_post {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_DEFERRED_DRAIN);
+            if PostMessageW(hwnd, WM_DRAIN_DEFERRED, WPARAM(0), LPARAM(0)).is_err() {
+                DEFERRED_DRAIN_POSTED.with(|f| f.set(false));
+            }
+        }
+    }
+}
+
+unsafe fn discard_deferred_msgs_on_destroy() {
+    let items = DEFERRED_MSGS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    DEFERRED_DRAIN_POSTED.with(|f| f.set(false));
+    FG_SYNC_PENDING.store(false, Ordering::Release);
+    FOCUS_DEFER_MODE.store(0, Ordering::Release);
+    for (m, _, lp) in items {
+        if lp.0 != 0 {
+            if m == WM_LAUNCH_RESULT {
+                let _ = Box::from_raw(lp.0 as *mut LaunchResultMsg);
+            } else if m == WM_AUDIO_SNAPSHOT {
+                let _ = Box::from_raw(lp.0 as *mut AudioScanResult);
+            }
+        }
+    }
+}
 static NEXT_EPHEMERAL_WEB_TAB_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -316,8 +443,10 @@ unsafe extern "system" fn fg_win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if !GLOBAL_HUB_HWND.0.is_null() {
-        let _ = PostMessageW(GLOBAL_HUB_HWND, WM_FG_CHANGED, WPARAM(0), LPARAM(0));
+    if !GLOBAL_HUB_HWND.0.is_null() && !FG_SYNC_PENDING.swap(true, Ordering::AcqRel) {
+        if PostMessageW(GLOBAL_HUB_HWND, WM_FG_CHANGED, WPARAM(0), LPARAM(0)).is_err() {
+            FG_SYNC_PENDING.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1610,6 +1739,15 @@ impl HubApp {
         if index.is_some() {
             self.tab_scroll_follow_active = true;
         }
+        // Synchronously restore SharedWebView2 browser broker to NORMAL priority (< 0.05 ms) BEFORE
+        // sending COM SetBounds/SetIsVisible/Resume so switching back from Stream Tube/Home never stalls!
+        if index
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.is_web())
+            .unwrap_or(false)
+        {
+            restore_pid_normal_fast(self.web_engine.browser_pid());
+        }
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
@@ -1620,12 +1758,14 @@ impl HubApp {
         }
         if index.is_some() {
             if focus_now {
-                self.focus_active_child();
+                self.request_deferred_focus();
             }
         } else {
             if focus_now && vis && !self.modal_open {
                 unsafe {
-                    let _ = SetForegroundWindow(self.hwnd);
+                    if GetForegroundWindow() != self.hwnd {
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
                 }
             }
             self.refresh_ram_text();
@@ -1635,15 +1775,42 @@ impl HubApp {
         self.invalidate();
     }
 
+    /// Posts a coalesced, unborrowed focus transfer (`WM_DEFERRED_FOCUS_ACTIVE`) so cross-process
+    /// `ICoreWebView2Controller::MoveFocus` and `SetForegroundWindow(child_hwnd)` NEVER execute inside
+    /// `WM_ACTIVATE` or while `RefCell<HubApp>` is mutably borrowed!
+    fn request_deferred_focus(&self) {
+        self.request_deferred_focus_mode(true);
+    }
+
+    fn request_deferred_focus_if_hub_focused(&self) {
+        self.request_deferred_focus_mode(false);
+    }
+
+    fn request_deferred_focus_mode(&self, force: bool) {
+        if self.torn_down || self.modal_open {
+            return;
+        }
+        let desired: u8 = if force { 2 } else { 1 };
+        let prev = FOCUS_DEFER_MODE.fetch_max(desired, Ordering::AcqRel);
+        if prev == 0 {
+            unsafe {
+                if PostMessageW(self.hwnd, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(desired as usize), LPARAM(0)).is_err() {
+                    FOCUS_DEFER_MODE.store(0, Ordering::Release);
+                }
+            }
+        }
+    }
+
     /// Immediately restores NORMAL priority for any newly active WebView2 / ChildSharedWebView2 tab,
-    /// then arms a 2.5s debounced background EcoQoS + Working Set trim for inactive renderers / hidden engines.
+    /// then arms a 15s debounced background EcoQoS + Working Set trim for inactive renderers / background native apps
+    /// (zero Working Set thrashing on rapid tab switches!).
     fn schedule_web_and_child_efficiency(&self) {
         if self.torn_down {
             return;
         }
         unsafe {
             let _ = PostMessageW(self.hwnd, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(0), LPARAM(0));
-            let _ = SetTimer(self.hwnd, TIMER_WEB_EFF, 2500, None);
+            let _ = SetTimer(self.hwnd, TIMER_WEB_EFF, 15_000, None);
         }
     }
 
@@ -1656,20 +1823,21 @@ impl HubApp {
         }
     }
 
-    fn build_monitor_targets(&self) -> MonitorTargets {
+    /// Snapshots MonitorTargets WITHOUT calling WebView2 COM `FrameId()` while `HubApp` is borrowed,
+    /// returning `(targets, pending_web_slots)` so callers can resolve `frame_id` after dropping the borrow!
+    fn snapshot_monitor_targets_no_com(&self) -> (MonitorTargets, Vec<(usize, Rc<RefCell<WebTabSlot>>)>) {
         let hub_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
         let mut web_tabs = Vec::new();
+        let mut web_slots = Vec::new();
         let mut native_tabs = Vec::new();
         for t in &self.tabs {
             if t.is_web() {
-                let fid = t
-                    .web_slot
-                    .as_ref()
-                    .map(WebTabSlot::frame_id_rc)
-                    .unwrap_or(0);
+                if let Some(ref slot) = t.web_slot {
+                    web_slots.push((web_tabs.len(), slot.clone()));
+                }
                 web_tabs.push(MonitorWebTabTarget {
                     name: t.app.name.clone(),
-                    frame_id: fid,
+                    frame_id: 0,
                     is_active: t.is_active,
                     is_playing_audio: t.has_active_audio,
                     is_sleeping: t.is_sleeping,
@@ -1685,7 +1853,7 @@ impl HubApp {
                 });
             }
         }
-        MonitorTargets {
+        let targets = MonitorTargets {
             hub_pid,
             shared_wv2_bpid: self.web_engine.browser_pid(),
             wv2_procs: Vec::new(),
@@ -1693,34 +1861,22 @@ impl HubApp {
             native_tabs,
             yt_codec_mode: self.config.yt_codec_mode.clone(),
             optimize_media: self.config.web_optimize_media,
-        }
+        };
+        (targets, web_slots)
     }
 
     fn toggle_resource_monitor(&mut self) {
         self.hide_tab_preview();
         self.tooltip.hide();
-        let init = self.build_monitor_targets();
+        // Seed initial targets with zero COM calls under RefMut<HubApp>; WM_MONITOR_REFRESH_TARGETS
+        // immediately populates live FrameIds & GetProcessExtendedInfos with ZERO HubApp borrow held!
+        let (init, _) = self.snapshot_monitor_targets_no_com();
         if self.monitor.toggle(self.hwnd, init) {
             unsafe {
                 let _ = PostMessageW(self.hwnd, WM_MONITOR_REFRESH_TARGETS, WPARAM(0), LPARAM(0));
             }
         }
         self.invalidate();
-    }
-
-    fn focus_active_child(&mut self) {
-        let vis = self.is_hub_visible_and_unminimized();
-        if let Some(idx) = self.active_tab {
-            if idx < self.tabs.len() {
-                if self.tabs[idx].is_web() && vis {
-                    // Ensure Hub HWND is foreground before MoveFocus so switching from a native docked app focuses WebView2 cleanly!
-                    unsafe {
-                        let _ = SetForegroundWindow(self.hwnd);
-                    }
-                }
-                self.tabs[idx].focus_child(vis);
-            }
-        }
     }
 
     pub fn close_tab_at(&mut self, idx: usize, immediate_kill: bool) {
@@ -2556,7 +2712,7 @@ impl HubApp {
         if !self.is_hub_or_child_foreground() {
             self.restore_from_tray();
         } else {
-            self.focus_active_child();
+            self.request_deferred_focus();
             self.invalidate();
         }
     }
@@ -2847,16 +3003,24 @@ impl HubApp {
             }
             let _ = SetForegroundWindow(self.hwnd);
         }
+        // Synchronously restore SharedWebView2 browser broker to NORMAL priority (< 0.05 ms) BEFORE
+        // wake_now()/sync_all_tabs_visibility_and_bounds() sends COM Resume/SetBounds/SetIsVisible!
+        if self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.is_web())
+            .unwrap_or(false)
+        {
+            restore_pid_normal_fast(self.web_engine.browser_pid());
+        }
         if let Some(idx) = self.active_tab {
             if let Some(t) = self.tabs.get_mut(idx) {
                 t.wake_now();
             }
         }
         self.sync_all_tabs_visibility_and_bounds();
-        if let Some(idx) = self.active_tab {
-            if let Some(t) = self.tabs.get_mut(idx) {
-                t.focus_child(true);
-            }
+        if self.active_tab.is_some() {
+            self.request_deferred_focus();
         }
         self.sync_hotkeys_for_foreground();
         self.update_health_timer();
@@ -2890,7 +3054,7 @@ impl HubApp {
         self.sync_hotkeys_for_foreground();
         self.update_health_timer();
         self.schedule_trim();
-        self.schedule_web_and_child_efficiency();
+        self.schedule_web_and_child_efficiency_now();
     }
 
     fn hide_tab_preview(&mut self) {
@@ -3045,6 +3209,7 @@ impl HubApp {
             let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
             let _ = KillTimer(self.hwnd, TIMER_ADBLOCK_BADGE);
             let _ = KillTimer(self.hwnd, TIMER_WEB_EFF);
+            let _ = KillTimer(self.hwnd, TIMER_DEFERRED_DRAIN);
         }
         if self.hotkeys_active || self.web_hotkeys_active {
             let had_web = self.web_hotkeys_active;
@@ -3063,6 +3228,7 @@ impl HubApp {
                     HK_WEB_BACK,
                     HK_WEB_FWD,
                     HK_WEB_RELOAD,
+                    HK_MONITOR,
                 ] {
                     let _ = UnregisterHotKey(self.hwnd, id);
                 }
@@ -3440,6 +3606,7 @@ impl HubApp {
                     if let Some(ref s) = self.tabs[ti].web_slot {
                         WebTabSlot::go_back_rc(s);
                     }
+                    self.request_deferred_focus();
                 }
             }
             return;
@@ -3448,6 +3615,7 @@ impl HubApp {
             if let Some(ti) = self.active_tab {
                 if ti < self.tabs.len() && self.tabs[ti].is_web() {
                     self.reload_web_tab(ti);
+                    self.request_deferred_focus();
                 }
             }
             return;
@@ -3546,14 +3714,19 @@ impl HubApp {
                 return;
             }
             if pt_in_rect(lo.tab_rects[i], x, y) {
-                self.drag_tab_idx = Some(i);
                 self.drag_start_x = x;
                 self.is_dragging_tab = false;
                 // Visually switch tab immediately WITHOUT stealing focus/capture during drag;
-                // focus transfers cleanly to the active tab on WM_LBUTTONUP!
+                // only enter SetCapture if the logical primary mouse button is STILL down (handles SM_SWAPBUTTON!).
                 self.select_tab_internal(Some(i), false);
-                unsafe {
-                    let _ = SetCapture(self.hwnd);
+                if is_primary_mouse_button_down() {
+                    self.drag_tab_idx = Some(i);
+                    unsafe {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                } else {
+                    self.drag_tab_idx = None;
+                    self.request_deferred_focus();
                 }
                 return;
             }
@@ -4268,7 +4441,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 app.select_tab(Some(idx));
                 app.tabs[idx].attach_existing_window(info.hwnd, hub_hwnd, cc, cs, vis);
                 app.sync_unread_tray_and_flash(false);
-                app.focus_active_child();
+                app.request_deferred_focus();
                 app.sync_hotkeys_for_foreground();
                 app.update_health_timer();
                 app.invalidate();
@@ -4653,7 +4826,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         {
             // Restore keyboard focus to the active WebView2 / native tab after closing Settings or popup menus
             // so media shortcuts (Space, arrows, F) and typing work immediately without clicking inside the pane!
-            app.focus_active_child();
+            app.request_deferred_focus();
         }
         app.sync_hotkeys_for_foreground();
     }
@@ -4698,6 +4871,66 @@ unsafe extern "system" fn hub_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let cell = &*(ptr as *const RefCell<HubApp>);
+
+    if msg == WM_DRAIN_DEFERRED || (msg == WM_TIMER && wparam.0 == TIMER_DEFERRED_DRAIN) {
+        DEFERRED_DRAIN_POSTED.with(|f| f.set(false));
+        let _ = KillTimer(hwnd, TIMER_DEFERRED_DRAIN);
+        // Must test try_borrow_mut() (not try_borrow()!) so an immutable Ref<HubApp> held across a COM pump
+        // can NEVER trigger a WM_DRAIN_DEFERRED spin loop!
+        if cell.try_borrow_mut().is_err() {
+            let has_any = DEFERRED_MSGS.with(|q| !q.borrow().is_empty());
+            if has_any {
+                let _ = SetTimer(hwnd, TIMER_DEFERRED_DRAIN, 16, None);
+            }
+            return LRESULT(0);
+        }
+        // Pop one-by-one up to the current snapshot length so remaining items NEVER sit trapped on the stack
+        // when WM_RUN_MODAL enters a blocking DialogBox / TrackPopupMenuEx modal loop!
+        let limit = DEFERRED_MSGS.with(|q| q.borrow().len());
+        for _ in 0..limit {
+            let Some((m, wp, lp)) = DEFERRED_MSGS.with(|q| q.borrow_mut().pop_front()) else {
+                break;
+            };
+            let dead = !IsWindow(hwnd).as_bool()
+                || cell.try_borrow().map(|a| a.torn_down).unwrap_or(false);
+            if dead {
+                if lp.0 != 0 {
+                    if m == WM_LAUNCH_RESULT {
+                        let _ = Box::from_raw(lp.0 as *mut LaunchResultMsg);
+                    } else if m == WM_AUDIO_SNAPSHOT {
+                        let _ = Box::from_raw(lp.0 as *mut AudioScanResult);
+                    }
+                }
+                continue;
+            }
+            if m == WM_RUN_MODAL {
+                // Schedule remaining queued messages BEFORE entering the modal loop so they drain inside the modal!
+                schedule_deferred_drain_if_needed(hwnd);
+                let _ = hub_wnd_proc_inner(hwnd, cell, m, wp, lp);
+                break;
+            }
+            let _ = hub_wnd_proc_inner(hwnd, cell, m, wp, lp);
+        }
+        if IsWindow(hwnd).as_bool() && cell.try_borrow_mut().is_ok() {
+            schedule_deferred_drain_if_needed(hwnd);
+        }
+        return LRESULT(0);
+    }
+
+    let res = hub_wnd_proc_inner(hwnd, cell, msg, wparam, lparam);
+    if msg != WM_DESTROY && IsWindow(hwnd).as_bool() && cell.try_borrow_mut().is_ok() {
+        schedule_deferred_drain_if_needed(hwnd);
+    }
+    res
+}
+
+unsafe fn hub_wnd_proc_inner(
+    hwnd: HWND,
+    cell: &RefCell<HubApp>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
 
     // Re-register System Tray icon automatically if explorer.exe restarts
     let tbc = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Relaxed);
@@ -4768,6 +5001,8 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.sync_all_tabs_visibility_and_bounds();
                 app.invalidate();
+            } else {
+                defer_reentrant_msg(hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
         }
@@ -4839,7 +5074,10 @@ unsafe extern "system" fn hub_wnd_proc(
         }
         WM_WINDOWPOSCHANGING => {
             let wp = &*(lparam.0 as *const WINDOWPOS);
-            if (wp.flags.0 & SWP_NOMOVE.0) == 0 || (wp.flags.0 & SWP_NOSIZE.0) == 0 {
+            if (wp.flags.0 & SWP_HIDEWINDOW.0) == 0
+                && !IsIconic(hwnd).as_bool()
+                && ((wp.flags.0 & SWP_NOMOVE.0) == 0 || (wp.flags.0 & SWP_NOSIZE.0) == 0)
+            {
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr);
                 let nx = if (wp.flags.0 & SWP_NOMOVE.0) == 0 { wp.x } else { wr.left };
@@ -4873,24 +5111,93 @@ unsafe extern "system" fn hub_wnd_proc(
                         r.release_backbuffer();
                     }
                 }
+                if restored_from_min
+                    && app
+                        .active_tab
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.is_web())
+                        .unwrap_or(false)
+                {
+                    restore_pid_normal_fast(app.web_engine.browser_pid());
+                }
                 app.sync_all_tabs_visibility_and_bounds();
                 if restored_from_min && !app.modal_open && app.is_hub_or_child_foreground() {
                     // Alt+Tab restore from minimized sends WM_ACTIVATE(minimized=1) BEFORE SC_RESTORE clears WS_MINIMIZE;
                     // hand keyboard focus & hotkeys cleanly back to the active tab once WM_SIZE restores it!
-                    app.focus_active_child();
+                    app.request_deferred_focus();
                     app.sync_hotkeys_for_foreground();
                 }
                 app.update_health_timer();
-                if minimized || restored_from_min {
-                    app.schedule_web_and_child_efficiency();
-                }
                 if minimized {
+                    app.schedule_web_and_child_efficiency_now();
                     app.schedule_trim();
                 } else {
+                    if restored_from_min {
+                        app.schedule_web_and_child_efficiency();
+                    }
                     app.invalidate();
                 }
+            } else {
+                // Never drop minimize/restore/resize during a COM STA pump -> replay via coalesced live layout sync!
+                defer_reentrant_msg(hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
             }
             return res;
+        }
+        WM_DEFERRED_LAYOUT_SYNC => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if app.torn_down {
+                    return LRESULT(0);
+                }
+                app.hide_tab_preview();
+                app.tooltip.hide();
+                let minimized = IsIconic(hwnd).as_bool();
+                let restored_from_min = app.was_minimized && !minimized;
+                app.was_minimized = minimized;
+                if minimized {
+                    app.last_hide_or_switch = Some(Instant::now());
+                    if let Some(ref mut r) = app.renderer {
+                        r.release_backbuffer();
+                    }
+                }
+                if restored_from_min
+                    && app
+                        .active_tab
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.is_web())
+                        .unwrap_or(false)
+                {
+                    restore_pid_normal_fast(app.web_engine.browser_pid());
+                }
+                app.sync_all_tabs_visibility_and_bounds();
+                if restored_from_min && !app.modal_open && app.is_hub_or_child_foreground() {
+                    app.request_deferred_focus();
+                    app.sync_hotkeys_for_foreground();
+                } else if !minimized
+                    && !app.modal_open
+                    && app.is_hub_visible_and_unminimized()
+                    && app.is_hub_or_child_foreground()
+                    && app
+                        .active_tab
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.is_web())
+                        .unwrap_or(false)
+                {
+                    app.request_deferred_focus_if_hub_focused();
+                }
+                app.update_health_timer();
+                if minimized {
+                    app.schedule_web_and_child_efficiency_now();
+                    app.schedule_trim();
+                } else {
+                    if restored_from_min {
+                        app.schedule_web_and_child_efficiency();
+                    }
+                    app.invalidate();
+                }
+            } else {
+                defer_reentrant_msg(hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED => {
             let wp_flags = (*(lparam.0 as *const WINDOWPOS)).flags.0;
@@ -4899,6 +5206,8 @@ unsafe extern "system" fn hub_wnd_proc(
             if (wp_flags & SWP_NOSIZE.0) != 0 && (wp_flags & SWP_NOMOVE.0) == 0 {
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     app.sync_active_tab_bounds();
+                } else {
+                    defer_reentrant_msg(hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
                 }
             }
             return res;
@@ -4907,12 +5216,70 @@ unsafe extern "system" fn hub_wnd_proc(
             let res = DefWindowProcW(hwnd, msg, wparam, lparam);
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.sync_active_tab_bounds();
+                // If user finished dragging/resizing by the titlebar/border while a WebView2 tab is active,
+                // return keyboard focus cleanly to WebView2 when focus is still sitting on hub_hwnd!
+                if !app.modal_open
+                    && app.is_hub_visible_and_unminimized()
+                    && app.is_hub_or_child_foreground()
+                    && app
+                        .active_tab
+                        .and_then(|i| app.tabs.get(i))
+                        .map(|t| t.is_web())
+                        .unwrap_or(false)
+                {
+                    app.request_deferred_focus_if_hub_focused();
+                }
+            } else {
+                defer_reentrant_msg(hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
             }
             return res;
         }
-        WM_ACTIVATE | WM_FG_CHANGED => {
+        WM_ACTIVATE => {
+            let act = (wparam.0 & 0xFFFF) as u32;
+            let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+            // Always let DefWindowProcW complete OS activation state FIRST; NEVER invoke cross-process
+            // ctl.MoveFocus() or SetForegroundWindow(child_hwnd) synchronously inside WM_ACTIVATE (Alt-Tab deadlock!).
+            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if msg == WM_FG_CHANGED && !app.modal_open {
+                if act == 0 {
+                    app.hide_tab_preview();
+                    app.tooltip.hide();
+                } else if !minimized
+                    && !app.modal_open
+                    && app.is_hub_visible_and_unminimized()
+                    && app.active_tab.is_some()
+                {
+                    if act == 1 {
+                        // Alt+Tab / taskbar / keyboard activation (WA_ACTIVE == 1): force unborrowed focus handoff!
+                        app.request_deferred_focus();
+                    } else if act == 2
+                        && app
+                            .active_tab
+                            .and_then(|i| app.tabs.get(i))
+                            .map(|t| t.is_web())
+                            .unwrap_or(false)
+                    {
+                        // WA_CLICKACTIVE == 2 on WebView2: restore focus ONLY if keyboard focus ended up stranded on
+                        // hub_hwnd (titlebar/border/chrome click), never stomping direct clicks into WebView2 or tab drags!
+                        app.request_deferred_focus_if_hub_focused();
+                    }
+                }
+                if !app.modal_open {
+                    app.sync_hotkeys_for_foreground();
+                }
+            } else {
+                defer_reentrant_msg(hwnd, WM_FG_CHANGED, WPARAM(0), LPARAM(0));
+                if !minimized && (act == 1 || act == 2) {
+                    let mode = if act == 1 { 2usize } else { 1usize };
+                    defer_reentrant_msg(hwnd, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(mode), LPARAM(0));
+                }
+            }
+            return res;
+        }
+        WM_FG_CHANGED => {
+            FG_SYNC_PENDING.store(false, Ordering::Release);
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if !app.modal_open {
                     let fg = GetForegroundWindow();
                     let hub_vis = app.is_hub_visible_and_unminimized();
                     let in_hide_grace = app
@@ -4940,35 +5307,168 @@ unsafe extern "system" fn hub_wnd_proc(
                         }
                     }
                 }
-                if (msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) == 0)
-                    || (msg == WM_FG_CHANGED && !app.is_hub_or_child_foreground())
-                {
+                if !app.is_hub_or_child_foreground() {
                     // Dismiss TopMost tooltip & tab preview immediately on Alt+Tab / focus loss
                     app.hide_tab_preview();
                     app.tooltip.hide();
                 }
-                let act = (wparam.0 & 0xFFFF) as u32;
-                let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
-                if msg == WM_ACTIVATE
-                    && act != 0
-                    && !minimized
-                    && !app.modal_open
-                    && app.is_hub_visible_and_unminimized()
-                {
-                    if let Some(idx) = app.active_tab {
-                        if let Some(t) = app.tabs.get_mut(idx) {
-                            // Restore keyboard focus to WebView2 tabs on any activation, AND to native docked tabs on Alt+Tab/taskbar (WA_ACTIVE == 1)
-                            if t.is_web() || act == 1 {
-                                t.focus_child(true);
-                            }
-                        }
-                    }
-                }
                 if !app.modal_open {
                     app.sync_hotkeys_for_foreground();
                 }
+            } else {
+                defer_reentrant_msg(hwnd, WM_FG_CHANGED, WPARAM(0), LPARAM(0));
             }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return LRESULT(0);
+        }
+        WM_DEFERRED_FOCUS_ACTIVE => {
+            let live_mode = FOCUS_DEFER_MODE.swap(0, Ordering::AcqRel);
+            let mode = live_mode.max(wparam.0 as u8);
+            if mode == 0 {
+                return LRESULT(0);
+            }
+            let only_if_hub_focused = mode == 1;
+            if only_if_hub_focused && (GetFocus() != hwnd || is_primary_mouse_button_down()) {
+                return LRESULT(0);
+            }
+            enum DeferredFocusTarget {
+                Web {
+                    slot: Rc<RefCell<WebTabSlot>>,
+                    needs_resume: bool,
+                    bpid: u32,
+                },
+                Native {
+                    child_hwnd: HWND,
+                    child_pid: u32,
+                },
+            }
+            let target = match cell.try_borrow_mut() {
+                Ok(mut app) => {
+                    if app.torn_down
+                        || app.modal_open
+                        || app.drag_tab_idx.is_some()
+                        || !app.is_hub_visible_and_unminimized()
+                        || !app.is_hub_or_child_foreground()
+                    {
+                        None
+                    } else if let Some(idx) = app.active_tab {
+                        let bpid = app.web_engine.browser_pid();
+                        let cc = app.content_client_rect();
+                        let cs = app.content_screen_rect();
+                        let mut woke_any = false;
+                        let out = if let Some(t) = app.tabs.get_mut(idx) {
+                            if t.is_web() {
+                                if let Some(slot) = t.web_slot.clone() {
+                                    let needs_resume = {
+                                        let mut b = slot.borrow_mut();
+                                        let nr = t.is_sleeping
+                                            || b.is_suspended()
+                                            || b.is_suspend_pending();
+                                        if nr {
+                                            b.visible = true;
+                                            if (cc.right - cc.left) > 16 && (cc.bottom - cc.top) > 16 {
+                                                b.bounds = cc;
+                                            }
+                                        }
+                                        nr
+                                    };
+                                    if needs_resume {
+                                        t.mark_web_woken_active();
+                                        woke_any = true;
+                                    }
+                                    Some(DeferredFocusTarget::Web {
+                                        slot,
+                                        needs_resume,
+                                        bpid,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else if only_if_hub_focused {
+                                None
+                            } else {
+                                if t.is_sleeping {
+                                    t.wake_now();
+                                    // Sleeping native tab was hidden via SW_HIDE: visibly restore & sync bounds BEFORE SetForegroundWindow!
+                                    t.sync_visibility_and_bounds(cc, cs, true);
+                                    woke_any = true;
+                                }
+                                if t.is_child_alive() {
+                                    Some(DeferredFocusTarget::Native {
+                                        child_hwnd: t.child_hwnd,
+                                        child_pid: t.child_pid,
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if woke_any {
+                            app.schedule_web_and_child_efficiency();
+                            app.invalidate();
+                        }
+                        out
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => {
+                    defer_reentrant_msg(hwnd, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(mode as usize), LPARAM(0));
+                    return LRESULT(0);
+                }
+            };
+            // ZERO RefCell<HubApp> borrow held across cross-process COM MoveFocus / SetForegroundWindow!
+            match target {
+                Some(DeferredFocusTarget::Web {
+                    slot,
+                    needs_resume,
+                    bpid,
+                }) => {
+                    restore_pid_normal_fast(bpid);
+                    if needs_resume {
+                        WebTabSlot::resume_rc(&slot);
+                        WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+                        WebTabSlot::set_low_memory_rc(&slot, false);
+                        // Re-verify live foreground & slot visibility AFTER COM STA calls that may have pumped Alt-Tab/tab-switch!
+                        let slot_live = {
+                            let b = slot.borrow();
+                            !b.closed && b.visible && b.visible_atomic.load(Ordering::Relaxed)
+                        };
+                        let still_ok = cell
+                            .try_borrow()
+                            .map(|a| {
+                                !a.torn_down
+                                    && !a.modal_open
+                                    && a.drag_tab_idx.is_none()
+                                    && a.is_hub_visible_and_unminimized()
+                                    && a.is_hub_or_child_foreground()
+                            })
+                            .unwrap_or(false);
+                        if !slot_live
+                            || !still_ok
+                            || (only_if_hub_focused && (GetFocus() != hwnd || is_primary_mouse_button_down()))
+                        {
+                            return LRESULT(0);
+                        }
+                    }
+                    if GetForegroundWindow() != hwnd {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    WebTabSlot::focus_rc(&slot);
+                }
+                Some(DeferredFocusTarget::Native {
+                    child_hwnd,
+                    child_pid,
+                }) => {
+                    restore_pid_normal_fast(child_pid);
+                    if GetForegroundWindow() != child_hwnd && !IsHungAppWindow(child_hwnd).as_bool() {
+                        let _ = SetForegroundWindow(child_hwnd);
+                    }
+                }
+                None => {}
+            }
+            return LRESULT(0);
         }
         WM_MOUSEMOVE => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -5023,23 +5523,35 @@ unsafe extern "system" fn hub_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            if let Ok(mut app) = cell.try_borrow_mut() {
+            let release_cap = if let Ok(mut app) = cell.try_borrow_mut() {
                 let was_tab_click = app.drag_tab_idx.is_some();
-                if was_tab_click {
-                    let _ = ReleaseCapture();
-                }
                 app.drag_tab_idx = None;
                 app.is_dragging_tab = false;
                 if was_tab_click && !app.modal_open {
-                    app.focus_active_child();
+                    app.request_deferred_focus();
                 }
+                was_tab_click
+            } else {
+                // Defer WM_LBUTTONUP BEFORE ReleaseCapture() so synchronous WM_CAPTURECHANGED stays AFTER it in FIFO order!
+                defer_reentrant_msg(hwnd, msg, wparam, lparam);
+                true
+            };
+            // Drop RefMut<HubApp> BEFORE ReleaseCapture() so synchronous WM_CAPTURECHANGED never hits borrow contention!
+            if release_cap {
+                let _ = ReleaseCapture();
             }
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.drag_tab_idx = None;
-                app.is_dragging_tab = false;
+                // Only clear drag state if hwnd no longer holds capture (guards against stale deferred WM_CAPTURECHANGED
+                // replaying after a newer WM_LBUTTONDOWN already acquired SetCapture!)
+                if GetCapture() != hwnd {
+                    app.drag_tab_idx = None;
+                    app.is_dragging_tab = false;
+                }
+            } else {
+                defer_reentrant_msg(hwnd, msg, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5118,8 +5630,8 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
                 Err(_) => {
-                    // Re-post if HubApp is momentarily borrowed during a COM STA pump so dialogs/menus never drop!
-                    let _ = PostMessageW(hwnd, WM_RUN_MODAL, WPARAM(0), LPARAM(0));
+                    // Buffer without spinning inside COM STA CCliModalLoop so dialogs/menus never drop or hang!
+                    defer_reentrant_msg(hwnd, WM_RUN_MODAL, WPARAM(0), LPARAM(0));
                 }
             }
             return LRESULT(0);
@@ -5284,7 +5796,7 @@ unsafe extern "system" fn hub_wnd_proc(
                             }
                         }
                     } else if !modal_open && t.is_active && vis && hub_fg {
-                        t.focus_child(true);
+                        app.request_deferred_focus();
                     }
                     app.sync_unread_tray_and_flash(false);
                     app.schedule_web_and_child_efficiency();
@@ -5294,10 +5806,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 }
                 app.invalidate();
             } else {
-                // Re-post if HubApp is momentarily borrowed during a COM STA pump so launch results are NEVER lost!
-                if PostMessageW(hwnd, WM_LAUNCH_RESULT, wparam, lparam).is_err() {
-                    let _ = Box::from_raw(lparam.0 as *mut LaunchResultMsg);
-                }
+                defer_reentrant_msg(hwnd, WM_LAUNCH_RESULT, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5307,7 +5816,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.sync_all_tabs_visibility_and_bounds();
                 app.invalidate();
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_ENV_READY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_ENV_READY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5321,13 +5830,13 @@ unsafe extern "system" fn hub_wnd_proc(
                     && app.is_hub_or_child_foreground()
                 {
                     if let Some(idx) = app.active_tab {
-                        if let Some(t) = app.tabs.get_mut(idx) {
+                        if let Some(t) = app.tabs.get(idx) {
                             if t.is_web()
                                 && t.state == TabState::Embedded
                                 && !t.is_sleeping
                                 && (ready_sid == 0 || t.web_slot_id() == Some(ready_sid))
                             {
-                                t.focus_child(true);
+                                app.request_deferred_focus();
                             }
                         }
                     }
@@ -5335,7 +5844,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.schedule_web_and_child_efficiency();
                 app.invalidate();
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_READY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_TAB_READY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5354,7 +5863,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     WebTabSlot::continue_suspend_retry_rc(&slot, expected_gen, retries_left);
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_SUSPEND_RETRY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_TAB_SUSPEND_RETRY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5386,7 +5895,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_SUSPEND_DONE, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_TAB_SUSPEND_DONE, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5421,7 +5930,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.sync_all_tabs_visibility_and_bounds();
                 app.invalidate();
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_BROWSER_EXITED, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_BROWSER_EXITED, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5431,7 +5940,7 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.set_web_fullscreen(if sid != 0 { Some(sid) } else { None }, enter, false);
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_FULLSCREEN, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_FULLSCREEN, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5451,7 +5960,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     WebTabSlot::post_json_message_rc(&slot, &json);
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_SB_RESULT, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_SB_RESULT, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5459,7 +5968,7 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.drain_store_events();
             } else {
-                let _ = PostMessageW(hwnd, WM_STORE_EVENT, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_STORE_EVENT, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5467,7 +5976,7 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(app) = cell.try_borrow() {
                 app.invalidate();
             } else {
-                let _ = PostMessageW(hwnd, WM_FAVICON_READY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_FAVICON_READY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5476,7 +5985,7 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.on_web_tab_state_event(sid, lparam.0);
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_TAB_STATE, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_TAB_STATE, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5489,7 +5998,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_FOCUS_TAB, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_FOCUS_TAB, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5524,7 +6033,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_COSMETIC_PICKED, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_COSMETIC_PICKED, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5537,7 +6046,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_NEW_TAB, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_NEW_TAB, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5549,17 +6058,25 @@ unsafe extern "system" fn hub_wnd_proc(
                 drop(app);
                 eng.on_prev_browser_exited(pid);
             } else {
-                let _ = PostMessageW(hwnd, WM_WEBVIEW_PREV_EXITED, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_WEBVIEW_PREV_EXITED, wparam, lparam);
             }
             return LRESULT(0);
         }
         WM_SYNC_PROCESS_EFFICIENCY => {
             let trim_bg_now = wparam.0 != 0;
-            if let Ok(app) = cell.try_borrow() {
+            if let Ok(mut app) = cell.try_borrow_mut() {
                 if app.torn_down {
                     return LRESULT(0);
                 }
                 let vis = app.is_hub_visible_and_unminimized();
+                if trim_bg_now {
+                    // Apply deferred background EcoQoS / Working Set trim to inactive native tabs after 15s idle (or minimize/tray)
+                    for t in &mut app.tabs {
+                        if !(t.is_active && vis) {
+                            t.apply_deferred_bg_efficiency_if_needed();
+                        }
+                    }
+                }
                 let has_any_web = app.tabs.iter().any(|t| t.is_web());
                 let web_engine = app.web_engine.clone();
                 let shared_web_bpid = app.web_engine.browser_pid();
@@ -5581,6 +6098,15 @@ unsafe extern "system" fn hub_wnd_proc(
                     })
                     .filter_map(|t| t.web_slot.clone())
                     .collect();
+                let bg_low_mem_slots: Vec<Rc<RefCell<WebTabSlot>>> = if trim_bg_now {
+                    app.tabs
+                        .iter()
+                        .filter(|t| t.is_web() && !t.is_sleeping && !(t.is_active && vis))
+                        .filter_map(|t| t.web_slot.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 let shared_child_pids: Vec<u32> = app
                     .tabs
@@ -5605,6 +6131,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     });
                 let child_gen = app.child_wv2_eff_gen.clone();
                 let child_lock = app.child_wv2_eff_lock.clone();
+                let my_dispatch_gen = WEB_EFF_DISPATCH_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
                 // Drop HubApp borrow COMPLETELY before calling WebView2 COM methods!
                 drop(app);
 
@@ -5614,6 +6141,9 @@ unsafe extern "system" fn hub_wnd_proc(
                         .map(WebTabSlot::frame_id_rc)
                         .filter(|&fid| fid != 0)
                         .collect();
+                    if WEB_EFF_DISPATCH_GEN.load(Ordering::SeqCst) != my_dispatch_gen {
+                        return LRESULT(0);
+                    }
                     // Never trim renderers while an active/audible tab is still booting and has not reported its FrameId yet!
                     let safe_trim =
                         trim_bg_now && ((!any_web_visible && !any_web_audio) || !live_fids.is_empty());
@@ -5621,11 +6151,15 @@ unsafe extern "system" fn hub_wnd_proc(
                         live_fids,
                         any_web_visible,
                         any_web_audio,
+                        vis,
                         safe_trim,
                     );
                 }
 
                 if !shared_child_pids.is_empty() && (any_shared_child_hot || trim_bg_now) {
+                    if WEB_EFF_DISPATCH_GEN.load(Ordering::SeqCst) != my_dispatch_gen {
+                        return LRESULT(0);
+                    }
                     let my_gen = child_gen
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                         .wrapping_add(1);
@@ -5640,8 +6174,15 @@ unsafe extern "system" fn hub_wnd_proc(
                         );
                     });
                 }
+
+                for slot in bg_low_mem_slots {
+                    if WEB_EFF_DISPATCH_GEN.load(Ordering::SeqCst) != my_dispatch_gen {
+                        break;
+                    }
+                    WebTabSlot::set_low_memory_rc(&slot, true);
+                }
             } else {
-                let _ = PostMessageW(hwnd, WM_SYNC_PROCESS_EFFICIENCY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_SYNC_PROCESS_EFFICIENCY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5668,7 +6209,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     }
                 }
             } else {
-                let _ = PostMessageW(hwnd, WM_ADBLOCK_ENGINE_READY, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_ADBLOCK_ENGINE_READY, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5760,9 +6301,7 @@ unsafe extern "system" fn hub_wnd_proc(
                     a.invalidate();
                 }
             } else {
-                if PostMessageW(hwnd, WM_AUDIO_SNAPSHOT, wparam, lparam).is_err() {
-                    let _ = Box::from_raw(lparam.0 as *mut AudioScanResult);
-                }
+                defer_reentrant_msg(hwnd, WM_AUDIO_SNAPSHOT, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5822,8 +6361,8 @@ unsafe extern "system" fn hub_wnd_proc(
                     true
                 }
                 Err(_) => {
-                    // Re-post WM_CLOSE if HubApp is momentarily borrowed so teardown & close_to_tray are NEVER skipped!
-                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    // Defer WM_CLOSE cleanly without spinning inside COM STA CCliModalLoop!
+                    defer_reentrant_msg(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     false
                 }
             };
@@ -5833,19 +6372,28 @@ unsafe extern "system" fn hub_wnd_proc(
             return LRESULT(0);
         }
         WM_MONITOR_REFRESH_TARGETS => {
-            let async_req = if let Ok(app) = cell.try_borrow() {
+            let snap = if let Ok(app) = cell.try_borrow() {
                 if app.monitor.is_open() {
-                    let targets = app.build_monitor_targets();
-                    app.monitor.update_targets(targets);
-                    Some((app.web_engine.clone(), app.monitor.targets_arc()))
+                    let (targets, web_slots) = app.snapshot_monitor_targets_no_com();
+                    Some((targets, web_slots, app.web_engine.clone(), app.monitor.targets_arc()))
                 } else {
                     None
                 }
             } else {
+                defer_reentrant_msg(hwnd, WM_MONITOR_REFRESH_TARGETS, WPARAM(0), LPARAM(0));
                 None
             };
-            // Drop HubApp RefCell borrow COMPLETELY before calling WebView2 COM GetProcessExtendedInfos!
-            if let Some((we, t_arc)) = async_req {
+            // Drop HubApp RefCell borrow COMPLETELY before calling WebView2 COM FrameId / GetProcessExtendedInfos!
+            if let Some((mut targets, web_slots, we, t_arc)) = snap {
+                for (idx, slot) in web_slots {
+                    if let Some(wt) = targets.web_tabs.get_mut(idx) {
+                        wt.frame_id = WebTabSlot::frame_id_rc(&slot);
+                    }
+                }
+                if let Ok(mut g) = t_arc.lock() {
+                    targets.wv2_procs = g.wv2_procs.clone();
+                    *g = targets;
+                }
                 we.query_process_infos_async(move |procs| {
                     if let Ok(mut g) = t_arc.lock() {
                         g.wv2_procs = procs;
@@ -5924,7 +6472,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.monitor.on_window_closed(closed_hwnd);
                 app.invalidate();
             } else {
-                let _ = PostMessageW(hwnd, WM_MONITOR_CLOSED, wparam, lparam);
+                defer_reentrant_msg(hwnd, WM_MONITOR_CLOSED, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5932,6 +6480,7 @@ unsafe extern "system" fn hub_wnd_proc(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.teardown();
             }
+            discard_deferred_msgs_on_destroy();
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -6043,5 +6592,38 @@ mod tests {
             friendly_web_tab_label_and_category("https://youtube.com:x@evil.com/", &apps),
             ("evil.com".to_string(), "Web".to_string())
         );
+    }
+
+    #[test]
+    fn deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers() {
+        let mut q = VecDeque::new();
+        // WM_DEFERRED_FOCUS_ACTIVE coalesces and upgrades mode (1 -> 2, never downgrades 2 -> 1!)
+        for _ in 0..10 {
+            enqueue_deferred_msg(&mut q, WM_FG_CHANGED, WPARAM(0), LPARAM(0));
+            enqueue_deferred_msg(&mut q, WM_FAVICON_READY, WPARAM(0), LPARAM(0));
+        }
+        enqueue_deferred_msg(&mut q, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(1), LPARAM(0));
+        enqueue_deferred_msg(&mut q, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(2), LPARAM(0));
+        enqueue_deferred_msg(&mut q, WM_DEFERRED_FOCUS_ACTIVE, WPARAM(1), LPARAM(0));
+        assert_eq!(q.len(), 3);
+        let focus_entry = q.iter().find(|(m, _, _)| *m == WM_DEFERRED_FOCUS_ACTIVE).unwrap();
+        assert_eq!(focus_entry.1.0, 2);
+
+        // WM_SYNC_PROCESS_EFFICIENCY merges trim_bg_now=1 via bitwise OR (never downgrades 1 -> 0!)
+        enqueue_deferred_msg(&mut q, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(0), LPARAM(0));
+        enqueue_deferred_msg(&mut q, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(1), LPARAM(0));
+        enqueue_deferred_msg(&mut q, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(0), LPARAM(0));
+        let eff_entries: Vec<_> = q.iter().filter(|(m, _, _)| *m == WM_SYNC_PROCESS_EFFICIENCY).collect();
+        assert_eq!(eff_entries.len(), 1);
+        assert_eq!(eff_entries[0].1.0, 1);
+
+        // Pointer-bearing messages are NEVER dropped even when queue is full of non-pointer events
+        for i in 0..80 {
+            enqueue_deferred_msg(&mut q, WM_WEBVIEW_TAB_STATE, WPARAM(i), LPARAM(0));
+        }
+        assert_eq!(q.len(), 64);
+        enqueue_deferred_msg(&mut q, WM_LAUNCH_RESULT, WPARAM(0), LPARAM(0x1234));
+        enqueue_deferred_msg(&mut q, WM_AUDIO_SNAPSHOT, WPARAM(0), LPARAM(0x5678));
+        assert_eq!(q.len(), 66);
     }
 }
