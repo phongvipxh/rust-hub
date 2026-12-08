@@ -25,32 +25,47 @@ impl Default for MessengerOptions {
     }
 }
 
+fn split_http_host_and_path(trimmed_lower: &str) -> Option<(&str, &str)> {
+    let rest = trimmed_lower
+        .strip_prefix("https://")
+        .or_else(|| trimmed_lower.strip_prefix("http://"))?;
+    if rest.is_empty() {
+        return None;
+    }
+    let host = adblock::extract_host(trimmed_lower);
+    if host.is_empty() {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let after_auth = &rest[auth_end..];
+    let path = if after_auth.starts_with('/') {
+        let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+        &after_auth[..path_end]
+    } else {
+        ""
+    };
+    Some((host, path))
+}
+
+fn is_messenger_app_host_and_path(host: &str, path: &str) -> bool {
+    matches!(host, "messenger.com" | "www.messenger.com" | "m.messenger.com")
+        && path != "/l.php"
+        && !path.starts_with("/l.php/")
+}
+
 /// Returns `true` iff `url` targets Messenger (`messenger.com` or `facebook.com/messages*`).
-/// Strictly excludes general Facebook feed URLs (`facebook.com`, `/watch`, `/reels`, etc.)
-/// so Messenger Desktop Mode chrome hiding NEVER affects the regular Facebook tab.
+/// Strictly excludes Meta outbound link shims (`l.messenger.com`, `/l.php`), general Facebook feed URLs
+/// (`facebook.com`, `/watch`, `/reels`, etc.), and RFC 3986 userinfo / query-string spoofs so Messenger
+/// Desktop Mode NEVER applies to untrusted or outbound sites.
 pub fn is_messenger_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if rest.is_empty() {
+    let Some((host, path)) = split_http_host_and_path(&trimmed) else {
         return false;
-    }
-    let host_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#' || c == ':')
-        .unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if adblock::host_matches_domain(host, "messenger.com") {
+    };
+    if is_messenger_app_host_and_path(host, path) {
         return true;
     }
     if adblock::host_matches_domain(host, "facebook.com") {
-        let path_start = rest.find('/').unwrap_or(rest.len());
-        let path_and_q = &rest[path_start..];
-        let path_end = path_and_q
-            .find(|c| c == '?' || c == '#')
-            .unwrap_or(path_and_q.len());
-        let path = &path_and_q[..path_end];
         return path == "/messages" || path.starts_with("/messages/");
     }
     false
@@ -60,29 +75,18 @@ pub fn is_messenger_url(url: &str) -> bool {
 /// dedicated Messenger tab rather than opening in the external browser.
 pub fn is_messenger_in_app_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    if rest.is_empty() {
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return true;
     }
-    let host_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#' || c == ':')
-        .unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if adblock::host_matches_domain(host, "messenger.com") {
+    let Some((host, path)) = split_http_host_and_path(&trimmed) else {
+        return false;
+    };
+    if is_messenger_app_host_and_path(host, path) {
         return true;
     }
     if !adblock::host_matches_domain(host, "facebook.com") {
         return false;
     }
-    let path_start = rest.find('/').unwrap_or(rest.len());
-    let path_and_q = &rest[path_start..];
-    let path_end = path_and_q
-        .find(|c| c == '?' || c == '#')
-        .unwrap_or(path_and_q.len());
-    let path = &path_and_q[..path_end];
     matches!(
         path,
         "/messages" | "/messenger_media" | "/groupcall" | "/videocall" | "/call" | "/login" | "/login.php" | "/checkpoint" | "/two_step_verification"
@@ -2575,10 +2579,17 @@ mod tests {
         assert!(is_messenger_url("https://www.facebook.com/messages/t/123456"));
         assert!(is_messenger_url("https://www.messenger.com"));
         assert!(is_messenger_url("https://messenger.com/t/987654"));
+        assert!(is_messenger_url("https://m.messenger.com/t/123"));
+        assert!(!is_messenger_url("https://l.messenger.com/l.php?u=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D1"));
+        assert!(!is_messenger_url("https://www.messenger.com/l.php?u=https%3A%2F%2Fexample.com"));
         assert!(!is_messenger_url("https://www.facebook.com"));
         assert!(!is_messenger_url("https://www.facebook.com/"));
         assert!(!is_messenger_url("https://www.facebook.com/reels/123"));
         assert!(!is_messenger_url("https://www.youtube.com"));
+        // RFC 3986 userinfo & query-string spoofs MUST NOT match Messenger!
+        assert!(!is_messenger_url("https://messenger.com:x@evil.com/"));
+        assert!(!is_messenger_url("https://facebook.com:x@evil.com/messages/"));
+        assert!(!is_messenger_url("https://www.facebook.com?x=/messages/"));
     }
 
     #[test]
@@ -2587,9 +2598,13 @@ mod tests {
         assert!(is_messenger_in_app_url("https://www.facebook.com/messenger_media/?thread_id=1"));
         assert!(is_messenger_in_app_url("https://www.facebook.com/groupcall/ROOM:123"));
         assert!(is_messenger_in_app_url("https://www.messenger.com/t/42"));
+        assert!(!is_messenger_in_app_url("https://l.messenger.com/l.php?u=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D1"));
+        assert!(!is_messenger_in_app_url("https://www.messenger.com/l.php?u=https%3A%2F%2Fexample.com"));
         assert!(!is_messenger_in_app_url("https://www.facebook.com/reel/999"));
         assert!(!is_messenger_in_app_url("https://www.facebook.com/zuck/posts/123"));
         assert!(!is_messenger_in_app_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_messenger_in_app_url("https://messenger.com:x@evil.com/"));
+        assert!(!is_messenger_in_app_url("https://www.facebook.com?x=/messages/"));
     }
 
     #[test]

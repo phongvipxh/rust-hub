@@ -134,8 +134,9 @@ pub const RES_SUBRESOURCE_DEFAULT: u16 = RES_ALL & !RES_POPUP;
 
 #[derive(Debug, Clone)]
 struct UrlRule {
-    needle: String, // lowercase ascii host (when host_only=true) or URL substring
+    needle: String, // lowercase ascii host (host_only=true), path prefix (host_path_prefix=true), or URL substring
     host_only: bool,
+    host_path_prefix: bool,
     res_mask: u16,
     third_party_only: bool,
     first_party_only: bool,
@@ -150,6 +151,10 @@ impl UrlRule {
         }
         if self.host_only {
             if !host_matches_domain(req_host, &self.needle) {
+                return false;
+            }
+        } else if self.host_path_prefix {
+            if !extract_after_authority(url_lower).starts_with(&self.needle) {
                 return false;
             }
         } else if !url_lower.contains(&self.needle) {
@@ -623,9 +628,11 @@ impl AdblockEngine {
                     .trim_end_matches('|')
                     .to_ascii_lowercase();
                 if is_pure_domain(&host) && !clean.contains('*') && !clean.contains('^') && clean.len() >= host.len() + 2 {
+                    let path_prefix = clean[slash..].to_string();
                     let rule = UrlRule {
-                        needle: clean,
+                        needle: path_prefix,
                         host_only: false,
+                        host_path_prefix: true,
                         res_mask,
                         third_party_only,
                         first_party_only,
@@ -646,6 +653,7 @@ impl AdblockEngine {
                 let rule = UrlRule {
                     needle: host.clone(),
                     host_only: true,
+                    host_path_prefix: false,
                     res_mask,
                     third_party_only,
                     first_party_only,
@@ -687,6 +695,7 @@ impl AdblockEngine {
             let rule = UrlRule {
                 needle: clean,
                 host_only: false,
+                host_path_prefix: false,
                 res_mask,
                 third_party_only,
                 first_party_only,
@@ -707,6 +716,7 @@ impl AdblockEngine {
             self.generic_path_rules.push(UrlRule {
                 needle: clean,
                 host_only: false,
+                host_path_prefix: false,
                 res_mask,
                 third_party_only,
                 first_party_only,
@@ -723,7 +733,9 @@ impl AdblockEngine {
         if is_main_document || url.len() < 10 {
             return false;
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        let scheme_ok = url.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+            || url.as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://"));
+        if !scheme_ok {
             return false;
         }
         let url_lower = url.to_ascii_lowercase();
@@ -732,13 +744,15 @@ impl AdblockEngine {
             return false;
         }
 
-        // Critical safety allowlist so YouTube playback, Meta media, chat/calls NEVER break
-        if is_critical_safe_resource(&url_lower, req_host) {
+        // Critical safety allowlist so YouTube playback, Meta media, chat/calls NEVER break on subresources.
+        // Skipped for RES_POPUP because TrustedIdp/Call popups are already gated by classify_popup_url!
+        if res_bit != RES_POPUP && is_critical_safe_resource(&url_lower, req_host) {
             return false;
         }
 
         // 1. Domain-level exception check (`@@||domain^`)
-        if self.any_suffix_in(req_host, &self.allowed_domains) {
+        // Untyped domain exceptions (`res_mask == RES_SUBRESOURCE_DEFAULT`) do NOT override explicit `$popup` blocks!
+        if res_bit != RES_POPUP && self.any_suffix_in(req_host, &self.allowed_domains) {
             return false;
         }
 
@@ -1184,15 +1198,15 @@ pub fn extract_custom_webview_patterns(text: &str) -> Vec<String> {
 }
 
 fn is_media_cdn_host_for_fast_skip(host: &str) -> bool {
-    host.ends_with("googlevideo.com")
-        || host.ends_with("ytimg.com")
-        || host.ends_with("fbcdn.net")
-        || host.ends_with("cdninstagram.com")
-        || host.ends_with("tiktokcdn.com")
-        || host.ends_with("tiktokcdn-us.com")
-        || host.ends_with("tiktokcdn-eu.com")
-        || host.ends_with("scdn.co")
-        || host.ends_with("spotifycdn.com")
+    host_matches_domain(host, "googlevideo.com")
+        || host_matches_domain(host, "ytimg.com")
+        || host_matches_domain(host, "fbcdn.net")
+        || host_matches_domain(host, "cdninstagram.com")
+        || host_matches_domain(host, "tiktokcdn.com")
+        || host_matches_domain(host, "tiktokcdn-us.com")
+        || host_matches_domain(host, "tiktokcdn-eu.com")
+        || host_matches_domain(host, "scdn.co")
+        || host_matches_domain(host, "spotifycdn.com")
 }
 
 fn extract_custom_webview_patterns_into(
@@ -1455,8 +1469,25 @@ pub fn extract_host(url_lower: &str) -> &str {
         .strip_prefix("https://")
         .or_else(|| url_lower.strip_prefix("http://"))
         .unwrap_or(url_lower);
-    let end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
-    &rest[..end]
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    let host_port = auth.rsplit('@').next().unwrap_or(auth);
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.trim_end_matches('.')
+}
+
+/// Zero-allocation slice of the post-authority part (`"/path?query#frag"` or `""`) of a lowercase URL.
+fn extract_after_authority(url_lower: &str) -> &str {
+    let rest = url_lower
+        .strip_prefix("https://")
+        .or_else(|| url_lower.strip_prefix("http://"))
+        .unwrap_or(url_lower);
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    &rest[auth_end..]
 }
 
 pub fn same_registrable_site(a: &str, b: &str) -> bool {
@@ -1714,39 +1745,61 @@ fn is_valid_native_css_selector(sel: &str) -> bool {
 }
 
 fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
-    // Video/image/static CDNs and core interactive APIs for YouTube, Facebook, Messenger, Instagram, Threads
-    if req_host.ends_with("googlevideo.com")
-        || req_host.ends_with("ytimg.com")
-        || req_host.ends_with("ggpht.com")
-        || req_host.ends_with("cdninstagram.com")
-        || req_host.ends_with("fbsbx.com")
-        || req_host.ends_with("tiktokcdn.com")
-        || req_host.ends_with("tiktokcdn-us.com")
-        || req_host.ends_with("tiktokcdn-eu.com")
-        || req_host.ends_with("ttwstatic.com")
-        || req_host.ends_with("muscdn.com")
-        || req_host.ends_with("ibytedtos.com")
-        || req_host.ends_with("byteoversea.com")
-        || req_host.ends_with("scdn.co")
-        || req_host.ends_with("spotifycdn.com")
+    let is_meta_chat_host = host_matches_domain(req_host, "facebook.com")
+        || host_matches_domain(req_host, "messenger.com")
+        || host_matches_domain(req_host, "instagram.com");
+    let is_tiktok_family = host_matches_domain(req_host, "tiktok.com")
+        || host_matches_domain(req_host, "tiktokv.com")
+        || host_matches_domain(req_host, "byteoversea.com")
+        || host_matches_domain(req_host, "bytedance.com");
+    // Video/image/static CDNs and core interactive APIs for YouTube, Facebook, Messenger, Instagram, Threads, TikTok, Spotify
+    if host_matches_domain(req_host, "googlevideo.com")
+        || host_matches_domain(req_host, "ytimg.com")
+        || host_matches_domain(req_host, "ggpht.com")
+        || host_matches_domain(req_host, "cdninstagram.com")
+        || host_matches_domain(req_host, "fbsbx.com")
+        || host_matches_domain(req_host, "tiktokcdn.com")
+        || host_matches_domain(req_host, "tiktokcdn-us.com")
+        || host_matches_domain(req_host, "tiktokcdn-eu.com")
+        || host_matches_domain(req_host, "ttwstatic.com")
+        || host_matches_domain(req_host, "muscdn.com")
+        || host_matches_domain(req_host, "ibytedtos.com")
+        || host_matches_domain(req_host, "byteoversea.com")
+        || host_matches_domain(req_host, "scdn.co")
+        || host_matches_domain(req_host, "spotifycdn.com")
         || req_host == "apresolve.spotify.com"
         || req_host == "accounts.spotify.com"
-        || req_host.starts_with("mssdk")
-        || (req_host.ends_with("fbcdn.net")
+        || (is_tiktok_family && req_host.starts_with("mssdk"))
+        || (host_matches_domain(req_host, "fbcdn.net")
             && (req_host.starts_with("scontent")
                 || req_host.starts_with("z-m-scontent")
                 || req_host.starts_with("video")
                 || req_host.starts_with("static")
                 || req_host.starts_with("external")))
-        || req_host.starts_with("edge-chat.")
-        || req_host.starts_with("chat-e2ee")
-        || req_host.starts_with("web-chat-e2ee")
-        || req_host.starts_with("mqtt")
+        || (is_meta_chat_host
+            && (req_host.starts_with("edge-chat.")
+                || req_host.starts_with("chat-e2ee")
+                || req_host.starts_with("web-chat-e2ee")
+                || req_host.starts_with("mqtt")))
         || req_host == "gateway.facebook.com"
         || req_host == "star.c10r.facebook.com"
         || req_host == "star-mini.c10r.facebook.com"
         || req_host == "rupload.facebook.com"
-        || req_host.starts_with("accounts.google.")
+        || matches!(
+            req_host,
+            "accounts.google.com"
+                | "accounts.google.com.vn"
+                | "accounts.google.co.uk"
+                | "accounts.google.co.jp"
+                | "accounts.google.de"
+                | "accounts.google.fr"
+                | "accounts.google.ca"
+                | "accounts.google.com.au"
+                | "accounts.google.co.in"
+                | "accounts.google.co.kr"
+                | "accounts.google.com.tw"
+                | "accounts.google.com.sg"
+        )
         || req_host == "accounts.youtube.com"
         || req_host == "oauth2.googleapis.com"
         || req_host == "identitytoolkit.googleapis.com"
@@ -1762,7 +1815,7 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         || req_host == "waa-pa.clients6.google.com"
         || req_host == "ssl.gstatic.com"
         || req_host == "www.gstatic.com"
-        || req_host.ends_with(".googleusercontent.com")
+        || host_matches_domain(req_host, "googleusercontent.com")
         || req_host == "appleid.apple.com"
         || req_host == "login.live.com"
         || req_host == "login.microsoftonline.com"
@@ -1781,7 +1834,7 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
     }
     // Never network-block core YouTube player/browse/next JSON APIs (we scrub ad keys in JS cleanly instead),
     // while still allowing EasyList to block `/youtubei/v1/player/ad_break` mid-roll ad requests!
-    if (req_host.ends_with("youtube.com") || req_host.ends_with("youtu.be"))
+    if (host_matches_domain(req_host, "youtube.com") || host_matches_domain(req_host, "youtu.be"))
         && ((url_lower.contains("/youtubei/v1/player")
             && !url_lower.contains("/youtubei/v1/player/ad_break"))
             || url_lower.contains("/youtubei/v1/next")
@@ -1794,7 +1847,7 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
     }
     // Never network-block Spotify Web core Widevine DRM, audio storage, lyrics, Connect, or catalog APIs
     // while still blocking Spotify ad/telemetry endpoints (`adeventtracker`, `log2`, `/ads/`, `/ad-logic/`, `/gabo-receiver-service/`).
-    if req_host.ends_with("spotify.com")
+    if host_matches_domain(req_host, "spotify.com")
         && req_host != "adeventtracker.spotify.com"
         && req_host != "log2.spotify.com"
         && !url_lower.contains("/ads/")
@@ -1823,11 +1876,11 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
     }
     // Never network-block Messenger / FB / Instagram / Threads core GraphQL & interactive APIs,
     // while still permitting Loom telemetry traces & Web Ads API pruning on Instagram!
-    if (req_host.ends_with("facebook.com")
-        || req_host.ends_with("messenger.com")
-        || req_host.ends_with("instagram.com")
-        || req_host.ends_with("threads.net")
-        || req_host.ends_with("threads.com"))
+    if (host_matches_domain(req_host, "facebook.com")
+        || host_matches_domain(req_host, "messenger.com")
+        || host_matches_domain(req_host, "instagram.com")
+        || host_matches_domain(req_host, "threads.net")
+        || host_matches_domain(req_host, "threads.com"))
         && (url_lower.contains("/api/graphql")
             || url_lower.contains("/graphql/query")
             || (url_lower.contains("/api/v1/")
@@ -1837,7 +1890,7 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         return true;
     }
     // Never network-block TikTok core video/feed/auth/comment APIs
-    if req_host.ends_with("tiktok.com")
+    if host_matches_domain(req_host, "tiktok.com")
         && (url_lower.contains("/passport/")
             || url_lower.contains("/api/recommend/")
             || url_lower.contains("/api/item/")
@@ -2148,6 +2201,66 @@ mod tests {
             popup_eng.should_block("https://fullblock.example/offer", "vnexpress.net", RES_POPUP, false)
                 && popup_eng.should_block("https://fullblock.example/a.js", "vnexpress.net", RES_SCRIPT, false),
             "$all rule MUST block both popup and subresources"
+        );
+        // RFC 3986 authority hardening: trailing dot, userinfo@, user:pass@, and uppercase scheme must NEVER bypass $popup!
+        assert_eq!(extract_host("https://betpopup.example./offer"), "betpopup.example");
+        assert_eq!(extract_host("https://x@betpopup.example/offer"), "betpopup.example");
+        assert_eq!(extract_host("https://youtube.com:pass@betpopup.example:8443/offer"), "betpopup.example");
+        assert!(
+            popup_eng.should_block("https://betpopup.example./offer", "vnexpress.net", RES_POPUP, false),
+            "trailing-dot FQDN must NOT bypass $popup"
+        );
+        assert!(
+            popup_eng.should_block("https://youtube.com:x@betpopup.example/offer", "vnexpress.net", RES_POPUP, false),
+            "userinfo@ spoof must NOT bypass $popup"
+        );
+        assert!(
+            popup_eng.should_block("HTTPS://betpopup.example/offer", "vnexpress.net", RES_POPUP, false),
+            "uppercase HTTPS scheme must NOT bypass $popup"
+        );
+        // Case B host+path $popup rules MUST also block trailing FQDN dot, non-default port, and spoofed safe-looking prefixes!
+        let mut path_popup_eng = AdblockEngine::empty_with_capacity(true);
+        let mut seen_p = HashSet::new();
+        path_popup_eng.parse_filter_text(
+            "||betpopup.example/offer$popup\n||adserver.evil^$popup\n||evilscdn.co^$popup\n@@||adserver.evil^\n||allowedpop.example^$popup\n@@||allowedpop.example^$popup\n||evilfacebook.com^\n||evilspotify.com^\n||eviltiktok.com^\n",
+            &badfilters,
+            &mut seen_p,
+            false,
+            false,
+        );
+        assert!(
+            path_popup_eng.should_block("https://betpopup.example./offer?a=1", "vnexpress.net", RES_POPUP, false),
+            "trailing-dot FQDN must NOT bypass Case B host+path $popup"
+        );
+        assert!(
+            path_popup_eng.should_block("https://betpopup.example:8443/offer", "vnexpress.net", RES_POPUP, false),
+            "non-default port must NOT bypass Case B host+path $popup"
+        );
+        assert!(
+            path_popup_eng.should_block("https://accounts.google.adserver.evil/pop", "vnexpress.net", RES_POPUP, false),
+            "accounts.google.* subdomain on ad host must NOT bypass $popup via is_critical_safe_resource"
+        );
+        assert!(
+            path_popup_eng.should_block("https://mqtt.adserver.evil/pop", "vnexpress.net", RES_POPUP, false),
+            "mqtt.* subdomain on ad host must NOT bypass $popup"
+        );
+        assert!(
+            path_popup_eng.should_block("https://adserver.evil/pop", "vnexpress.net", RES_POPUP, false),
+            "untyped @@||adserver.evil^ subresource exception must NOT disable ||adserver.evil^$popup"
+        );
+        assert!(
+            !path_popup_eng.should_block("https://allowedpop.example/pop", "vnexpress.net", RES_POPUP, false),
+            "explicit @@||allowedpop.example^$popup exception MUST allow popup"
+        );
+        assert!(
+            path_popup_eng.should_block("https://evilscdn.co/pop", "vnexpress.net", RES_POPUP, false),
+            "unanchored suffix evilscdn.co must NOT bypass $popup"
+        );
+        assert!(
+            path_popup_eng.should_block("https://evilfacebook.com/api/v1/ad.js", "vnexpress.net", RES_SCRIPT, false)
+                && path_popup_eng.should_block("https://evilspotify.com/api/token", "vnexpress.net", RES_XHR, false)
+                && path_popup_eng.should_block("https://eviltiktok.com/node/track.js", "vnexpress.net", RES_SCRIPT, false),
+            "lookalike domains ending in facebook.com/spotify.com/tiktok.com must NOT match is_critical_safe_resource"
         );
 
         // Micro-benchmark: 10,000 subresource checks

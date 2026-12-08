@@ -217,6 +217,8 @@ pub struct TabInstance {
 
     // Shared WebView2 slot (Some when app.is_web_app())
     pub web_slot: Option<Rc<RefCell<WebTabSlot>>>,
+    /// True for ad-hoc Shared-WebView2 tabs opened via middle-click / Ctrl+Click (not persisted in config.apps).
+    pub is_ephemeral: bool,
 
     // Per-tab nested Job Object for 0% overhead OS-kernel background CPU cap & crash-safe kill-on-close
     tab_cpu_job: Option<TabCpuCapJob>,
@@ -271,12 +273,19 @@ impl TabInstance {
             eff_gen: Arc::new(AtomicU32::new(0)),
             eff_lock: Arc::new(Mutex::new(())),
             web_slot: None,
+            is_ephemeral: false,
             tab_cpu_job: None,
             cap_bg_cpu_enabled: true,
             close_children_on_quit: true,
             inactive_since: None,
             self_restart_until: None,
         }
+    }
+
+    pub fn new_ephemeral_web(app: HubAppEntry, owner_hwnd: HWND) -> Self {
+        let mut t = Self::new(app, owner_hwnd);
+        t.is_ephemeral = true;
+        t
     }
 
     pub fn web_slot_id(&self) -> Option<u32> {
@@ -414,6 +423,7 @@ impl TabInstance {
                     owner_hwnd,
                     content_client_rect,
                     self.is_active && hub_visible,
+                    self.is_ephemeral,
                 );
                 self.web_slot = Some(slot);
                 self.is_sleeping = false;
@@ -421,6 +431,9 @@ impl TabInstance {
                 self.is_audio_muted = false;
                 self.state = TabState::Launching;
                 self.status_message = format!("Đang mở {}...", self.app.name);
+                if !(self.is_active && hub_visible) && self.inactive_since.is_none() {
+                    self.inactive_since = Some(Instant::now());
+                }
             } else {
                 self.wake_now();
                 self.state = TabState::Embedded;

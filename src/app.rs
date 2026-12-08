@@ -33,10 +33,11 @@ use crate::tray::{
     CMD_TRAY_SETTINGS, WM_TRAY_ICON,
 };
 use crate::webview::{
-    SharedWebEngine, WebTabSlot, WM_ADBLOCK_ENGINE_READY, WM_WEBVIEW_BROWSER_EXITED,
-    WM_WEBVIEW_COSMETIC_PICKED, WM_WEBVIEW_ENV_READY, WM_WEBVIEW_FOCUS_TAB, WM_WEBVIEW_FULLSCREEN,
-    WM_WEBVIEW_PREV_EXITED, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE,
-    WM_WEBVIEW_TAB_SUSPEND_DONE, WM_WEBVIEW_TAB_SUSPEND_RETRY,
+    NewWebTabRequest, SharedWebEngine, WebTabSlot, WM_ADBLOCK_ENGINE_READY,
+    WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_COSMETIC_PICKED, WM_WEBVIEW_ENV_READY,
+    WM_WEBVIEW_FOCUS_TAB, WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_NEW_TAB, WM_WEBVIEW_PREV_EXITED,
+    WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE, WM_WEBVIEW_TAB_SUSPEND_DONE,
+    WM_WEBVIEW_TAB_SUSPEND_RETRY,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -77,7 +78,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -100,6 +102,56 @@ const WM_FG_CHANGED: u32 = WM_USER + 231;
 const WM_RUN_MODAL: u32 = WM_USER + 232;
 const WM_AUDIO_SNAPSHOT: u32 = WM_USER + 233;
 const WM_SYNC_PROCESS_EFFICIENCY: u32 = WM_USER + 237;
+const MAX_OPEN_TABS: usize = 40;
+static NEXT_EPHEMERAL_WEB_TAB_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_ephemeral_web_tab_id() -> String {
+    let seq = NEXT_EPHEMERAL_WEB_TAB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("webtab-{seq}")
+}
+
+fn friendly_web_tab_label_and_category(url: &str, apps: &[HubAppEntry]) -> (String, String) {
+    if crate::messenger::is_messenger_url(url) {
+        return ("Messenger".to_string(), "Social".to_string());
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    let raw_host = adblock::extract_host(&lower);
+    let norm = HubConfig::normalize_host_key(raw_host);
+    if !norm.is_empty() {
+        for a in apps {
+            if !a.is_web_app() || crate::messenger::is_messenger_url(&a.web_url) {
+                continue;
+            }
+            let a_lower = a.web_url.trim().to_ascii_lowercase();
+            let a_norm = HubConfig::normalize_host_key(adblock::extract_host(&a_lower));
+            if !a_norm.is_empty() && a_norm == norm {
+                let name = if a.name.trim().is_empty() {
+                    norm.clone()
+                } else {
+                    a.name.clone()
+                };
+                return (name, a.category.clone());
+            }
+        }
+        let known = match norm.as_str() {
+            "youtube.com" | "m.youtube.com" | "youtu.be" => Some(("YouTube", "Media")),
+            "music.youtube.com" => Some(("YouTube Music", "Music")),
+            "open.spotify.com" | "spotify.com" => Some(("Spotify", "Music")),
+            "facebook.com" | "m.facebook.com" | "web.facebook.com" => Some(("Facebook", "Social")),
+            "instagram.com" => Some(("Instagram", "Social")),
+            "threads.net" | "threads.com" => Some(("Threads", "Social")),
+            "tiktok.com" => Some(("TikTok", "Media")),
+            "github.com" => Some(("GitHub", "Tools")),
+            _ => None,
+        };
+        if let Some((n, c)) = known {
+            return (n.to_string(), c.to_string());
+        }
+        return (norm, "Web".to_string());
+    }
+    ("Tab mới".to_string(), "Web".to_string())
+}
 
 struct AudioScanResult {
     gen: u64,
@@ -274,6 +326,8 @@ pub struct HubApp {
     pub config: HubConfig,
     pub tabs: Vec<TabInstance>,
     pub active_tab: Option<usize>,
+    last_spawn_parent_uid: Option<u64>,
+    last_spawn_child_uid: Option<u64>,
     pub web_engine: SharedWebEngine,
     pub tray: Option<TrayHost>,
     pub preview: TabPreviewPopup,
@@ -482,6 +536,8 @@ impl HubApp {
                 config,
                 tabs: Vec::new(),
                 active_tab: None,
+                last_spawn_parent_uid: None,
+                last_spawn_child_uid: None,
                 web_engine,
                 tray: Some(tray),
                 preview: TabPreviewPopup::new(),
@@ -828,8 +884,12 @@ impl HubApp {
         if !self.hotkeys_active && !self.web_hotkeys_active {
             return;
         }
+        let had_web = self.web_hotkeys_active;
         self.hotkeys_active = false;
         self.web_hotkeys_active = false;
+        if had_web {
+            crate::webview::set_raw_mouse_tracking(self.hwnd, false);
+        }
         unsafe {
             for id in [
                 HK_NEW_TAB,
@@ -1165,7 +1225,14 @@ impl HubApp {
                 name: t.app.name.clone(),
                 live_title: t.live_title.clone(),
                 exe_path: t.app.resolved_executable_path(),
-                web_url: t.app.web_url.clone(),
+                web_url: if t.is_ephemeral {
+                    t.web_slot
+                        .as_ref()
+                        .map(WebTabSlot::live_favicon_url_rc)
+                        .unwrap_or_else(|| t.app.web_url.clone())
+                } else {
+                    t.app.web_url.clone()
+                },
                 is_web: t.is_web(),
                 state: Some(t.state),
                 is_sleeping: t.is_sleeping,
@@ -1351,6 +1418,172 @@ impl HubApp {
         self.invalidate();
     }
 
+    /// Shifts all cached tab-index fields cleanly after `self.tabs.insert(insert_idx, ...)`.
+    fn adjust_indices_after_tab_insert(&mut self, insert_idx: usize) {
+        if let Some(act) = self.active_tab {
+            if insert_idx <= act {
+                self.active_tab = Some(act + 1);
+            }
+        }
+        if let Some(di) = self.drag_tab_idx {
+            if insert_idx <= di {
+                self.drag_tab_idx = Some(di + 1);
+            }
+        }
+        if let Some(hi) = self.hover_tab {
+            if insert_idx <= hi {
+                self.hover_tab = Some(hi + 1);
+            }
+        }
+        if let Some(hc) = self.hover_tab_close {
+            if insert_idx <= hc {
+                self.hover_tab_close = Some(hc + 1);
+            }
+        }
+        if let Some(ha) = self.hover_tab_audio {
+            if insert_idx <= ha {
+                self.hover_tab_audio = Some(ha + 1);
+            }
+        }
+        if insert_idx < self.tab_scroll_offset {
+            self.tab_scroll_offset += 1;
+        }
+        self.hide_tab_preview();
+    }
+
+    /// Opens a link middle-clicked / Ctrl+Clicked inside any Shared-WebView2 tab as a new tab
+    /// right next to the source tab (reading-order chain like Chrome/Edge, sharing cookies/AdBlock/EcoQoS).
+    fn open_web_tab_from_request(&mut self, req: NewWebTabRequest) {
+        let url = req.url.trim().to_string();
+        let lower = url.to_ascii_lowercase();
+        if url.len() > 8192 || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
+            return;
+        }
+        if self.tabs.len() >= MAX_OPEN_TABS {
+            return;
+        }
+        self.cancel_web_env_idle_release();
+
+        let source_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.web_slot_id() == Some(req.source_slot_id));
+        let source_uid = source_idx.map(|i| self.tabs[i].uid);
+        let insert_idx = if let (Some(si), Some(suid)) = (source_idx, source_uid) {
+            if self.last_spawn_parent_uid == Some(suid) {
+                if let Some(ci) = self
+                    .last_spawn_child_uid
+                    .and_then(|cuid| self.tabs.iter().position(|t| t.uid == cuid))
+                    .filter(|&ci| ci > si)
+                {
+                    (ci + 1).min(self.tabs.len())
+                } else {
+                    (si + 1).min(self.tabs.len())
+                }
+            } else {
+                (si + 1).min(self.tabs.len())
+            }
+        } else {
+            self.tabs.len()
+        };
+
+        let (label, category) = friendly_web_tab_label_and_category(&url, &self.config.apps);
+        let entry = HubAppEntry {
+            id: next_ephemeral_web_tab_id(),
+            name: label,
+            subtitle: String::new(),
+            executable_path: String::new(),
+            web_url: url,
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category,
+            sleep_policy: "WhenSilent".to_string(),
+            sleep_after_minutes: 0,
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        };
+
+        let mut tab = TabInstance::new_ephemeral_web(entry, self.hwnd);
+        tab.set_cap_bg_cpu_enabled(self.config.cap_background_cpu);
+        tab.set_close_children_on_quit(self.config.close_children_on_quit);
+        let child_uid = tab.uid;
+
+        self.tabs.insert(insert_idx, tab);
+        self.adjust_indices_after_tab_insert(insert_idx);
+
+        if let Some(suid) = source_uid {
+            self.last_spawn_parent_uid = Some(suid);
+            self.last_spawn_child_uid = Some(child_uid);
+        }
+
+        let activate = req.activate && !self.modal_open;
+        if activate {
+            self.select_tab(Some(insert_idx));
+        } else if self.layout.max_visible_tabs > 0 {
+            let vis_end = self
+                .tab_scroll_offset
+                .saturating_add(self.layout.max_visible_tabs);
+            if insert_idx >= vis_end {
+                let new_off = (insert_idx + 1).saturating_sub(self.layout.max_visible_tabs);
+                if self.active_tab.map(|act| act >= new_off).unwrap_or(true) {
+                    self.tab_scroll_offset = new_off;
+                }
+            }
+        }
+        let cc = self.content_client_rect();
+        let cs = self.content_screen_rect();
+        let vis = self.is_hub_visible_and_unminimized();
+        let share = self.config.share_child_webview2_data;
+        self.tabs[insert_idx].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
+        self.update_health_timer();
+        self.invalidate();
+    }
+
+    /// Middle-clicking a Shared-WebView2 card on Home opens a new tab in the background
+    /// (creates the primary tab if not open yet, or opens an extra tab of that app if already running).
+    fn open_web_app_in_background(&mut self, entry: &HubAppEntry) {
+        if !entry.is_web_app()
+            || self.busy_status.contains_key(&entry.id)
+            || self.tabs.len() >= MAX_OPEN_TABS
+        {
+            return;
+        }
+        self.cancel_web_env_idle_release();
+        let already_open = self.tabs.iter().any(|t| t.app.id == entry.id);
+        let mut tab = if already_open {
+            let mut extra = entry.clone();
+            extra.id = next_ephemeral_web_tab_id();
+            extra.sleep_policy = "WhenSilent".to_string();
+            extra.sleep_after_minutes = 0;
+            TabInstance::new_ephemeral_web(extra, self.hwnd)
+        } else {
+            TabInstance::new(entry.clone(), self.hwnd)
+        };
+        tab.set_cap_bg_cpu_enabled(self.config.cap_background_cpu);
+        tab.set_close_children_on_quit(self.config.close_children_on_quit);
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        if self.layout.max_visible_tabs > 0 {
+            let vis_end = self
+                .tab_scroll_offset
+                .saturating_add(self.layout.max_visible_tabs);
+            if idx >= vis_end {
+                self.tab_scroll_offset = (idx + 1).saturating_sub(self.layout.max_visible_tabs);
+            }
+        }
+        let cc = self.content_client_rect();
+        let cs = self.content_screen_rect();
+        let vis = self.is_hub_visible_and_unminimized();
+        let share = self.config.share_child_webview2_data;
+        self.tabs[idx].launch_or_attach(self.hwnd, cc, cs, vis, share, &self.web_engine);
+        self.update_health_timer();
+        self.invalidate();
+    }
+
     pub fn select_tab(&mut self, index: Option<usize>) {
         self.select_tab_internal(index, true);
     }
@@ -1366,6 +1599,9 @@ impl HubApp {
         }
         if index != self.active_tab {
             self.last_hide_or_switch = Some(Instant::now());
+            self.last_spawn_parent_uid = None;
+            self.last_spawn_child_uid = None;
+            crate::webview::clear_new_tab_intent();
             self.hide_tab_preview();
             self.tooltip.hide();
             self.tooltip_text = None;
@@ -2491,7 +2727,7 @@ impl HubApp {
             }
         }
 
-        // Only bind Alt+Left / Alt+Right / Ctrl+R when a WebView2 tab is active -> native apps keep their own Ctrl+R / Alt+Arrows!
+        // Only bind Alt+Left / Alt+Right / Ctrl+R and OS mouse Raw Input when a WebView2 tab is active & foreground!
         if want_web != self.web_hotkeys_active {
             self.web_hotkeys_active = want_web;
             unsafe {
@@ -2501,10 +2737,12 @@ impl HubApp {
                     let _ = RegisterHotKey(self.hwnd, HK_WEB_BACK, alt_nr, 0x25); // VK_LEFT
                     let _ = RegisterHotKey(self.hwnd, HK_WEB_FWD, alt_nr, 0x27); // VK_RIGHT
                     let _ = RegisterHotKey(self.hwnd, HK_WEB_RELOAD, ctrl_nr, 'R' as u32);
+                    crate::webview::set_raw_mouse_tracking(self.hwnd, true);
                 } else {
                     for id in [HK_WEB_BACK, HK_WEB_FWD, HK_WEB_RELOAD] {
                         let _ = UnregisterHotKey(self.hwnd, id);
                     }
+                    crate::webview::set_raw_mouse_tracking(self.hwnd, false);
                 }
             }
         }
@@ -2809,8 +3047,12 @@ impl HubApp {
             let _ = KillTimer(self.hwnd, TIMER_WEB_EFF);
         }
         if self.hotkeys_active || self.web_hotkeys_active {
+            let had_web = self.web_hotkeys_active;
             self.hotkeys_active = false;
             self.web_hotkeys_active = false;
+            if had_web {
+                crate::webview::set_raw_mouse_tracking(self.hwnd, false);
+            }
             unsafe {
                 for id in [
                     HK_NEW_TAB,
@@ -4129,7 +4371,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 }
                 items.push((0, "", false));
                 items.push((3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded));
-                items.push((4, "Đóng tab & tiến trình", true));
+                items.push((4, if is_web { "Đóng tab" } else { "Đóng tab & tiến trình" }, true));
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
                 let mut msgr_push: Option<(Vec<(Rc<RefCell<WebTabSlot>>, bool)>, crate::webview::WebOptConfig)> = None;
                 {
@@ -4767,6 +5009,10 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_INPUT => {
+            crate::webview::handle_raw_mouse_input(hwnd, lparam);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_LBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -4826,6 +5072,24 @@ unsafe extern "system" fn hub_wnd_proc(
                 let (x, y) = app.phys_to_dip(px, py);
                 if let Some(i) = app.layout.tab_rects.iter().position(|&r| pt_in_rect(r, x, y)) {
                     app.close_tab_at(i, false);
+                } else if app.active_tab.is_none()
+                    && app.page_index == 0
+                    && y >= D2dTheme::TAB_BAR_H
+                {
+                    let lo = app.layout.clone();
+                    for i in 0..lo.app_card_rects.len() {
+                        if pt_in_rect(lo.app_card_rects[i], x, y)
+                            && !pt_in_rect(lo.app_more_rects[i], x, y)
+                            && !pt_in_rect(lo.app_update_rects[i], x, y)
+                        {
+                            if let Some(entry) = app.config.apps.get(i).cloned() {
+                                if entry.is_web_app() {
+                                    app.open_web_app_in_background(&entry);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             return LRESULT(0);
@@ -5261,6 +5525,19 @@ unsafe extern "system" fn hub_wnd_proc(
                 }
             } else {
                 let _ = PostMessageW(hwnd, WM_WEBVIEW_COSMETIC_PICKED, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_WEBVIEW_NEW_TAB => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if !app.torn_down {
+                    let reqs = app.web_engine.take_pending_new_tabs();
+                    for req in reqs {
+                        app.open_web_tab_from_request(req);
+                    }
+                }
+            } else {
+                let _ = PostMessageW(hwnd, WM_WEBVIEW_NEW_TAB, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -5716,4 +5993,55 @@ fn same_catalog_web_url(a: &str, b: &str) -> bool {
     };
     let na = norm(a);
     !na.is_empty() && na == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_web_tab_label_does_not_mislabel_facebook_as_messenger() {
+        let apps = vec![
+            HubAppEntry {
+                id: "web-messenger".into(),
+                name: "Messenger".into(),
+                web_url: "https://www.facebook.com/messages/".into(),
+                category: "Social".into(),
+                ..Default::default()
+            },
+            HubAppEntry {
+                id: "web-facebook".into(),
+                name: "Facebook".into(),
+                web_url: "https://www.facebook.com/".into(),
+                category: "Social".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://www.facebook.com/reel/12345", &apps),
+            ("Facebook".to_string(), "Social".to_string())
+        );
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://www.facebook.com/messages/t/999", &apps),
+            ("Messenger".to_string(), "Social".to_string())
+        );
+        // Even if only web-messenger is configured (without web-facebook), regular Facebook URLs still label "Facebook"!
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://www.facebook.com/photo/?fbid=1", &apps[..1]),
+            ("Facebook".to_string(), "Social".to_string())
+        );
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://music.youtube.com/watch?v=abc", &apps),
+            ("YouTube Music".to_string(), "Music".to_string())
+        );
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://vnexpress.net/tin-tuc", &apps),
+            ("vnexpress.net".to_string(), "Web".to_string())
+        );
+        // Userinfo spoofing must NOT label an attacker host as YouTube!
+        assert_eq!(
+            friendly_web_tab_label_and_category("https://youtube.com:x@evil.com/", &apps),
+            ("evil.com".to_string(), "Web".to_string())
+        );
+    }
 }

@@ -23,8 +23,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2GetProcessExtendedInfosCompletedHandler,
     ICoreWebView2IsDocumentPlayingAudioChangedEventHandler, ICoreWebView2IsMutedChangedEventHandler,
     ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
-    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2PermissionRequestedEventHandler,
-    ICoreWebView2ProcessFailedEventHandler, ICoreWebView2Profile3, ICoreWebView2Settings3,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2PermissionRequestedEventArgs3,
+    ICoreWebView2PermissionRequestedEventHandler, ICoreWebView2ProcessFailedEventHandler,
+    ICoreWebView2Profile3, ICoreWebView2Settings3,
     ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
     ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventHandler,
     ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_20,
@@ -33,6 +34,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_KIND,
     COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
@@ -64,11 +66,22 @@ use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::Com::{CoTaskMemFree, IStream};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::EventRegistrationToken;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_MBUTTON, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetWindowPos, ShowWindow, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetSystemMetrics,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, IDC_ARROW,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
+    SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_USER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN,
 };
 
 pub const WM_WEBVIEW_ENV_READY: u32 = WM_USER + 220;
@@ -83,6 +96,197 @@ pub const WM_WEBVIEW_TAB_SUSPEND_RETRY: u32 = WM_USER + 229;
 pub const WM_WEBVIEW_FOCUS_TAB: u32 = WM_USER + 234;
 pub const WM_WEBVIEW_COSMETIC_PICKED: u32 = WM_USER + 235;
 pub const WM_ADBLOCK_ENGINE_READY: u32 = WM_USER + 236;
+pub const WM_WEBVIEW_NEW_TAB: u32 = WM_USER + 238;
+
+#[derive(Debug, Clone)]
+pub struct NewWebTabRequest {
+    pub source_slot_id: u32,
+    pub url: String,
+    pub activate: bool,
+}
+
+/// OS-kernel Win32 Raw Input mouse tracker for middle-click & Ctrl+Click new-tab intent:
+/// - Zero JavaScript in the page -> 100% immune to page script spoofing, token theft, or iframe reuse!
+/// - Works across top-level documents, same-origin/cross-origin/sandboxed/srcdoc iframes, Shadow DOM, and PDFs!
+/// - Dynamically registered ONLY while a WebView2 tab is active & Hub is foreground (`RIDEV_REMOVE` immediately otherwise -> 0% background CPU!).
+#[derive(Default)]
+struct RawNewTabIntent {
+    down_ms: AtomicU64,
+    down_is_ctrl: AtomicBool,
+    up_ms: AtomicU64,
+    foreground: AtomicBool,
+}
+
+static GLOBAL_NEW_TAB_INTENT: OnceLock<RawNewTabIntent> = OnceLock::new();
+
+fn global_new_tab_intent() -> &'static RawNewTabIntent {
+    GLOBAL_NEW_TAB_INTENT.get_or_init(RawNewTabIntent::default)
+}
+
+impl RawNewTabIntent {
+    fn clear(&self) {
+        self.down_ms.store(0, Ordering::SeqCst);
+        self.down_is_ctrl.store(false, Ordering::SeqCst);
+        self.up_ms.store(0, Ordering::SeqCst);
+        self.foreground.store(false, Ordering::SeqCst);
+    }
+
+    fn on_mouse_buttons(
+        &self,
+        flags: u16,
+        swapped: bool,
+        ctrl_held: bool,
+        shift_held: bool,
+        now_ms: u64,
+    ) {
+        let primary_down = if swapped {
+            RI_MOUSE_RIGHT_BUTTON_DOWN as u16
+        } else {
+            RI_MOUSE_LEFT_BUTTON_DOWN as u16
+        };
+        let primary_up = if swapped {
+            RI_MOUSE_RIGHT_BUTTON_UP as u16
+        } else {
+            RI_MOUSE_LEFT_BUTTON_UP as u16
+        };
+        let mid_down = RI_MOUSE_MIDDLE_BUTTON_DOWN as u16;
+        let mid_up = RI_MOUSE_MIDDLE_BUTTON_UP as u16;
+
+        // Independent bitmask checks (never `else if`) so synthetic combined DOWN|UP packets
+        // (e.g. Precision Touchpad 3-finger tap) transition down -> up cleanly!
+        if (flags & primary_down) != 0 {
+            if ctrl_held {
+                self.down_is_ctrl.store(true, Ordering::SeqCst);
+                self.foreground.store(shift_held, Ordering::SeqCst);
+                self.up_ms.store(0, Ordering::SeqCst);
+                self.down_ms.store(now_ms, Ordering::SeqCst);
+            } else {
+                // Any unmodified primary click anywhere (button/div/link/OAuth/iframe) clears stale intent immediately!
+                self.clear();
+            }
+        }
+        if (flags & primary_up) != 0 {
+            let was_ctrl_down = self.down_is_ctrl.swap(false, Ordering::SeqCst);
+            if ctrl_held {
+                // Covers normal Ctrl+Click, unfocused Ctrl+Click (missed down), AND press-LMB-then-hold-Ctrl!
+                self.foreground.store(shift_held, Ordering::SeqCst);
+                self.down_ms.store(0, Ordering::SeqCst);
+                self.up_ms.store(now_ms, Ordering::SeqCst);
+            } else if was_ctrl_down {
+                // User released Ctrl BEFORE releasing primary button to cancel Ctrl+Click!
+                self.clear();
+            }
+        }
+        if (flags & mid_down) != 0 {
+            self.down_is_ctrl.store(false, Ordering::SeqCst);
+            self.foreground.store(shift_held, Ordering::SeqCst);
+            self.up_ms.store(0, Ordering::SeqCst);
+            self.down_ms.store(now_ms, Ordering::SeqCst);
+        }
+        if (flags & mid_up) != 0 {
+            self.down_is_ctrl.store(false, Ordering::SeqCst);
+            self.foreground.store(shift_held, Ordering::SeqCst);
+            self.down_ms.store(0, Ordering::SeqCst);
+            self.up_ms.store(now_ms, Ordering::SeqCst);
+        }
+    }
+
+    fn take_if_active_with_keys(
+        &self,
+        now_ms: u64,
+        middle_held: bool,
+        ctrl_held: bool,
+        shift_held: bool,
+    ) -> Option<bool> {
+        let down = self.down_ms.load(Ordering::SeqCst);
+        let up = self.up_ms.load(Ordering::SeqCst);
+        let down_ctrl = self.down_is_ctrl.load(Ordering::SeqCst);
+        let recent_up = up != 0 && now_ms.saturating_sub(up) <= 600;
+        let active_down = down != 0
+            && if down_ctrl {
+                ctrl_held
+            } else {
+                middle_held || now_ms.saturating_sub(down) <= 1500
+            };
+        let from_recorded = recent_up || active_down;
+        let saved_fg = self.foreground.swap(false, Ordering::SeqCst);
+        if from_recorded || middle_held || ctrl_held {
+            let fg = (from_recorded && saved_fg) || shift_held;
+            self.down_ms.store(0, Ordering::SeqCst);
+            self.down_is_ctrl.store(false, Ordering::SeqCst);
+            self.up_ms.store(0, Ordering::SeqCst);
+            Some(fg)
+        } else {
+            None
+        }
+    }
+
+    fn take_if_active(&self) -> Option<bool> {
+        let middle_held = unsafe { GetAsyncKeyState(VK_MBUTTON.0 as i32) } < 0;
+        let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+        self.take_if_active_with_keys(now_epoch_ms(), middle_held, ctrl_held, shift_held)
+    }
+}
+
+/// Enables/disables OS Raw Mouse Input strictly while a WebView2 tab is active & RustHub is foreground.
+/// Uses `RIDEV_INPUTSINK` only while foreground because a focused child WebView2 (`msedgewebview2.exe`)
+/// owns the cross-process foreground input thread, and calls `RIDEV_REMOVE` immediately on blur/switch/modal!
+pub fn set_raw_mouse_tracking(hub_hwnd: HWND, enable: bool) {
+    if !enable {
+        global_new_tab_intent().clear();
+    }
+    let dev = [RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+        dwFlags: if enable {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: if enable { hub_hwnd } else { HWND::default() },
+    }];
+    unsafe {
+        let _ = RegisterRawInputDevices(&dev, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
+/// Clears any pending middle-click / Ctrl+Click new-tab intent (called on tab switch / blur / navigation).
+pub fn clear_new_tab_intent() {
+    global_new_tab_intent().clear();
+}
+
+/// Fast zero-allocation `WM_INPUT` mouse button handler (returns immediately on pure mouse moves!).
+pub fn handle_raw_mouse_input(hub_hwnd: HWND, lparam: LPARAM) {
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let got = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            Some(&mut raw as *mut _ as *mut std::ffi::c_void),
+            &mut size,
+            header_sz,
+        )
+    };
+    if got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+    let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+    if flags == 0 {
+        return;
+    }
+    // Strictly ignore stray packets if Hub is no longer foreground (e.g. racing Alt-Tab before RIDEV_REMOVE)
+    if unsafe { GetForegroundWindow() } != hub_hwnd {
+        global_new_tab_intent().clear();
+        return;
+    }
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+    global_new_tab_intent().on_mouse_buttons(flags, swapped, ctrl_held, shift_held, now_epoch_ms());
+}
 
 static NEXT_SLOT_ID: AtomicU32 = AtomicU32::new(1);
 static WEB_HOST_CLS_ONCE: std::sync::Once = std::sync::Once::new();
@@ -94,6 +298,31 @@ unsafe extern "system" fn web_host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        // Seed middle-click / Ctrl+Click intent immediately when the user clicks directly into an
+        // unfocused WebView2 pane (covers unfocused 3-finger touchpad tap & fast clicks before RIDEV_INPUTSINK activates!).
+        // HIWORD(lparam) is already the logical button message (WM_LBUTTONDOWN / WM_MBUTTONDOWN).
+        let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
+        let ctrl_held = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+        let shift_held = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+        if mouse_msg == WM_MBUTTONDOWN {
+            global_new_tab_intent().on_mouse_buttons(
+                RI_MOUSE_MIDDLE_BUTTON_DOWN as u16,
+                false,
+                ctrl_held,
+                shift_held,
+                now_epoch_ms(),
+            );
+        } else if mouse_msg == WM_LBUTTONDOWN {
+            global_new_tab_intent().on_mouse_buttons(
+                RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+                false,
+                ctrl_held,
+                shift_held,
+                now_epoch_ms(),
+            );
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -473,6 +702,8 @@ pub struct WebTabSlot {
     pub suspend_gen: Arc<AtomicU32>,
     pub suspend_failed_at: Arc<Mutex<Option<Instant>>>,
     pub visible_atomic: Arc<AtomicBool>,
+    pub was_ever_visible: Arc<AtomicBool>,
+    pub is_ephemeral: bool,
     pub is_muted: bool,
     pub is_playing_audio: bool,
     pub is_fullscreen: bool,
@@ -517,6 +748,9 @@ impl WebTabSlot {
             let mut b = slot.borrow_mut();
             let show_now = b.visible && b.webview.is_some() && b.error.is_none();
             b.visible_atomic.store(b.visible, Ordering::SeqCst);
+            if show_now && !b.closed {
+                b.was_ever_visible.store(true, Ordering::SeqCst);
+            }
             let w = (b.bounds.right - b.bounds.left).max(1);
             let h = (b.bounds.bottom - b.bounds.top).max(1);
             let valid_size = w > 1 && h > 1;
@@ -951,6 +1185,25 @@ impl WebTabSlot {
         }
     }
 
+    /// Non-COM snapshot of this tab's live navigated URL/host for favicon lookup (updates cleanly after redirects!).
+    pub fn live_favicon_url_rc(slot: &Rc<RefCell<WebTabSlot>>) -> String {
+        let b = slot.borrow();
+        let h = b.current_host.borrow().clone();
+        if *b.is_messenger_tab.borrow()
+            && (!b.is_ephemeral
+                || h.is_empty()
+                || matches!(h.as_str(), "messenger.com" | "www.messenger.com" | "m.messenger.com")
+                || adblock::host_matches_domain(&h, "facebook.com"))
+        {
+            return "https://www.messenger.com".to_string();
+        }
+        if !h.is_empty() {
+            format!("https://{h}")
+        } else {
+            b.url.clone()
+        }
+    }
+
     /// Non-COM snapshot of this tab's live AdBlock state: (current_host, blocked_count, recent_blocked_items, filter_mode_label).
     pub fn adblock_snapshot_rc(slot: &Rc<RefCell<WebTabSlot>>) -> (String, u32, Vec<String>, &'static str) {
         let b = slot.borrow();
@@ -1227,7 +1480,7 @@ impl WebTabSlot {
         opt: &WebOptConfig,
         reload_after: bool,
     ) {
-        let (wv, doc_ids, doc_gen, filter_mode, host_cell, is_msgr) = {
+        let (wv, doc_ids, doc_gen, filter_mode, host_cell, is_msgr, is_ephemeral, skip_bg_defer) = {
             let b = slot.borrow();
             if b.closed {
                 return;
@@ -1249,6 +1502,8 @@ impl WebTabSlot {
                 b.filter_mode.clone(),
                 b.current_host.clone(),
                 is_msgr,
+                b.is_ephemeral,
+                b.was_ever_visible.load(Ordering::Relaxed),
             )
         };
         let host = {
@@ -1268,7 +1523,16 @@ impl WebTabSlot {
         };
         unsafe {
             sync_web_resource_filters(&wv, &filter_mode, site_adblock_on, &host);
-            register_document_start_script(&wv, opt, is_msgr, doc_ids, doc_gen, post_action);
+            register_document_start_script(
+                &wv,
+                opt,
+                is_msgr,
+                is_ephemeral,
+                skip_bg_defer,
+                doc_ids,
+                doc_gen,
+                post_action,
+            );
         }
         if !reload_after {
             let wl_json = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
@@ -1395,6 +1659,7 @@ pub struct SharedWebEngine {
     opts: Rc<RefCell<WebOptConfig>>,
     sb_queue: Arc<Mutex<VecDeque<(String, String)>>>,
     cosmetic_queue: Arc<Mutex<VecDeque<(String, String)>>>,
+    new_tab_queue: Arc<Mutex<VecDeque<NewWebTabRequest>>>,
     web_eff_gen: Arc<AtomicU32>,
     web_eff_lock: Arc<Mutex<()>>,
 }
@@ -1415,6 +1680,7 @@ impl SharedWebEngine {
             opts: Rc::new(RefCell::new(WebOptConfig::from_hub_config(cfg))),
             sb_queue: Arc::new(Mutex::new(VecDeque::new())),
             cosmetic_queue: Arc::new(Mutex::new(VecDeque::new())),
+            new_tab_queue: Arc::new(Mutex::new(VecDeque::new())),
             web_eff_gen: Arc::new(AtomicU32::new(0)),
             web_eff_lock: Arc::new(Mutex::new(())),
         }
@@ -1704,6 +1970,16 @@ impl SharedWebEngine {
         out
     }
 
+    pub fn take_pending_new_tabs(&self) -> Vec<NewWebTabRequest> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.new_tab_queue.lock() {
+            while let Some(item) = q.pop_front() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     pub fn update_options(&self, cfg: &HubConfig) {
         *self.opts.borrow_mut() = WebOptConfig::from_hub_config(cfg);
         ensure_adblock_warmed_if_enabled(cfg.web_adblock_enabled, self.hub_hwnd);
@@ -1753,6 +2029,7 @@ impl SharedWebEngine {
         parent_hwnd: HWND,
         bounds: RECT,
         visible: bool,
+        is_ephemeral: bool,
     ) -> Rc<RefCell<WebTabSlot>> {
         // Create dark child host HIDDEN initially so hub_hwnd's Direct2D "Đang mở..." loading & Error/Retry UI
         // is never obscured by a blank child window before WebView2 finishes initializing!
@@ -1815,6 +2092,8 @@ impl SharedWebEngine {
             suspend_gen: Arc::new(AtomicU32::new(0)),
             suspend_failed_at: Arc::new(Mutex::new(None)),
             visible_atomic: Arc::new(AtomicBool::new(visible)),
+            was_ever_visible: Arc::new(AtomicBool::new(false)),
+            is_ephemeral,
             is_muted: false,
             is_playing_audio: false,
             is_fullscreen: false,
@@ -2006,6 +2285,7 @@ impl SharedWebEngine {
         let env_cb = env.clone();
         let sb_queue_cb = self.sb_queue.clone();
         let cosmetic_queue_cb = self.cosmetic_queue.clone();
+        let new_tab_queue_cb = self.new_tab_queue.clone();
         let bpid_cb = self.browser_pid.clone();
 
         let handler: ICoreWebView2CreateCoreWebView2ControllerCompletedHandler =
@@ -2028,6 +2308,9 @@ impl SharedWebEngine {
                         b.recent_blocked.clone(),
                         b.last_block_notify_ms.clone(),
                         b.picker_armed.clone(),
+                        b.was_ever_visible.clone(),
+                        b.is_ephemeral,
+                        b.visible_atomic.clone(),
                     )
                 };
                 if snap.0 {
@@ -2063,6 +2346,9 @@ impl SharedWebEngine {
                     let recent_blocked = snap.11;
                     let last_block_notify_ms = snap.12;
                     let picker_armed = snap.13;
+                    let was_ever_visible = snap.14;
+                    let is_ephemeral = snap.15;
+                    let visible_atomic = snap.16;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -2134,17 +2420,22 @@ impl SharedWebEngine {
                                 recent_blocked.clone(),
                                 picker_armed.clone(),
                                 msgr_unread.clone(),
+                                visible_atomic.clone(),
+                                is_ephemeral,
                                 slot_id,
                                 hub,
                             );
 
-                            // 3. Keep regular target="_blank" links inside tab while dropping ad popups, allowing OAuth/Call popups,
-                            //    and opening external non-chat links from dedicated Messenger tabs externally!
+                            // 3. Open middle-click / Ctrl+Click links in a new Shared-WebView2 Hub tab (OS Raw Input),
+                            //    keep regular target="_blank" links cleanly inside the tab (or external for Messenger non-chat),
+                            //    drop ad popups, and preserve OAuth/Call popups!
                             attach_new_window_handler(
                                 &wv,
                                 opts_cb.clone(),
                                 cached_host.clone(),
                                 is_messenger_cell.clone(),
+                                visible_atomic,
+                                new_tab_queue_cb.clone(),
                                 blocked_count.clone(),
                                 recent_blocked.clone(),
                                 last_block_notify_ms.clone(),
@@ -2170,8 +2461,15 @@ impl SharedWebEngine {
                                 last_block_notify_ms,
                             );
 
-                            // 5. Same-site HTTPS notification (app origin only) / autoplay / user-gesture clipboard permission handler
-                            attach_permission_handler(&wv, origin_host_cell.clone(), cached_host.clone(), is_messenger_cell.clone());
+                            // 5. Same-site HTTPS notification (configured app origin only) / visible-tab autoplay / user-gesture clipboard permission handler
+                            attach_permission_handler(
+                                &wv,
+                                origin_host_cell.clone(),
+                                cached_host.clone(),
+                                is_messenger_cell.clone(),
+                                was_ever_visible,
+                                is_ephemeral,
+                            );
 
                             // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
@@ -2193,6 +2491,8 @@ impl SharedWebEngine {
                                 &wv,
                                 &cur_opt,
                                 is_msgr_now,
+                                is_ephemeral,
+                                false,
                                 doc_ids,
                                 doc_gen,
                                 PostScriptAction::Navigate(slot_cb.clone()),
@@ -2265,10 +2565,13 @@ enum PostScriptAction {
     Reload,
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn register_document_start_script(
     wv: &ICoreWebView2,
     opt: &WebOptConfig,
     is_messenger_tab: bool,
+    is_ephemeral: bool,
+    skip_bg_defer: bool,
     script_ids_cell: Rc<RefCell<Vec<String>>>,
     gen_cell: Rc<RefCell<u32>>,
     post_action: PostScriptAction,
@@ -2283,7 +2586,7 @@ unsafe fn register_document_start_script(
         let w_old = to_wide(&old_id);
         let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(w_old.as_ptr()));
     }
-    let boot_js = build_document_start_script(opt, is_messenger_tab);
+    let boot_js = build_document_start_script(opt, is_messenger_tab, is_ephemeral, skip_bg_defer);
     let boot_w = to_wide(&boot_js);
     let ids_cb = script_ids_cell;
     let gen_cb = gen_cell;
@@ -2540,6 +2843,8 @@ unsafe fn attach_cosmetic_and_source_tracker(
     recent_blocked: Arc<Mutex<VecDeque<String>>>,
     picker_armed: Arc<AtomicBool>,
     msgr_unread: Arc<AtomicI32>,
+    visible_atomic: Arc<AtomicBool>,
+    is_ephemeral: bool,
     slot_id: u32,
     hub_hwnd: HWND,
 ) {
@@ -2570,10 +2875,26 @@ unsafe fn attach_cosmetic_and_source_tracker(
                         if let Ok(mut q) = nav_start_rec.lock() {
                             q.clear();
                         }
-                        *nav_start_host.borrow_mut() = h.clone();
+                        let host_changed = {
+                            let mut prev = nav_start_host.borrow_mut();
+                            if *prev != h {
+                                *prev = h.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         if let Some(wv_cb) = sender {
                             let ab_on = nav_start_opts.borrow().is_adblock_active_for_host(&h);
                             sync_web_resource_filters(&wv_cb, &nav_start_mode, ab_on, &h);
+                        }
+                        if is_ephemeral && host_changed {
+                            let _ = PostMessageW(
+                                hub_hwnd,
+                                favicon::WM_FAVICON_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                         if had > 0 {
                             let _ = PostMessageW(
@@ -2593,12 +2914,18 @@ unsafe fn attach_cosmetic_and_source_tracker(
 
     // Reset per-document state ONLY when a new document actually commits (ContentLoading),
     // never on file downloads or canceled navigations that leave the current Messenger/web page loaded!
+    // Guard GLOBAL_NEW_TAB_INTENT clear by `visible_atomic` so background tabs finishing loads NEVER wipe
+    // a rapid middle-click / Ctrl+Click in the user's active tab!
     let load_picker = picker_armed;
     let load_msgr_unread = msgr_unread;
+    let load_visible = visible_atomic;
     let content_loading_handler: ICoreWebView2ContentLoadingEventHandler =
         ContentLoadingEventHandler::create(Box::new(move |_sender, _args| {
             load_picker.store(false, Ordering::SeqCst);
             load_msgr_unread.store(-1, Ordering::Relaxed);
+            if load_visible.load(Ordering::Relaxed) {
+                global_new_tab_intent().clear();
+            }
             Ok(())
         }));
     let mut tok_cl = EventRegistrationToken::default();
@@ -2629,6 +2956,14 @@ unsafe fn attach_cosmetic_and_source_tracker(
                     let ab_enabled = cur_opt.is_adblock_active_for_host(&new_host);
                     sync_web_resource_filters(&wv, &mode_src, ab_enabled, &new_host);
                     inject_cosmetic_css(&wv, &new_host, &cur_opt);
+                    if is_ephemeral {
+                        let _ = PostMessageW(
+                            hub_hwnd,
+                            favicon::WM_FAVICON_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                     let _ = PostMessageW(
                         hub_hwnd,
                         WM_WEBVIEW_TAB_STATE,
@@ -2676,9 +3011,25 @@ unsafe fn attach_cosmetic_and_source_tracker(
             let cur_opt = opts.borrow().clone();
             let host = current_webview_host(&wv);
             if !host.is_empty() {
-                *cached_host.borrow_mut() = host.clone();
+                let host_changed = {
+                    let mut prev = cached_host.borrow_mut();
+                    if *prev != host {
+                        *prev = host.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
                 let enabled = cur_opt.is_adblock_active_for_host(&host);
                 sync_web_resource_filters(&wv, &mode_nav, enabled, &host);
+                if is_ephemeral && host_changed {
+                    let _ = PostMessageW(
+                        hub_hwnd,
+                        favicon::WM_FAVICON_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
             inject_cosmetic_css(&wv, &host, &cur_opt);
             let _ = PostMessageW(
@@ -2987,7 +3338,110 @@ unsafe fn attach_process_failed_handler(
     let _ = wv.add_ProcessFailed(&handler, &mut token);
 }
 
-/// Keep normal `target="_blank"` clicks cleanly inside the Hub tab (preserving Alt+Left & ABPVN AdBlock),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupUrlKind {
+    Call,
+    TrustedIdp,
+    GenericOAuth,
+    Regular,
+}
+
+fn path_matches_segment(path: &str, seg: &str) -> bool {
+    path == seg || path.strip_prefix(seg).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Strictly classifies `NewWindowRequested` URLs using anchored host + path-segment parsing (never query strings
+/// and never open domain/path prefixes!) so ad domains like `accounts.google.adserver.evil/pop`,
+/// `adserver.evil/pop?x=/oauth`, or `facebook.com/callofduty` are classified cleanly and safely.
+fn classify_popup_url(lower_url: &str) -> PopupUrlKind {
+    let rest = if let Some(r) = lower_url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower_url.strip_prefix("http://") {
+        r
+    } else {
+        return PopupUrlKind::Regular;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    let host_port = auth.rsplit('@').next().unwrap_or(auth);
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim_end_matches('.');
+    if host.is_empty() {
+        return PopupUrlKind::Regular;
+    }
+    let after_auth = &rest[auth_end..];
+    let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+    let path = &after_auth[..path_end];
+
+    let is_meta_call_host = adblock::host_matches_domain(host, "messenger.com")
+        || adblock::host_matches_domain(host, "facebook.com")
+        || adblock::host_matches_domain(host, "instagram.com");
+    if is_meta_call_host
+        && (path_matches_segment(path, "/groupcall")
+            || path_matches_segment(path, "/videocall")
+            || path_matches_segment(path, "/call"))
+    {
+        return PopupUrlKind::Call;
+    }
+
+    let is_idp_host = matches!(
+        host,
+        "accounts.google.com"
+            | "accounts.google.com.vn"
+            | "accounts.google.co.uk"
+            | "accounts.google.co.jp"
+            | "accounts.google.de"
+            | "accounts.google.fr"
+            | "accounts.google.ca"
+            | "accounts.google.com.au"
+            | "accounts.google.co.in"
+            | "accounts.google.co.kr"
+            | "accounts.google.com.tw"
+            | "accounts.google.com.sg"
+            | "accounts.youtube.com"
+            | "oauth2.googleapis.com"
+            | "myaccount.google.com"
+            | "appleid.apple.com"
+            | "login.live.com"
+            | "login.microsoftonline.com"
+            | "id.zalo.me"
+            | "accounts.spotify.com"
+    );
+    let is_idp_path = (adblock::host_matches_domain(host, "google.com")
+        && path_matches_segment(path, "/gsi"))
+        || (adblock::host_matches_domain(host, "github.com")
+            && path_matches_segment(path, "/login"))
+        || (adblock::host_matches_domain(host, "facebook.com")
+            && (path_matches_segment(path, "/login")
+                || path == "/login.php"
+                || path == "/dialog/oauth"
+                || path.ends_with("/dialog/oauth")
+                || path.contains("/dialog/oauth/")))
+        || (adblock::host_matches_domain(host, "messenger.com")
+            && path_matches_segment(path, "/login"))
+        || (adblock::host_matches_domain(host, "instagram.com")
+            && path_matches_segment(path, "/accounts/login"));
+    if is_idp_host || is_idp_path {
+        return PopupUrlKind::TrustedIdp;
+    }
+
+    if host.starts_with("oauth.")
+        || path_matches_segment(path, "/oauth")
+        || path_matches_segment(path, "/oauth2")
+        || path.contains("/oauth/")
+        || path.contains("/oauth2/")
+    {
+        return PopupUrlKind::GenericOAuth;
+    }
+    PopupUrlKind::Regular
+}
+
+/// Open middle-click / Ctrl+Click links in a new Shared-WebView2 Hub tab (OS Raw Input),
+/// keep normal `target="_blank"` left-clicks cleanly inside the Hub tab (or external browser for Messenger non-chat),
 /// silently drop ad-domain popups via the AdBlock engine, and let OAuth sign-in / Messenger call windows open natively.
 #[allow(clippy::too_many_arguments)]
 unsafe fn attach_new_window_handler(
@@ -2995,6 +3449,8 @@ unsafe fn attach_new_window_handler(
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     is_messenger_cell: Rc<RefCell<bool>>,
+    visible_atomic: Arc<AtomicBool>,
+    new_tab_queue: Arc<Mutex<VecDeque<NewWebTabRequest>>>,
     blocked_count: Arc<AtomicU32>,
     recent_blocked: Arc<Mutex<VecDeque<String>>>,
     last_notify_ms: Arc<AtomicU64>,
@@ -3016,56 +3472,69 @@ unsafe fn attach_new_window_handler(
             let mut is_user = BOOL(0);
             let _ = args.IsUserInitiated(&mut is_user);
             let user_initiated = is_user.as_bool();
+            let is_visible = visible_atomic.load(Ordering::Relaxed);
 
             let lower = uri.to_ascii_lowercase();
-            // Gate blank/empty popups strictly on user interaction so script-triggered about:blank popunders are dropped!
-            let allow_native_popup =
-                ((lower.is_empty() || lower.starts_with("about:blank")) && user_initiated)
-                    || lower.contains("accounts.google.")
-                    || lower.contains("accounts.youtube.com")
-                    || lower.contains("oauth2.googleapis.com")
-                    || lower.contains("myaccount.google.com")
-                    || lower.contains("/oauth")
-                    || lower.contains("oauth.")
-                    || lower.contains("/gsi/")
-                    || lower.contains("appleid.apple.com")
-                    || lower.contains("login.live.com")
-                    || lower.contains("login.microsoftonline.com")
-                    || lower.contains("github.com/login")
-                    || lower.contains("facebook.com/login")
-                    || lower.contains("messenger.com/login")
-                    || lower.contains("instagram.com/accounts/login")
-                    || lower.contains("id.zalo.me")
-                    || lower.contains("accounts.spotify.com")
-                    || lower.contains("/groupcall")
-                    || lower.contains("messenger.com/call")
-                    || lower.contains("facebook.com/call")
-                    || lower.contains("instagram.com/call");
+            let popup_kind = classify_popup_url(&lower);
+            let new_tab_intent = global_new_tab_intent();
 
-            if !allow_native_popup {
-                let doc_host = cached_host.borrow().clone();
-                let ab_active = opts.borrow().is_adblock_active_for_host(&doc_host);
-                // Silently drop unsolicited script-triggered popups/popunders without hijacking the active tab!
-                if !user_initiated {
-                    let _ = args.SetHandled(true);
-                    if ab_active {
-                        let lbl = if uri.is_empty() {
-                            "popup:about:blank".to_string()
-                        } else {
-                            format!("popup:{uri}")
-                        };
-                        record_tab_block_hit(
-                            &blocked_count,
-                            &recent_blocked,
-                            &last_notify_ms,
-                            slot_id,
-                            hub_hwnd,
-                            &lbl,
-                        );
+            // Always preserve native popup windows for user-initiated about:blank and anchored Meta call windows.
+            if user_initiated
+                && (lower.is_empty()
+                    || lower.starts_with("about:blank")
+                    || popup_kind == PopupUrlKind::Call)
+            {
+                if is_visible {
+                    new_tab_intent.clear();
+                }
+                return Ok(());
+            }
+
+            let mut has_size = BOOL(0);
+            if let Ok(wf) = args.WindowFeatures() {
+                let _ = wf.HasSize(&mut has_size);
+            }
+            let is_sized_popup = has_size.as_bool();
+
+            let doc_host = cached_host.borrow().clone();
+            let ab_active = opts.borrow().is_adblock_active_for_host(&doc_host);
+
+            if !user_initiated {
+                // Only strictly anchored TrustedIdp hosts (or Meta Call popups spawned by a Meta page!)
+                // may open async post-click popups; unsolicited GenericOAuth/third-party popups are dropped!
+                let is_meta_doc = adblock::host_matches_domain(&doc_host, "messenger.com")
+                    || adblock::host_matches_domain(&doc_host, "facebook.com")
+                    || adblock::host_matches_domain(&doc_host, "instagram.com");
+                if popup_kind == PopupUrlKind::TrustedIdp
+                    || (popup_kind == PopupUrlKind::Call && is_meta_doc)
+                {
+                    if is_visible {
+                        new_tab_intent.clear();
                     }
                     return Ok(());
                 }
-                if lower.starts_with("http://") || lower.starts_with("https://") {
+                let _ = args.SetHandled(true);
+                if ab_active {
+                    let lbl = if uri.is_empty() {
+                        "popup:about:blank".to_string()
+                    } else {
+                        format!("popup:{uri}")
+                    };
+                    record_tab_block_hit(
+                        &blocked_count,
+                        &recent_blocked,
+                        &last_notify_ms,
+                        slot_id,
+                        hub_hwnd,
+                        &lbl,
+                    );
+                }
+                return Ok(());
+            }
+
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                // Run AdBlock $popup filter on Regular AND GenericOAuth hosts (never lets `adserver.evil/oauth.html` bypass!)
+                if popup_kind != PopupUrlKind::TrustedIdp {
                     let block_popup = if ab_active {
                         adblock::get_or_load_engine().should_block(
                             &uri,
@@ -3077,6 +3546,9 @@ unsafe fn attach_new_window_handler(
                         false
                     };
                     if block_popup {
+                        if is_visible {
+                            new_tab_intent.clear();
+                        }
                         let _ = args.SetHandled(true);
                         record_tab_block_hit(
                             &blocked_count,
@@ -3086,35 +3558,78 @@ unsafe fn attach_new_window_handler(
                             hub_hwnd,
                             &format!("popup:{uri}"),
                         );
-                    } else {
-                        // Preserve window.opener for explicit user-initiated sized dialogs (e.g. window.open(..., "width=500,height=700")),
-                        // while keeping regular target="_blank" link clicks inside the Hub tab!
-                        let mut has_size = BOOL(0);
-                        if let Ok(wf) = args.WindowFeatures() {
-                            let _ = wf.HasSize(&mut has_size);
-                        }
-                        if !has_size.as_bool() {
-                            let _ = args.SetHandled(true);
-                            // Dedicated Messenger tabs stay locked to chats: non-chat posts/reels/external links
-                            // open cleanly in the default browser (exact fMess UX) instead of hijacking the chat pane!
-                            if *is_messenger_cell.borrow() && !messenger::is_messenger_in_app_url(&uri) {
-                                let open_verb = to_wide("open");
-                                let wuri = to_wide(&uri);
-                                let _ = ShellExecuteW(
-                                    HWND::default(),
-                                    PCWSTR(open_verb.as_ptr()),
-                                    PCWSTR(wuri.as_ptr()),
-                                    PCWSTR::null(),
-                                    PCWSTR::null(),
-                                    SW_SHOWNORMAL,
-                                );
-                            } else {
-                                let wuri = to_wide(&uri);
-                                let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
-                            }
-                        }
+                        return Ok(());
                     }
                 }
+                if !is_sized_popup {
+                    // Explicit user middle-click / Ctrl+Click on non-sized http(s) links in the visible tab
+                    // opens a new RustHub tab (even on URLs like Wikipedia /OAuth or GitHub OAuth docs!).
+                    if is_visible {
+                        if let Some(activate_fg) = new_tab_intent.take_if_active() {
+                            let _ = args.SetHandled(true);
+                            if uri.len() <= 8192 {
+                                let pushed = if let Ok(mut q) = new_tab_queue.lock() {
+                                    if q.len() < 12 {
+                                        q.push_back(NewWebTabRequest {
+                                            source_slot_id: slot_id,
+                                            url: uri,
+                                            activate: activate_fg,
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if pushed {
+                                    let _ = PostMessageW(
+                                        hub_hwnd,
+                                        WM_WEBVIEW_NEW_TAB,
+                                        WPARAM(slot_id as usize),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if matches!(popup_kind, PopupUrlKind::TrustedIdp | PopupUrlKind::GenericOAuth) {
+                        if is_visible {
+                            new_tab_intent.clear();
+                        }
+                        return Ok(());
+                    }
+                    let _ = args.SetHandled(true);
+                    let doc_is_messenger = *is_messenger_cell.borrow()
+                        && (doc_host.is_empty()
+                            || matches!(
+                                doc_host.as_str(),
+                                "messenger.com" | "www.messenger.com" | "m.messenger.com"
+                            )
+                            || adblock::host_matches_domain(&doc_host, "facebook.com"));
+                    if doc_is_messenger && !messenger::is_messenger_in_app_url(&uri) {
+                        // Dedicated Messenger tabs stay locked to chats on normal left-click:
+                        // non-chat posts/reels/external links open cleanly in the default browser (exact fMess UX)!
+                        let open_verb = to_wide("open");
+                        let wuri = to_wide(&uri);
+                        let _ = ShellExecuteW(
+                            HWND::default(),
+                            PCWSTR(open_verb.as_ptr()),
+                            PCWSTR(wuri.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    } else {
+                        let wuri = to_wide(&uri);
+                        let _ = wv.Navigate(PCWSTR(wuri.as_ptr()));
+                    }
+                } else if is_visible {
+                    new_tab_intent.clear();
+                }
+            } else if is_visible {
+                new_tab_intent.clear();
             }
             Ok(())
         }));
@@ -3130,6 +3645,8 @@ unsafe fn attach_permission_handler(
     origin_host_cell: Rc<RefCell<String>>,
     cached_host: Rc<RefCell<String>>,
     is_messenger_cell: Rc<RefCell<bool>>,
+    was_ever_visible: Arc<AtomicBool>,
+    is_ephemeral: bool,
 ) {
     let handler: ICoreWebView2PermissionRequestedEventHandler =
         PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
@@ -3170,10 +3687,37 @@ unsafe fn attach_permission_handler(
                     && adblock::same_registrable_site(&req_host, &app_origin_host));
             let mut is_user = BOOL(0);
             let _ = args.IsUserInitiated(&mut is_user);
-            let allow = (kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS && is_configured_app_site)
-                || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
-                || (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ && is_user.as_bool());
-            if allow {
+            let user_initiated = is_user.as_bool();
+            let ever_vis = was_ever_visible.load(Ordering::Relaxed);
+            let args3 = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>().ok();
+
+            if kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY {
+                // Never persist per-site Autoplay in SharedWebView2 profile, and NEVER write DENY
+                // unless SetSavesInProfile(false) succeeded (prevents poisoning older WebView2 runtimes!).
+                let no_save_ok = args3
+                    .as_ref()
+                    .map(|a3| a3.SetSavesInProfile(false).is_ok())
+                    .unwrap_or(false);
+                if ever_vis || *is_messenger_cell.borrow() {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                } else if no_save_ok {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+            } else if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                if !is_ephemeral && is_configured_app_site {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                } else if !user_initiated && (is_ephemeral || !ever_vis) {
+                    // Suppress unsolicited notification prompts from hidden/ephemeral background tabs
+                    // strictly when SetSavesInProfile(false) succeeds so primary sites are never poisoned!
+                    let no_save_ok = args3
+                        .as_ref()
+                        .map(|a3| a3.SetSavesInProfile(false).is_ok())
+                        .unwrap_or(false);
+                    if no_save_ok {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                }
+            } else if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ && user_initiated {
                 let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
             }
             Ok(())
@@ -3472,7 +4016,12 @@ fn inject_cosmetic_css(wv: &ICoreWebView2, host: &str, opt: &WebOptConfig) {
     }
 }
 
-fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> String {
+fn build_document_start_script(
+    opt: &WebOptConfig,
+    is_messenger_tab: bool,
+    is_ephemeral: bool,
+    skip_bg_defer: bool,
+) -> String {
     let codec_lit = serde_json::to_string(&opt.yt_codec_mode).unwrap_or_else(|_| "\"BlockAv1\"".into());
     let wl_lit = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
     let mut script = format!(
@@ -3488,11 +4037,157 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     return false;
   }}
   window.__RH_OPT = {{ adblock: ({adblock} && !__rhIsSitePaused()), sponsorblock: {sponsorblock}, codec: {codec}, optMedia: {opt_media}, autoHd: {auto_hd} }};
+  // Never latch __RH_BOOTSTRAPPED on initial empty `about:blank` iframes so reused same-origin
+  // LocalDOMWindow transitions to real HTTP(S) documents still bootstrap cleanly!
+  var _rhProto = '';
+  try {{ _rhProto = String(location && location.protocol || ''); }} catch(e) {{}}
+  if (_rhProto !== 'http:' && _rhProto !== 'https:') return;
   if (window.__RH_BOOTSTRAPPED) {{
     if (window.__rhApplyOpt) window.__rhApplyOpt();
     return;
   }}
   window.__RH_BOOTSTRAPPED = true;
+  var isMessengerTab = {is_msgr};
+  var isEphemeralTab = {is_ephemeral};
+
+  // 0. Chrome/Edge-identical background-tab autoplay deferral: tabs opened hidden in the background
+  //     stay silent until first viewed (never blares audio over active tab, never clobbers Messenger chimes,
+  //     and never re-arms on background reloads of previously viewed tabs!).
+  (function() {{
+    var skipBgDefer = {skip_bg_defer};
+    if (isMessengerTab || skipBgDefer || typeof HTMLMediaElement === 'undefined' || !HTMLMediaElement.prototype) return;
+    var alreadyVis = false;
+    try {{ alreadyVis = sessionStorage.getItem('__rh_ever_vis') === '1'; }} catch(e) {{}}
+    if (!document.hidden) {{
+      try {{ sessionStorage.setItem('__rh_ever_vis', '1'); }} catch(e) {{}}
+      return;
+    }}
+    if (alreadyVis) return;
+
+    var deferring = true;
+    var deferred = []; // Array of {{ el, resolvers, rejectors }}
+    var origPlay = HTMLMediaElement.prototype.play;
+    function upsertDeferred(el, res, rej) {{
+      if (!el) return;
+      var entry = null;
+      for (var i = 0; i < deferred.length; i++) {{
+        if (deferred[i].el === el) {{
+          entry = deferred.splice(i, 1)[0];
+          break;
+        }}
+      }}
+      if (!entry) entry = {{ el: el, resolvers: [], rejectors: [] }};
+      if (res) entry.resolvers.push(res);
+      if (rej) entry.rejectors.push(rej);
+      deferred.push(entry);
+      if (deferred.length > 10) {{
+        var dropped = deferred.shift();
+        if (dropped) {{
+          for (var j = 0; j < dropped.resolvers.length; j++) {{
+            try {{ dropped.resolvers[j](); }} catch(e) {{}}
+          }}
+        }}
+      }}
+    }}
+    var deferPlay = function() {{
+      var self = this;
+      if (deferring && document.hidden && !self.srcObject) {{
+        try {{ if (!self.paused) self.pause(); }} catch(e) {{}}
+        return new Promise(function(resolve, reject) {{
+          upsertDeferred(self, resolve, reject);
+        }});
+      }}
+      return origPlay.apply(self, arguments);
+    }};
+    HTMLMediaElement.prototype.play = deferPlay;
+    function onHiddenPlay(ev) {{
+      if (!deferring || !document.hidden) return;
+      var el = ev && ev.target;
+      if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') && !el.srcObject) {{
+        upsertDeferred(el, null, null);
+        try {{ el.pause(); }} catch(e) {{}}
+      }}
+    }}
+    function settleEntry(entry, err) {{
+      var list = err ? entry.rejectors : entry.resolvers;
+      for (var i = 0; i < list.length; i++) {{
+        try {{ list[i](err); }} catch(e) {{}}
+      }}
+    }}
+    function onFirstVisible() {{
+      if (!deferring || document.hidden) return;
+      deferring = false;
+      try {{ sessionStorage.setItem('__rh_ever_vis', '1'); }} catch(e) {{}}
+      // Only restore prototype if no downstream wrapper chained on top of deferPlay!
+      try {{ if (HTMLMediaElement.prototype.play === deferPlay) HTMLMediaElement.prototype.play = origPlay; }} catch(e) {{}}
+      document.removeEventListener('play', onHiddenPlay, true);
+      document.removeEventListener('playing', onHiddenPlay, true);
+      document.removeEventListener('visibilitychange', onFirstVisible, true);
+      var list = deferred.slice();
+      deferred.length = 0;
+      if (!list.length) return;
+      setTimeout(function() {{
+        if (document.hidden) {{
+          for (var k = 0; k < list.length; k++) settleEntry(list[k], null);
+          return;
+        }}
+        var mainYt = document.querySelector('#movie_player video.html5-main-video, #shorts-player video.html5-main-video');
+        var chosen = null;
+        if (mainYt) {{
+          for (var i = 0; i < list.length; i++) {{
+            if (list[i].el === mainYt) {{ chosen = list[i]; break; }}
+          }}
+        }}
+        if (!chosen) {{
+          // Prefer unmuted audio/visible video first, then prominent visible video (works for position:fixed & FB/IG muted Reels!)
+          for (var pass = 0; pass < 2 && !chosen; pass++) {{
+            for (var i = list.length - 1; i >= 0; i--) {{
+              var el = list[i].el;
+              if (!el) continue;
+              if (el.tagName === 'AUDIO') {{
+                if (pass === 0 && !el.muted && el.volume > 0) {{ chosen = list[i]; break; }}
+                if (pass === 1) {{ chosen = list[i]; break; }}
+                continue;
+              }}
+              if (!el.isConnected) continue;
+              var r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              if (pass === 0 && !el.muted && el.volume > 0) {{
+                chosen = list[i];
+                break;
+              }}
+              if (pass === 1 && r.width >= 120 && r.height >= 80) {{
+                chosen = list[i];
+                break;
+              }}
+            }}
+          }}
+        }}
+        for (var j = 0; j < list.length; j++) {{
+          var item = list[j];
+          if (item === chosen) {{
+            try {{
+              var p = origPlay.call(item.el);
+              if (p && typeof p.then === 'function') {{
+                (function(targetItem) {{
+                  p.then(function() {{ settleEntry(targetItem, null); }}, function(err) {{ settleEntry(targetItem, err); }});
+                }})(item);
+              }} else {{
+                settleEntry(item, null);
+              }}
+            }} catch(err) {{
+              settleEntry(item, err);
+            }}
+          }} else {{
+            settleEntry(item, null);
+          }}
+        }}
+      }}, 80);
+    }}
+    document.addEventListener('play', onHiddenPlay, true);
+    document.addEventListener('playing', onHiddenPlay, true);
+    document.addEventListener('visibilitychange', onFirstVisible, true);
+  }})();
   var host = (location.hostname || '').toLowerCase();
   var path = location.pathname || '';
   var isYT = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
@@ -3505,7 +4200,6 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
   var isTikTok = host === 'tiktok.com' || host.endsWith('.tiktok.com');
   var isMeta = host === 'facebook.com' || host.endsWith('.facebook.com') || isIG || isThreads;
   var isSocial = isMeta || isTikTok;
-  var isMessengerTab = {is_msgr};
   // Never run YouTube DOM observers / SponsorBlock inside /live_chat iframes!
   if (isYT && path.indexOf('/live_chat') === 0) return;
   var isTop = (window === window.top);
@@ -4295,9 +4989,20 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         }}
         if (!document.hidden) scanMeta();
       }});
-      // Auto-request same-site Web Notification permission on Instagram / Threads / TikTok for DM & activity alerts
-      if ((isIG || isThreads || isTikTok) && typeof window.Notification === 'function' && window.Notification.permission === 'default' && typeof window.Notification.requestPermission === 'function') {{
-        try {{ window.Notification.requestPermission(); }} catch(e) {{}}
+      // Auto-request same-site Web Notification permission on primary Instagram / Threads / TikTok tabs once visible
+      if (!isEphemeralTab && (isIG || isThreads || isTikTok) && typeof window.Notification === 'function' && window.Notification.permission === 'default' && typeof window.Notification.requestPermission === 'function') {{
+        if (!document.hidden) {{
+          try {{ window.Notification.requestPermission(); }} catch(e) {{}}
+        }} else {{
+          var reqNotifOnVis = function() {{
+            if (document.hidden) return;
+            document.removeEventListener('visibilitychange', reqNotifOnVis);
+            try {{
+              if (window.Notification && window.Notification.permission === 'default') window.Notification.requestPermission();
+            }} catch(e) {{}}
+          }};
+          document.addEventListener('visibilitychange', reqNotifOnVis);
+        }}
       }}
       var metaTimer = 0;
       var pendingRoots = new Set();
@@ -4732,6 +5437,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         opt_media = opt.optimize_media,
         auto_hd = opt.auto_hd_video,
         is_msgr = is_messenger_tab,
+        is_ephemeral = is_ephemeral,
+        skip_bg_defer = skip_bg_defer,
     );
     if is_messenger_tab {
         script.push('\n');
@@ -4863,4 +5570,167 @@ fn load_webview2_loader_fn() -> Option<CreateEnvWithOptionsFn> {
             Some(std::mem::transmute(proc))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_new_tab_intent_handles_middle_click_ctrl_shift_touchpad_and_cancels() {
+        let intent = RawNewTabIntent::default();
+        let mid_down = RI_MOUSE_MIDDLE_BUTTON_DOWN as u16;
+        let mid_up = RI_MOUSE_MIDDLE_BUTTON_UP as u16;
+        let l_down = RI_MOUSE_LEFT_BUTTON_DOWN as u16;
+        let l_up = RI_MOUSE_LEFT_BUTTON_UP as u16;
+        let r_down = RI_MOUSE_RIGHT_BUTTON_DOWN as u16;
+
+        // Normal left-click never opens a new tab
+        assert_eq!(intent.take_if_active_with_keys(10_000, false, false, false), None);
+
+        // Middle-click down -> up -> NewWindowRequested opens background tab (fg = false)
+        intent.on_mouse_buttons(mid_down, false, false, false, 10_000);
+        intent.on_mouse_buttons(mid_up, false, false, false, 10_060);
+        assert_eq!(intent.take_if_active_with_keys(10_100, false, false, false), Some(false));
+        // Consumed once -> immediate follow-up left-click does NOT reuse intent
+        assert_eq!(intent.take_if_active_with_keys(10_120, false, false, false), None);
+
+        // Synthetic combined DOWN|UP packet (Precision Touchpad 3-finger tap) works cleanly
+        intent.on_mouse_buttons(mid_down | mid_up, false, false, false, 15_000);
+        assert_eq!(intent.take_if_active_with_keys(15_040, false, false, false), Some(false));
+
+        // Shift + Middle-click opens in foreground (fg = true)
+        intent.on_mouse_buttons(mid_down, false, false, true, 20_000);
+        intent.on_mouse_buttons(mid_up, false, false, true, 20_040);
+        assert_eq!(intent.take_if_active_with_keys(20_060, false, false, false), Some(true));
+
+        // Empty-space middle-click followed by ANY unmodified left-click (e.g. OAuth <button>) clears immediately!
+        intent.on_mouse_buttons(mid_down, false, false, false, 30_000);
+        intent.on_mouse_buttons(mid_up, false, false, false, 30_040);
+        intent.on_mouse_buttons(l_down, false, false, false, 30_200);
+        assert_eq!(intent.take_if_active_with_keys(30_220, false, false, false), None);
+
+        // Swapped left-handed mouse: physical right button is primary click and clears stale intent!
+        intent.on_mouse_buttons(mid_down | mid_up, true, false, false, 35_000);
+        intent.on_mouse_buttons(r_down, true, false, false, 35_100);
+        assert_eq!(intent.take_if_active_with_keys(35_120, false, false, false), None);
+
+        // Canceled Ctrl+Click (user releases Ctrl BEFORE releasing LMB) MUST NOT open a new tab!
+        intent.on_mouse_buttons(l_down, false, true, false, 40_000);
+        intent.on_mouse_buttons(l_up, false, false, false, 40_300);
+        assert_eq!(intent.take_if_active_with_keys(40_320, false, false, false), None);
+
+        // Normal Ctrl+Click (Ctrl held on release, then released before NewWindowRequested) opens background tab
+        intent.on_mouse_buttons(l_down, false, true, false, 50_000);
+        intent.on_mouse_buttons(l_up, false, true, false, 50_800);
+        assert_eq!(intent.take_if_active_with_keys(50_840, false, false, false), Some(false));
+
+        // Unfocused Ctrl+Click (missed LMB down) or LMB-down-then-Ctrl still opens new tab cleanly!
+        intent.on_mouse_buttons(l_up, false, true, false, 55_000);
+        assert_eq!(intent.take_if_active_with_keys(55_040, false, false, false), Some(false));
+
+        // Stale Shift+Middle-Click foreground flag MUST NOT leak onto a later plain Ctrl+Enter after expiry!
+        intent.on_mouse_buttons(mid_down | mid_up, false, false, true, 60_000);
+        assert_eq!(intent.take_if_active_with_keys(62_000, false, true, false), Some(false));
+
+        // Keyboard Ctrl+Enter / Ctrl+Shift+Enter fallback
+        assert_eq!(intent.take_if_active_with_keys(70_000, false, true, false), Some(false));
+        assert_eq!(intent.take_if_active_with_keys(70_000, false, true, true), Some(true));
+    }
+
+    #[test]
+    fn classify_popup_url_anchors_hosts_and_blocks_query_bypass() {
+        // Ad-domain query string tricks & open-prefix subdomains MUST classify as Regular!
+        assert_eq!(
+            classify_popup_url("https://adserver.evil/pop?x=/oauth"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://adserver.evil/go?u=/groupcall"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://adserver.evil/redirect?url=https://accounts.google.com/login"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://adserver.evil/redirect?u=messenger.com/call/123"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://accounts.google.adserver.evil/pop"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://accounts.google.com.evil.com/ad"),
+            PopupUrlKind::Regular
+        );
+        // Segment-boundary hardening: normal profiles/pages starting with call/login/oauth must stay Regular!
+        assert_eq!(
+            classify_popup_url("https://www.facebook.com/callofduty"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://www.instagram.com/calligraphy"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://github.com/login-helper"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://example.com/oauth-guide"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://en.wikipedia.org/wiki/oauth"),
+            PopupUrlKind::Regular
+        );
+        assert_eq!(
+            classify_popup_url("https://docs.github.com/en/apps/oauth-apps"),
+            PopupUrlKind::Regular
+        );
+        // Generic /oauth & /oauth2 endpoints (still subject to !user_initiated & RES_POPUP!)
+        assert_eq!(
+            classify_popup_url("https://auth.example.com/oauth2/authorize"),
+            PopupUrlKind::GenericOAuth
+        );
+        assert_eq!(
+            classify_popup_url("https://oauth.example.com/auth"),
+            PopupUrlKind::GenericOAuth
+        );
+        // Anchored Meta Calls & Trusted IdPs
+        assert_eq!(
+            classify_popup_url("https://www.messenger.com/groupcall/room:123"),
+            PopupUrlKind::Call
+        );
+        assert_eq!(
+            classify_popup_url("https://www.messenger.com/videocall/room:123"),
+            PopupUrlKind::Call
+        );
+        assert_eq!(
+            classify_popup_url("https://www.facebook.com/call/456"),
+            PopupUrlKind::Call
+        );
+        assert_eq!(
+            classify_popup_url("https://accounts.google.com/o/oauth2/v2/auth"),
+            PopupUrlKind::TrustedIdp
+        );
+        assert_eq!(
+            classify_popup_url("https://github.com/login/oauth/authorize"),
+            PopupUrlKind::TrustedIdp
+        );
+        assert_eq!(
+            classify_popup_url("https://www.facebook.com/login.php?next=1"),
+            PopupUrlKind::TrustedIdp
+        );
+        assert_eq!(
+            classify_popup_url("https://www.facebook.com/v19.0/dialog/oauth?client_id=123"),
+            PopupUrlKind::TrustedIdp
+        );
+        assert_eq!(
+            classify_popup_url("https://www.facebook.com/dialog/oauth?client_id=123"),
+            PopupUrlKind::TrustedIdp
+        );
+    }
 }

@@ -1,27 +1,27 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 50 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 56 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-08
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **33,669 dòng code** (`32,971` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **50 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 50).
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **34,999 dòng code** (`34,301` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **56 vòng Blind Independent QA & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 56).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 6 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6 — Phân loại Discover + YouTube/YT Music/Spotify WebView2, Trung tâm Cài đặt Sleep Toàn cục/Từng app & Giao diện Cài đặt 5 Danh mục:** Round 48–50 · `10` lỗi -> **`AUDIT_CLEAN`** tại Round 50), tổng cộng **320 lỗi / nút thắt hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**18/18 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
+Qua 7 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7 — Mở Tab Mới Bằng Chuột Giữa / `Ctrl+Click` Trên Shared WebView2 & Hardening RFC 3986:** Round 51–56 · `33` lỗi -> **`AUDIT_CLEAN`** tại Round 56), tổng cộng **353 lỗi / nút thắt bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**21/21 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,564,672 bytes` (`1.49 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `42EAAD4BCCE625502FFF40FAAF61D0C89430F292514E1C26764EE4BEE1899816` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input New-Tab)** | **`1,588,224 bytes` (`1.51 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `16AFF1EF7FCBDEC205B861CCD47F004C503201CCB39A277982FDD4397E8EC991` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`18/18 passed`** (bao gồm global/per-app Sleep policy & media-guard tests, Spotify DRM safelist & ad-block tests, PDH GPU live sampling `15` PID, multi-platform GitHub release selection, custom AdBlock rules/lists, SponsorBlock live, AdBlock 6/6 lists) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`14.88 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`0.358 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`21/21 passed`** (bao gồm `RawNewTabIntent` Win32 Raw Input / touchpad 3 ngón / `SM_SWAPBUTTON`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path trailing-dot/port/userinfo hardening, Messenger `l.messenger.com` shim & spoof exclusion, tab label Messenger separation, Sleep policy, PDH GPU, SponsorBlock) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.64 MB` Working Set / `12.40 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
+| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.36 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
-| **Kết quả Blind Audit Vòng 50 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Blind Audit Vòng 56 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
@@ -94,4 +94,26 @@ Qua 6 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140`
 | **Round 49** | **3** | Đọc `b.is_muted` trong `WebTabSlot::try_suspend_rc` để tab WebView2 bị tắt tiếng bằng nút loa/Auto-Mute vẫn ngủ bình thường mà vẫn giữ nguyên cuộc gọi WebRTC & PiP; tự đánh thức tab đang ngủ & reset bộ đếm `inactive_since` + gọi `schedule_web_and_child_efficiency()` khi thay đổi luật Sleep trong `OpenSettings`/`EditApp`; chặn click vùng trống trên thẻ `ActionRow` tự kích hoạt tải bộ lọc |
 | **Round 50** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs`, tất cả 17 module `src/*.rs` và xác minh `widevinecdm.dll` có sẵn trong Evergreen Edge WebView2 |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` = **320 lỗi thực tế đã vá** qua 50 vòng Blind Audit độc lập).*
+---
+
+## 6. Đợt 7: Mở Tab Mới Bằng Chuột Giữa / `Ctrl+Click` Trên Shared WebView2 & Hardening RFC 3986 (Round 51 → Round 56 · 33 Lỗi Đã Vá)
+
+1. **Mở tab mới chuẩn trình duyệt bằng OS Win32 Raw Mouse Input (`Cargo.toml`, `src/webview.rs`, `src/app.rs`, `src/dock.rs`):**
+   - Bấm **chuột giữa**, `Ctrl+Click`, `Ctrl+Enter`, **chạm 3 ngón Precision Touchpad**, hoặc giữ thêm **`Shift`** (mở và chuyển sang tab mới ngay) lên bất kỳ liên kết nào trong mọi tab Shared WebView2 (kể cả iframe cross-origin, sandbox, `srcdoc`, Shadow DOM) sẽ mở thành một tab Shared WebView2 mới ngay cạnh tab hiện tại theo đúng thứ tự đọc (dùng chung cookie `SharedWebView2`, AdBlock, SponsorBlock, Auto-HD, Smart Sleep), tự cuộn thanh tab khi tràn màn hình.
+   - Sử dụng **Win32 Raw Mouse Input** (`WM_INPUT` + `WM_MOUSEACTIVATE`, đăng ký `RIDEV_INPUTSINK` chỉ khi tab WebView2 đang hoạt động ở tiền cảnh và gỡ ngay `RIDEV_REMOVE` khi mất focus/mở modal/đóng app -> **0% overhead nền**), loại bỏ hoàn toàn bề mặt giả mạo intent từ JS trang web, hỗ trợ `SM_SWAPBUTTON` (chuột tay trái) và cô lập xuyên tab bằng `visible_atomic`.
+   - Bấm chuột giữa lên thẻ ứng dụng Shared WebView2 ở màn hình **Home (`My Apps`)** sẽ mở ngay tab nền (tab chính nếu chưa mở, hoặc tab phụ mới nếu đã mở) mà không rời trang Home; giữ nguyên hành vi click chuột trái thường (`target="_blank"` đi trong tab, link ngoài trên Messenger mở trình duyệt mặc định, cửa sổ OAuth/cuộc gọi Meta mở native).
+2. **Im lặng tuyệt đối cho tab nền mới mở & bảo vệ profile (`src/webview.rs`):**
+   - Hoãn autoplay chuẩn Chrome/Edge cả tầng COM (`ICoreWebView2PermissionRequestedEventArgs3::SetSavesInProfile(false)` trước mọi `DENY` tránh đầu độc profile dùng chung) lẫn tầng DOM (`HTMLMediaElement.prototype.play` + `visibilitychange` + `sessionStorage.__rh_ever_vis` giữ nguyên chuông Messenger, tải lại tab đã xem và Promise chain), chặn hộp thoại Notification không mong muốn từ tab nền ẩn, cập nhật favicon sống sau redirect (`l.facebook.com`, `l.messenger.com`, `youtu.be`).
+3. **Hardening phân tích URL chuẩn RFC 3986 trên toàn hệ thống (`src/adblock.rs`, `src/messenger.rs`, `src/favicon.rs`, `src/webview.rs`):**
+   - Chặn triệt để kỹ thuật qua mặt bằng `userinfo@`, dấu chấm FQDN cuối (`example.`), cổng không chuẩn (`:8443`), chữ hoa giao thức (`HTTPS://`), query spoof (`facebook.com?x=/messages/`), link shim `l.messenger.com/l.php`, ranh giới segment URL trong `classify_popup_url`, và cô lập phạm vi `RES_POPUP` khỏi `is_critical_safe_resource` / `allowed_domains` / `blocked_domains`.
+
+| Vòng | Tổng lỗi | Trọng tâm các lỗi & nút thắt bảo mật / tương tác đã xử lý triệt để |
+| :---: | :---: | --- |
+| **Round 51** | **9** | Khắc phục intent JS chưa xác thực, rò âm thanh tab nền & quyền `ALLOW` dính profile, thiếu kiểm tra `y >= TAB_BAR_H` trên `WM_MBUTTONDOWN`, lệch trạng thái `Shift`/`Ctrl+Click`, nhận nhầm trang `/oauth` là popup, favicon sau redirect, gán nhầm nhãn Facebook thành Messenger, prompt Notification tab ẩn, và tự cuộn thanh tab khi mở tab ngoài khung nhìn |
+| **Round 52** | **9** | Vá rò token qua `Object.prototype.toJSON` & `window.top.chrome` trên iframe `srcdoc`, giả mạo `MouseEvent.prototype`/`Date.now`, giữ nguyên chuông `messenger.rs`, vá 5 edge case hoãn media JS (Promise, `origPlay`, `<audio>` tách DOM, `position:fixed`, YouTube/FB/IG), neo host `classify_popup_url`, khóa `SetSavesInProfile(false).is_ok()` trước khi `DENY`, cập nhật favicon trên `SourceChanged`/`NavigationCompleted` |
+| **Round 53** | **7** | Loại bỏ hoàn toàn tracker JS và thay bằng **OS Win32 Raw Mouse Input** (`WM_INPUT`) trị tận gốc `LocalDOMWindow` reuse & prototype hook; khóa danh sách `accounts.google.*` đóng; xử lý trailing-dot & `userinfo@` trong `adblock::extract_host`; giữ `AUTOPLAY` cho chuông Messenger nền; chuẩn hóa ranh giới segment & `/videocall`; xóa intent thừa khi hủy `Ctrl+Click` |
+| **Round 54** | **5** | Tách `RES_POPUP` khỏi `is_critical_safe_resource` và neo toàn bộ domain allowlist; vá `userinfo@` & query-path trong `messenger.rs`/`favicon.rs`; bảo toàn Facebook `/dialog/oauth` & cuộc gọi Meta bất đồng bộ; bổ sung `WM_MOUSEACTIVATE` bắt `Ctrl+Click`/chạm 3 ngón khi cửa sổ WebView2 chưa focus; vá Case B `host_path_prefix` chống bypass trailing-dot/port |
+| **Round 55** | **3** | Cô lập `GLOBAL_NEW_TAB_INTENT` theo `visible_atomic` trên `ContentLoading` & `NewWindowRequested` (chặn tab nền xóa nhầm thao tác chuột giữa liên tiếp); loại trừ link shim `l.messenger.com/l.php` khỏi `is_messenger_url`/`is_messenger_in_app_url` và đồng bộ `live_favicon_url_rc`; khóa `res_bit != RES_POPUP` cho `allowed_domains` và neo nốt `ends_with` trong `is_critical_safe_resource`/`is_media_cdn_host_for_fast_skip` |
+| **Round 56** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ 7 file thay đổi và mọi tương tác Win32/WebView2/AdBlock/Messenger/Favicon |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` = **353 lỗi thực tế đã vá** qua 56 vòng Blind Audit độc lập).*

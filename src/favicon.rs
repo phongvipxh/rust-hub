@@ -97,16 +97,7 @@ pub fn cache_dir() -> PathBuf {
 
 pub fn host_from_url(url: &str) -> String {
     let trimmed = url.trim().to_ascii_lowercase();
-    let mut s = trimmed.clone();
-    if let Some(rest) = s.strip_prefix("https://") {
-        s = rest.to_string();
-    } else if let Some(rest) = s.strip_prefix("http://") {
-        s = rest.to_string();
-    }
-    let end = s
-        .find(|c| c == '/' || c == '?' || c == '#' || c == ':')
-        .unwrap_or(s.len());
-    let host = s[..end].trim_matches('.').to_string();
+    let host = crate::adblock::extract_host(&trimmed).trim_matches('.').to_string();
     // Map dedicated Facebook Messages URLs (`https://www.facebook.com/messages/`) to Messenger's official logo
     if (host == "facebook.com" || host.ends_with(".facebook.com"))
         && crate::messenger::is_messenger_url(&trimmed)
