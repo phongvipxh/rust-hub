@@ -8,6 +8,11 @@ use crate::d2d::{
 use crate::dialogs;
 use crate::dock::{enum_attachable_windows, LaunchResultMsg, TabInstance, TabState, WM_LAUNCH_RESULT};
 use crate::favicon::WM_FAVICON_READY;
+use crate::monitor::{
+    MonitorController, MonitorNativeTabTarget, MonitorTargets, MonitorWebTabTarget,
+    MONITOR_ACT_SLEEP_BG, MONITOR_ACT_TRIM_RAM, WM_MONITOR_ACTION, WM_MONITOR_CLOSED,
+    WM_MONITOR_REFRESH_TARGETS,
+};
 use crate::preview::{FloatingTooltip, TabPreviewPopup};
 use crate::store::{
     self, CatalogAppItem, GitHubReleaseInfo, UpdateCheckResult,
@@ -207,6 +212,7 @@ static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 enum PendingModal {
     OpenSettings,
     ShowAdblockPanel,
+    ShowCustomAdblockFilters(u64, String),
     AddApp,
     EditApp(String),        // stable app.id (immune to background Vec mutations)
     AttachWindow,
@@ -225,6 +231,7 @@ const HK_CLOSE_TAB: i32 = 104;
 const HK_WEB_BACK: i32 = 106;
 const HK_WEB_FWD: i32 = 107;
 const HK_WEB_RELOAD: i32 = 108;
+const HK_MONITOR: i32 = 109;
 const HK_TAB_BASE: i32 = 110;
 
 pub enum StoreEvent {
@@ -307,6 +314,7 @@ pub struct HubApp {
     pub hover_tab_audio: Option<usize>,
     pub hover_right_btn: Option<usize>,
     pub hover_adblock_btn: bool,
+    pub hover_monitor_btn: bool,
     pub hover_seg: Option<usize>,
     pub hover_top_btn: Option<usize>,
     pub hover_filter: Option<usize>,
@@ -348,6 +356,7 @@ pub struct HubApp {
     shared_wv2_audio_active: bool,
     child_wv2_eff_gen: Arc<std::sync::atomic::AtomicU32>,
     child_wv2_eff_lock: Arc<Mutex<()>>,
+    monitor: MonitorController,
 }
 
 impl HubApp {
@@ -505,6 +514,7 @@ impl HubApp {
                 hover_tab_audio: None,
                 hover_right_btn: None,
                 hover_adblock_btn: false,
+                hover_monitor_btn: false,
                 hover_seg: None,
                 hover_top_btn: None,
                 hover_filter: None,
@@ -542,6 +552,7 @@ impl HubApp {
                 shared_wv2_audio_active: false,
                 child_wv2_eff_gen: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 child_wv2_eff_lock: Arc::new(Mutex::new(())),
+                monitor: MonitorController::new(),
             }));
 
             let raw = Rc::into_raw(app.clone()) as isize;
@@ -561,6 +572,14 @@ impl HubApp {
 
             {
                 let mut a = app.borrow_mut();
+                if (!a.config.adblock_custom_rules.is_empty() && !adblock::custom_rules_path().is_file())
+                    || (!a.config.adblock_custom_lists.is_empty() && !adblock::custom_lists_manifest_path().is_file())
+                {
+                    adblock::write_custom_filters_to_disk(
+                        &a.config.adblock_custom_rules,
+                        &a.config.adblock_custom_lists,
+                    );
+                }
                 a.refresh_ram_text();
                 let startup_apps: Vec<HubAppEntry> = a
                     .config
@@ -698,6 +717,7 @@ impl HubApp {
             }
             self.hide_tab_preview();
             self.tooltip.hide();
+            self.monitor.close_and_join();
             unsafe {
                 self.pre_fs_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
                 let mut wp = WINDOWPLACEMENT {
@@ -816,6 +836,7 @@ impl HubApp {
                 HK_WEB_BACK,
                 HK_WEB_FWD,
                 HK_WEB_RELOAD,
+                HK_MONITOR,
             ] {
                 let _ = UnregisterHotKey(self.hwnd, id);
             }
@@ -1187,6 +1208,8 @@ impl HubApp {
             hover_tab_audio: self.hover_tab_audio,
             hover_right_btn: self.hover_right_btn,
             hover_adblock_btn: self.hover_adblock_btn,
+            hover_monitor_btn: self.hover_monitor_btn,
+            monitor_open: self.monitor.is_open(),
             active_web_adblock_on,
             active_web_blocked_count,
             page_index: self.page_index,
@@ -1352,6 +1375,67 @@ impl HubApp {
         }
     }
 
+    fn schedule_web_and_child_efficiency_now(&self) {
+        if self.torn_down {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(1), LPARAM(0));
+        }
+    }
+
+    fn build_monitor_targets(&self) -> MonitorTargets {
+        let hub_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let mut web_tabs = Vec::new();
+        let mut native_tabs = Vec::new();
+        for t in &self.tabs {
+            if t.is_web() {
+                let fid = t
+                    .web_slot
+                    .as_ref()
+                    .map(WebTabSlot::frame_id_rc)
+                    .unwrap_or(0);
+                web_tabs.push(MonitorWebTabTarget {
+                    name: t.app.name.clone(),
+                    frame_id: fid,
+                    is_active: t.is_active,
+                    is_playing_audio: t.has_active_audio,
+                    is_sleeping: t.is_sleeping,
+                });
+            } else if t.state == TabState::Embedded && t.child_pid != 0 {
+                native_tabs.push(MonitorNativeTabTarget {
+                    name: t.app.name.clone(),
+                    child_pid: t.child_pid,
+                    is_active: t.is_active,
+                    is_playing_audio: t.has_active_audio,
+                    is_sleeping: t.is_sleeping,
+                    uses_shared_wv2: t.uses_shared_child_wv2,
+                });
+            }
+        }
+        MonitorTargets {
+            hub_pid,
+            shared_wv2_bpid: self.web_engine.browser_pid(),
+            wv2_procs: Vec::new(),
+            web_tabs,
+            native_tabs,
+            yt_codec_mode: self.config.yt_codec_mode.clone(),
+            optimize_media: self.config.web_optimize_media,
+        }
+    }
+
+    fn toggle_resource_monitor(&mut self) {
+        self.hide_tab_preview();
+        self.tooltip.hide();
+        let init = self.build_monitor_targets();
+        if self.monitor.toggle(self.hwnd, init) {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_MONITOR_REFRESH_TARGETS, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.invalidate();
+    }
+
     fn focus_active_child(&mut self) {
         let vis = self.is_hub_visible_and_unminimized();
         if let Some(idx) = self.active_tab {
@@ -1515,6 +1599,7 @@ impl HubApp {
             || pt_in_rect(lo.nav_reload_rect, x, y)
             || pt_in_rect(lo.new_tab_rect, x, y)
             || pt_in_rect(lo.adblock_btn_rect, x, y)
+            || pt_in_rect(lo.monitor_btn_rect, x, y)
         {
             return false;
         }
@@ -1626,6 +1711,55 @@ impl HubApp {
                 format!("Tất cả đã ở bản mới nhất · {}", parts.join("  ·  "))
             };
             let _ = tx.send(StoreEvent::UpdateCheckDone { results, summary });
+            unsafe {
+                let _ = PostMessageW(HWND(hub as *mut _), WM_STORE_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn check_single_app_update_async(&mut self, app_id: &str) {
+        if self.is_checking_updates {
+            return;
+        }
+        let Some(app) = self
+            .config
+            .apps
+            .iter()
+            .find(|a| a.id == app_id && !a.is_web_app() && !a.git_hub_repo.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        self.invalidate_app_file_caches();
+        self.is_checking_updates = true;
+        self.banner_notice = format!("Đang kiểm tra bản mới cho {} trên GitHub...", app.name);
+        self.invalidate();
+
+        let tx = self.tx.clone();
+        let hub = self.hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let res = store::check_single_app_update(&app);
+            let summary = if !res.error.is_empty() {
+                format!("{}: lỗi kiểm tra cập nhật ({})", app.name, res.error)
+            } else if res.has_update {
+                format!(
+                    "{} có bản mới v{} (hiện tại v{}) — bấm nút cập nhật trên thẻ hoặc dùng updater trong app.",
+                    app.name,
+                    res.latest_version,
+                    if res.current_version.is_empty() { "?" } else { &res.current_version }
+                )
+            } else {
+                let v = if res.current_version.is_empty() {
+                    &res.latest_version
+                } else {
+                    &res.current_version
+                };
+                format!("{} đã ở bản mới nhất v{v}.", app.name)
+            };
+            let _ = tx.send(StoreEvent::UpdateCheckDone {
+                results: vec![res],
+                summary,
+            });
             unsafe {
                 let _ = PostMessageW(HWND(hub as *mut _), WM_STORE_EVENT, WPARAM(0), LPARAM(0));
             }
@@ -2286,6 +2420,7 @@ impl HubApp {
                         0x09,
                     );
                     let _ = RegisterHotKey(self.hwnd, HK_DETACH, ctrl_shift_nr, 'D' as u32);
+                    let _ = RegisterHotKey(self.hwnd, HK_MONITOR, ctrl_shift_nr, 'M' as u32);
                     for n in 1..=9 {
                         let _ = RegisterHotKey(self.hwnd, HK_TAB_BASE + n, ctrl_nr, ('0' as u32) + (n as u32));
                     }
@@ -2296,6 +2431,7 @@ impl HubApp {
                         HK_NEXT_TAB,
                         HK_PREV_TAB,
                         HK_DETACH,
+                        HK_MONITOR,
                     ] {
                         let _ = UnregisterHotKey(self.hwnd, id);
                     }
@@ -2382,6 +2518,9 @@ impl HubApp {
                     self.reload_web_tab(i);
                 }
             }
+            HK_MONITOR => {
+                self.toggle_resource_monitor();
+            }
             x if x >= HK_TAB_BASE + 1 && x <= HK_TAB_BASE + 9 => {
                 let idx = (x - HK_TAB_BASE - 1) as usize;
                 if idx < self.tabs.len() {
@@ -2446,6 +2585,7 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.monitor.close_and_join();
         // Synchronously hide responsive docked native children BEFORE hiding Hub so Windows never momentarily
         // transfers foreground to an owned child (and native_hide_confirmed is immediately true for Toast wake!).
         for t in &mut self.tabs {
@@ -2612,6 +2752,7 @@ impl HubApp {
                 self.fg_hook = HWINEVENTHOOK::default();
             }
             self.hide_tab_preview();
+            self.monitor.close_and_join();
             let _ = KillTimer(self.hwnd, TIMER_HEALTH);
             let _ = KillTimer(self.hwnd, TIMER_TRIM);
             let _ = KillTimer(self.hwnd, TIMER_WEB_ENV_IDLE);
@@ -2758,6 +2899,7 @@ impl HubApp {
             tab_audio: Option<usize>,
             right_btn: Option<usize>,
             adblock_btn: bool,
+            monitor_btn: bool,
             seg: Option<usize>,
             top_btn: Option<usize>,
             filter: Option<usize>,
@@ -2778,6 +2920,7 @@ impl HubApp {
             tab_audio: s.hover_tab_audio,
             right_btn: s.hover_right_btn,
             adblock_btn: s.hover_adblock_btn,
+            monitor_btn: s.hover_monitor_btn,
             seg: s.hover_seg,
             top_btn: s.hover_top_btn,
             filter: s.hover_filter,
@@ -2799,6 +2942,7 @@ impl HubApp {
         self.hover_tab_audio = None;
         self.hover_right_btn = None;
         self.hover_adblock_btn = false;
+        self.hover_monitor_btn = false;
         self.hover_seg = None;
         self.hover_top_btn = None;
         self.hover_filter = None;
@@ -2867,6 +3011,10 @@ impl HubApp {
                     });
                 }
             }
+        }
+        if pt_in_rect(lo.monitor_btn_rect, x, y) {
+            self.hover_monitor_btn = true;
+            tip = Some("Theo dõi Tài nguyên thực tế · RAM, CPU, GPU (Ctrl+Shift+M)".into());
         }
         for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
@@ -3029,6 +3177,10 @@ impl HubApp {
             }
         }
 
+        if pt_in_rect(lo.monitor_btn_rect, x, y) {
+            self.toggle_resource_monitor();
+            return;
+        }
         // Right utility & caption buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
         for i in 0..6 {
             if pt_in_rect(lo.right_btn_rects[i], x, y) {
@@ -3257,6 +3409,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
         action,
         PendingModal::OpenSettings
             | PendingModal::ShowAdblockPanel
+            | PendingModal::ShowCustomAdblockFilters(_, _)
             | PendingModal::AddApp
             | PendingModal::EditApp(_)
             | PendingModal::AttachWindow
@@ -3314,6 +3467,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
                         || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
                         || app.config.web_optimize_media != cfg_copy.web_optimize_media
+                        || app.config.web_auto_hd_video != cfg_copy.web_auto_hd_video
                         || app.config.yt_codec_mode != cfg_copy.yt_codec_mode
                         || app.config.messenger_desktop_layout != cfg_copy.messenger_desktop_layout
                         || app.config.messenger_block_typing != cfg_copy.messenger_block_typing;
@@ -3325,6 +3479,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.config.web_adblock_enabled = cfg_copy.web_adblock_enabled;
                     app.config.web_sponsorblock_enabled = cfg_copy.web_sponsorblock_enabled;
                     app.config.web_optimize_media = cfg_copy.web_optimize_media;
+                    app.config.web_auto_hd_video = cfg_copy.web_auto_hd_video;
                     app.config.messenger_desktop_layout = cfg_copy.messenger_desktop_layout;
                     app.config.messenger_block_typing = cfg_copy.messenger_block_typing;
                     app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
@@ -3402,7 +3557,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                     "Đang tải",
                                 )
                             };
-                        let custom_rules_count = app.config.custom_cosmetic_count_for_host(&host);
+                        let custom_rules_count = app.config.total_custom_adblock_count(&host);
                         let eng = adblock::get_or_load_engine();
                         let info = dialogs::AdblockPanelInfo {
                             host,
@@ -3471,7 +3626,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                             .find(|t| t.uid == tab_uid)
                             .and_then(|t| t.web_slot.clone());
                     }
-                    if res.open_full_settings {
+                    if res.open_custom_filters {
+                        app.schedule_modal(PendingModal::ShowCustomAdblockFilters(
+                            tab_uid,
+                            info.host.clone(),
+                        ));
+                    } else if res.open_full_settings {
                         app.schedule_modal(PendingModal::OpenSettings);
                     }
                     app.invalidate();
@@ -3484,6 +3644,53 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 }
                 if let Some(slot) = picker_slot {
                     WebTabSlot::start_element_picker_rc(&slot);
+                }
+            }
+        }
+        PendingModal::ShowCustomAdblockFilters(_tab_uid, host) => {
+            let mut cfg_copy = cell.borrow().config.clone();
+            let changed = dialogs::show_custom_adblock_filters_dialog(hub_hwnd, &host, &mut cfg_copy);
+            let mut apply_list: Option<(Vec<Rc<RefCell<WebTabSlot>>>, crate::webview::WebOptConfig)> = None;
+            if changed {
+                let mut app = cell.borrow_mut();
+                if app.torn_down {
+                    return;
+                }
+                app.config.adblock_custom_rules = cfg_copy.adblock_custom_rules;
+                app.config.adblock_custom_lists = cfg_copy.adblock_custom_lists;
+                app.config.adblock_custom_cosmetic = cfg_copy.adblock_custom_cosmetic;
+                app.config.save();
+                // Write custom rules/lists manifest atomically (<1 ms) and compile the full engine OFF the UI thread!
+                adblock::write_custom_filters_to_disk(
+                    &app.config.adblock_custom_rules,
+                    &app.config.adblock_custom_lists,
+                );
+                let hub_raw = app.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let _ = adblock::reload_engine_from_disk();
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hub_raw as *mut _),
+                            WM_ADBLOCK_ENGINE_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+                app.web_engine.update_options(&app.config);
+                let web_opt = app.web_engine.current_options();
+                let slots: Vec<Rc<RefCell<WebTabSlot>>> = app
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.web_slot.clone())
+                    .collect();
+                apply_list = Some((slots, web_opt));
+                app.invalidate();
+            }
+            // Drop HubApp borrow BEFORE calling WebView2 COM STA methods!
+            if let Some((slots, web_opt)) = apply_list {
+                for slot in slots {
+                    WebTabSlot::apply_live_options_rc(&slot, &web_opt);
                 }
             }
         }
@@ -3831,10 +4038,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 .find(|a| a.id == app_id)
                 .cloned();
             if let Some(entry) = app_opt {
+                let has_repo = !entry.git_hub_repo.is_empty();
                 let items = [
                     (1, "Mở ứng dụng", entry.exists_or_web()),
                     (2, "Chỉnh sửa cấu hình...", true),
-                    (3, "Cập nhật từ GitHub", !entry.git_hub_repo.is_empty()),
+                    (5, "Kiểm tra bản mới (GitHub)", has_repo),
+                    (3, "Tải & Cập nhật từ GitHub", has_repo),
                     (0, "", false),
                     (4, "Xóa khỏi danh sách", true),
                 ];
@@ -3849,6 +4058,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 match cmd {
                     1 => cell.borrow_mut().open_or_focus_app(&entry),
                     2 => cell.borrow_mut().schedule_modal(PendingModal::EditApp(entry.id.clone())),
+                    5 => cell.borrow_mut().check_single_app_update_async(&entry.id),
                     3 => cell.borrow_mut().update_single_app(&entry.id),
                     4 => {
                         let mut app = cell.borrow_mut();
@@ -4146,10 +4356,11 @@ unsafe extern "system" fn hub_wnd_proc(
             let w = wr.right - wr.left;
             let h = wr.bottom - wr.top;
             let border = (RESIZE_BORDER as f32 * window_dpi_scale(hwnd)).round().max(4.0) as i32;
+            let top_border = (3.0 * window_dpi_scale(hwnd)).round().max(3.0) as i32;
             if !IsZoomed(hwnd).as_bool() {
                 let l = x <= border;
                 let r = x >= w - border;
-                let t = y <= border;
+                let t = y <= top_border;
                 let b = y >= h - border;
                 if t && l {
                     return LRESULT(HTTOPLEFT as isize);
@@ -4356,6 +4567,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 app.hover_tab_audio = None;
                 app.hover_right_btn = None;
                 app.hover_adblock_btn = false;
+                app.hover_monitor_btn = false;
                 app.hover_seg = None;
                 app.hover_top_btn = None;
                 app.hover_filter = None;
@@ -5128,6 +5340,97 @@ unsafe extern "system" fn hub_wnd_proc(
             };
             if should_destroy {
                 let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_MONITOR_REFRESH_TARGETS => {
+            let async_req = if let Ok(app) = cell.try_borrow() {
+                if app.monitor.is_open() {
+                    let targets = app.build_monitor_targets();
+                    app.monitor.update_targets(targets);
+                    Some((app.web_engine.clone(), app.monitor.targets_arc()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Drop HubApp RefCell borrow COMPLETELY before calling WebView2 COM GetProcessExtendedInfos!
+            if let Some((we, t_arc)) = async_req {
+                we.query_process_infos_async(move |procs| {
+                    if let Ok(mut g) = t_arc.lock() {
+                        g.wv2_procs = procs;
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_MONITOR_ACTION => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                match wparam.0 {
+                    MONITOR_ACT_TRIM_RAM => {
+                        trim_self_memory();
+                        app.schedule_web_and_child_efficiency_now();
+                        let bg_roots: Vec<(u32, bool)> = app
+                            .tabs
+                            .iter()
+                            .filter(|t| {
+                                !t.is_web()
+                                    && t.state == TabState::Embedded
+                                    && !t.is_active
+                                    && !t.has_active_audio
+                                    && t.child_pid != 0
+                            })
+                            .map(|t| (t.child_pid, t.uses_shared_child_wv2))
+                            .collect();
+                        if !bg_roots.is_empty() {
+                            // Capture ProcessTreeMap ONCE off the UI thread (0 UI stall!)
+                            std::thread::spawn(move || {
+                                let pm = ProcessTreeMap::capture();
+                                let mut pids = Vec::new();
+                                for (root, excl_wv2) in bg_roots {
+                                    for p in pm.pids_under_filtered(root, excl_wv2) {
+                                        if !pids.contains(&p) {
+                                            pids.push(p);
+                                        }
+                                    }
+                                }
+                                crate::sys::trim_pids_working_set(&pids);
+                            });
+                        }
+                    }
+                    MONITOR_ACT_SLEEP_BG => {
+                        let vis = app.is_hub_visible_and_unminimized();
+                        let mut any_slept = false;
+                        for t in &mut app.tabs {
+                            if t.state == TabState::Embedded
+                                && !(t.is_active && vis)
+                                && !t.has_active_audio
+                                && !t.is_sleeping
+                                && !t.app.sleep_policy.eq_ignore_ascii_case("Never")
+                            {
+                                if t.sleep_now() {
+                                    any_slept = true;
+                                }
+                            }
+                        }
+                        if any_slept {
+                            app.schedule_web_and_child_efficiency_now();
+                            app.invalidate();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MONITOR_CLOSED => {
+            let closed_hwnd = HWND(lparam.0 as *mut _);
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.monitor.on_window_closed(closed_hwnd);
+                app.invalidate();
+            } else {
+                let _ = PostMessageW(hwnd, WM_MONITOR_CLOSED, wparam, lparam);
             }
             return LRESULT(0);
         }

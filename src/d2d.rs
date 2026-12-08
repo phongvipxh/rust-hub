@@ -139,6 +139,8 @@ pub struct HubLayoutRects {
     pub right_btn_rects: [RECT; 6],
     /// AdBlock Shield + live blocked counter pill (visible when active tab is a WebView2 tab)
     pub adblock_btn_rect: RECT,
+    /// Live Resource Monitor (RAM/CPU/GPU) toggle button next to Settings
+    pub monitor_btn_rect: RECT,
 
     // Home / Discover canvas interactive rects
     pub seg_my_apps: RECT,
@@ -177,6 +179,8 @@ pub struct HubRenderState<'a> {
     pub hover_tab_audio: Option<usize>,
     pub hover_right_btn: Option<usize>,
     pub hover_adblock_btn: bool,
+    pub hover_monitor_btn: bool,
+    pub monitor_open: bool,
     pub active_web_adblock_on: bool,
     pub active_web_blocked_count: u32,
 
@@ -710,6 +714,8 @@ impl Renderer {
         let uw = 30;
         let uy = (bar_h - 26) / 2;
         lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Settings
+        rx -= uw + 2;
+        lo.monitor_btn_rect = mk_rect(rx - uw, uy, uw, 26); // Live Resource Monitor (RAM/CPU/GPU)
         rx -= uw + 4;
 
         let has_active_tab = state.active_tab_idx.is_some();
@@ -770,7 +776,7 @@ impl Renderer {
                     continue;
                 }
                 let tw = tab_w.min(max_tab_right - x).max(36);
-                let tr = mk_rect(x, 5, tw, bar_h - 5);
+                let tr = mk_rect(x, 0, tw, bar_h);
                 let cr = if tw >= 64 {
                     mk_rect(tr.right - 23, tr.top + ((tr.bottom - tr.top) - 18) / 2, 18, 18)
                 } else {
@@ -1048,43 +1054,30 @@ impl Renderer {
             let tf = r2f(tr);
 
             if is_active {
-                self.fill_rrect(
-                    D2D_RECT_F {
-                        bottom: tf.bottom + 6.0,
-                        ..tf
-                    },
-                    7.0,
-                    D2dTheme::BG_CANVAS,
-                );
-                self.draw_rrect(
-                    D2D_RECT_F {
-                        left: tf.left + 0.5,
-                        top: tf.top + 0.5,
-                        right: tf.right - 0.5,
-                        bottom: tf.bottom + 6.0,
-                    },
-                    7.0,
-                    D2dTheme::BORDER_HAIRLINE,
-                    1.0,
-                    false,
-                );
-                // Cover bottom hairline seamlessly
+                // Flush-to-top browser tab reaching y=0 (Fitts's Law infinite top-edge click target!)
                 self.fill_rect(
-                    frect(tf.left + 1.0, bar_h - 2.0, tf.right - 1.0, bar_h + 1.0),
+                    frect(tf.left, 0.0, tf.right, bar_h + 1.0),
                     D2dTheme::BG_CANVAS,
                 );
+                // Crisp 2px top accent indicator along y=0 + 1px side hairlines
+                self.fill_rect(
+                    frect(tf.left + 1.0, 0.0, tf.right - 1.0, 2.0),
+                    D2dTheme::DOT_WEB,
+                );
+                self.draw_line(tf.left + 0.5, 0.0, tf.left + 0.5, bar_h, D2dTheme::BORDER_HAIRLINE, 1.0);
+                self.draw_line(tf.right - 0.5, 0.0, tf.right - 0.5, bar_h, D2dTheme::BORDER_HAIRLINE, 1.0);
             } else {
                 if is_hover {
                     self.fill_rrect(
-                        frect(tf.left, tf.top + 1.0, tf.right, tf.bottom - 3.0),
-                        6.0,
+                        frect(tf.left + 1.0, 2.0, tf.right - 1.0, tf.bottom - 2.0),
+                        5.0,
                         D2dTheme::BG_SURFACE,
                     );
                 }
                 if i + 1 < state.tabs.len() && state.active_tab_idx != Some(i + 1) && !is_hover {
                     self.draw_line(
                         tf.right + 0.5,
-                        tf.top + 7.0,
+                        tf.top + 9.0,
                         tf.right + 0.5,
                         tf.bottom - 9.0,
                         D2dTheme::TAB_SEP,
@@ -1269,6 +1262,38 @@ impl Renderer {
                 frect(abr.left + 21.0, abr.top, abr.right - 4.0, abr.bottom),
                 if ab_on { D2dTheme::TEXT_PRIMARY } else { fg },
             );
+        }
+        // Live Resource Monitor pulse icon button (always accessible from any tab!)
+        if lo.monitor_btn_rect.right > lo.monitor_btn_rect.left {
+            let mr = r2f(lo.monitor_btn_rect);
+            let m_open = state.monitor_open;
+            let m_hov = state.hover_monitor_btn;
+            if m_open || m_hov {
+                self.fill_rrect(
+                    mr,
+                    5.0,
+                    if m_open {
+                        D2dTheme::rgba(46, 168, 100, if m_hov { 0.30 } else { 0.20 })
+                    } else {
+                        D2dTheme::BG_SURFACE_HOVER
+                    },
+                );
+            }
+            let mcol = if m_open {
+                D2dTheme::rgb(112, 226, 158)
+            } else if m_hov {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let cx = (mr.left + mr.right) * 0.5;
+            let cy = (mr.top + mr.bottom) * 0.5;
+            // Activity heartbeat pulse glyph
+            self.draw_line(cx - 6.5, cy, cx - 3.5, cy, mcol, 1.35);
+            self.draw_line(cx - 3.5, cy, cx - 1.5, cy - 4.8, mcol, 1.35);
+            self.draw_line(cx - 1.5, cy - 4.8, cx + 1.4, cy + 4.8, mcol, 1.35);
+            self.draw_line(cx + 1.4, cy + 4.8, cx + 3.4, cy, mcol, 1.35);
+            self.draw_line(cx + 3.4, cy, cx + 6.5, cy, mcol, 1.35);
         }
         for idx in 0..6 {
             let r = lo.right_btn_rects[idx];

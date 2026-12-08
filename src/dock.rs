@@ -205,6 +205,9 @@ pub struct TabInstance {
     close_children_on_quit: bool,
 
     inactive_since: Option<Instant>,
+    /// Short 20s watch window after an embedded native app unexpectedly exits (e.g. Stream Tube / ytm-rs
+    /// built-in self-updater replacing & relaunching its .exe) so the updated window re-docks seamlessly!
+    self_restart_until: Option<Instant>,
 }
 
 impl TabInstance {
@@ -253,6 +256,7 @@ impl TabInstance {
             cap_bg_cpu_enabled: true,
             close_children_on_quit: true,
             inactive_since: None,
+            self_restart_until: None,
         }
     }
 
@@ -374,6 +378,7 @@ impl TabInstance {
         web_engine: &SharedWebEngine,
     ) {
         self.owner_hwnd = owner_hwnd;
+        self.self_restart_until = None;
         if self.is_web() {
             // If retrying after a WebView2 error/crash, dispose the broken slot first so Retry creates a fresh tab!
             let need_recreate = match &self.web_slot {
@@ -484,7 +489,7 @@ impl TabInstance {
                     cmd.env("LANGUAGE", lang_env);
                 }
                 if std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_err() {
-                    let base_args = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget --disable-background-networking --disable-component-update --disable-sync --no-pings --enable-gpu-rasterization --enable-zero-copy --num-raster-threads=2 --renderer-process-limit=2 --disk-cache-size=104857600 --media-cache-size=50331648 --js-flags=--max-old-space-size=384";
+                    let base_args = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,msWebOOUI,msPdfOOUI,SpareRendererForSitePerProcess,BackForwardCache,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget --disable-background-networking --disable-component-update --disable-sync --no-pings --enable-gpu-rasterization --num-raster-threads=2 --renderer-process-limit=3 --disk-cache-size=134217728 --media-cache-size=67108864 --js-flags=--max-old-space-size=384";
                     let child_args = match lang_spec {
                         Some((_, cli_lang, accept_langs, _, _)) => {
                             format!("{base_args} --lang={cli_lang} --accept-lang={accept_langs}")
@@ -624,6 +629,7 @@ impl TabInstance {
         content_screen_rect: RECT,
         hub_visible: bool,
     ) {
+        self.self_restart_until = None;
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
         // Externally launched windows were NOT spawned with RustHub's ChildSharedWebView2 env var;
         // avoid synchronous disk .exe scan on the UI thread AND keep TabCpuCapJob/EcoQoS enabled unless explicitly overridden!
@@ -1414,6 +1420,7 @@ impl TabInstance {
         if self.state != TabState::Embedded || !self.is_child_alive() {
             return;
         }
+        self.self_restart_until = None;
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
         // Resume sleeping process directly (NEVER call wake_now() which spawns apply_efficiency_for_state(true)!)
         if self.is_sleeping {
@@ -1621,6 +1628,7 @@ impl TabInstance {
         self.last_enforced_target = None;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.pending_exclude_wv2.store(false, Ordering::SeqCst);
+        self.self_restart_until = None;
 
         if immediate_kill {
             // CRITICAL: Never invoke synchronous cross-process HWND APIs (ShowWindow/SetWindowRgn) on
@@ -1664,6 +1672,7 @@ impl TabInstance {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
+        self.self_restart_until = None;
         self.has_saved_styles = false;
         self.has_crop_rgn = false;
         self.state = TabState::Idle;
@@ -1688,6 +1697,7 @@ impl TabInstance {
     /// settings/auth/databases, returning `Some((pid, exclude_wv2))` for the parallel shutdown wait.
     /// Kernel-suspended or hung apps are terminated immediately to prevent exit deadlocks.
     pub fn begin_graceful_shutdown(&mut self) -> Option<(u32, bool)> {
+        self.self_restart_until = None;
         self.launch_gen.fetch_add(1, Ordering::SeqCst);
         if self.is_web() {
             self.close_child(true);
@@ -1873,10 +1883,37 @@ impl TabInstance {
         }
 
         if self.state != TabState::Embedded {
+            // If an embedded native app recently exited on its own (e.g. Stream Tube / ytm-rs built-in self-updater
+            // replacing & relaunching its .exe), seamlessly re-dock its newly launched window within 20 seconds!
+            if self.state == TabState::Idle {
+                if let Some(until) = self.self_restart_until {
+                    if Instant::now() < until {
+                        let exe = self.app.resolved_executable_path();
+                        if !exe.is_empty() && Path::new(&exe).is_file() {
+                            if let Some(new_hwnd) = find_main_window_by_exe(&exe, self.owner_hwnd) {
+                                self.self_restart_until = None;
+                                self.attach_native_window(
+                                    new_hwnd,
+                                    self.owner_hwnd,
+                                    RECT::default(),
+                                    content_screen_rect,
+                                    hub_visible,
+                                );
+                                return true;
+                            }
+                        }
+                    } else {
+                        self.self_restart_until = None;
+                    }
+                }
+            }
             return false;
         }
         if !self.is_child_alive() {
             self.clear_native_runtime_state();
+            if !self.app.resolved_executable_path().is_empty() {
+                self.self_restart_until = Some(Instant::now() + Duration::from_secs(20));
+            }
             return true;
         }
 

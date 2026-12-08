@@ -9,6 +9,7 @@ mod dialogs;
 mod dock;
 mod favicon;
 mod messenger;
+mod monitor;
 mod preview;
 mod sponsorblock;
 mod store;

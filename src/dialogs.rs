@@ -56,14 +56,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenuEx, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
     MB_ICONINFORMATION, MB_OK,
     CB_GETDROPPEDSTATE, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HMENU, IDC_ARROW, LBN_DBLCLK, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
-    LBS_NOTIFY,
+    GWLP_USERDATA, HMENU, IDC_ARROW, LBN_DBLCLK, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED,
     WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
     WM_PAINT, WM_SETFONT, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_DLGMODALFRAME, WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const BG_DARK_BGR: u32 = 0x001B_1818; // #18181B
@@ -224,20 +224,20 @@ fn yt_codec_desc(mode: &str) -> &'static str {
 struct SettingsD2dState {
     hwnd: HWND,
     owner: HWND,
-    values: [bool; 10], // 0..5 general, 5=adblock, 6=sponsorblock, 7=opt_media, 8=msgr_desktop, 9=msgr_block_typing
+    values: [bool; 11], // 0..5 general, 5=adblock, 6=sponsorblock, 7=opt_media, 8=auto_hd, 9=msgr_desktop, 10=msgr_block_typing
     yt_codec_idx: usize,
     app_lang_idx: usize,
     adblock_status: String,
     updating_filters: bool,
     filters_updated: bool,
     adblock_rx: Option<Receiver<AdblockUiMsg>>,
-    hover_row: Option<usize>, // 0..12 (0..10 toggles, 10 = yt_codec, 11 = app_language)
+    hover_row: Option<usize>, // 0..13 (0..11 toggles, 11 = yt_codec, 12 = app_language)
     focused_row: Option<usize>,
     hover_btn: Option<usize>, // 0 = Save, 1 = Cancel, 2 = Update Filters
     tracking_mouse: bool,
     done: bool,
     accepted: bool,
-    row_rects: [RECT; 12],
+    row_rects: [RECT; 13],
     section_y: i32,
     note_y: i32,
     scroll_y: i32,
@@ -319,7 +319,7 @@ impl SettingsD2dState {
         self.viewport_bottom = (h - 56).max(self.viewport_top + 80);
 
         // Compute total unshifted content bottom to determine scroll range cleanly on 768p & 1080p@150%
-        let content_total_h = 5 * 54 + 6 + 22 + 7 * 58 + 44; // 748 DIP
+        let content_total_h = 5 * 54 + 6 + 22 + 8 * 58 + 44; // 806 DIP
         let viewport_h = (self.viewport_bottom - self.viewport_top).max(1);
         self.max_scroll = (content_total_h - viewport_h).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll);
@@ -331,7 +331,7 @@ impl SettingsD2dState {
         }
         self.section_y = y + 6;
         y = self.section_y + 22;
-        for i in 5..12 {
+        for i in 5..13 {
             self.row_rects[i] = mk_rect(pad, y, row_w, 52);
             y += 58;
         }
@@ -548,8 +548,8 @@ impl SettingsD2dState {
                     let lang_label = app_lang_label(lang_mode);
                     let lang_desc = app_lang_desc(lang_mode);
 
-                    // 12 Setting card rows (0..10 toggles, 10 = YouTube Codec, 11 = Default App Language)
-                    for i in 0..12 {
+                    // 13 Setting card rows (0..11 toggles, 11 = YouTube Codec, 12 = Default App Language)
+                    for i in 0..13 {
                         let rr = r2f(self.row_rects[i]);
                         let hov = self.hover_row == Some(i);
                         let foc = self.focused_row == Some(i);
@@ -596,22 +596,26 @@ impl SettingsD2dState {
                                 "Tự bỏ qua đoạn tài trợ, tự quảng bá, nhắc tương tác, intro/outro + Hoàn tác.",
                             ),
                             7 => (
-                                "Tối ưu GPU/RAM media (YouTube · FB · IG · Threads)",
-                                "Tắt Ambient Mode 60fps YouTube & tự dừng video cuộn khuất màn hình.",
+                                "Tối ưu GPU/RAM media (YouTube · FB · IG · Threads · TikTok)",
+                                "Tắt Ambient Mode YouTube, dừng video khuất màn hình & đóng băng animation nền.",
                             ),
                             8 => (
+                                "Tự động cải thiện chất lượng video HD theo tốc độ mạng",
+                                "Tự chọn HD/FullHD/4K khi mạng khỏe và tự hạ mượt chống giật lag khi mạng yếu.",
+                            ),
+                            9 => (
                                 "Messenger Desktop kiểu fMess (WebView2 gộp)",
                                 "Ẩn thanh top FB, ghim chat, double-click trả lời, zoom ảnh & chung cookies 100%.",
                             ),
-                            9 => (
+                            10 => (
                                 "Messenger · Ẩn trạng thái đang gõ",
                                 "Chặn gửi tín hiệu đang gõ (chuột phải tab Messenger để bật Ẩn avatar / Che mờ).",
                             ),
-                            10 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
+                            11 => ("Codec video YouTube (xử lý video nặng CPU/GPU)", codec_desc),
                             _ => ("Ngôn ngữ mặc định cho ứng dụng & WebView2", lang_desc),
                         };
 
-                        let right_reserve = if i >= 10 { 134.0 } else { 70.0 };
+                        let right_reserve = if i >= 11 { 134.0 } else { 70.0 };
                         let text_right = rr.right - right_reserve;
                         if let Some(ref fmt) = self.fmt_title {
                             draw_d2d_txt(
@@ -639,7 +643,7 @@ impl SettingsD2dState {
                             );
                         }
 
-                        if i < 10 {
+                        if i < 11 {
                             // Right pill toggle switch (44 x 24)
                             let on = self.values[i];
                             let sw_w = 44.0;
@@ -683,8 +687,8 @@ impl SettingsD2dState {
                                 br,
                             );
                         } else {
-                            // Row 10 (YouTube Codec) & Row 11 (Default Language): clickable badge pill on the right
-                            let (pill_label, is_default) = if i == 10 {
+                            // Row 11 (YouTube Codec) & Row 12 (Default Language): clickable badge pill on the right
+                            let (pill_label, is_default) = if i == 11 {
                                 (codec_label, codec_mode == "Auto")
                             } else {
                                 (lang_label, lang_mode == "vi-VN")
@@ -746,7 +750,7 @@ impl SettingsD2dState {
                         draw_d2d_txt(
                             rt,
                             br,
-                            "Luôn bật tự động: EcoQoS từng tab ẩn + xả Working Set + V8 256 MB + giới hạn 3 renderer + tắt Prerender2/BFCache. Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
+                            "Luôn bật tự động: EcoQoS từng tab ẩn + xả Working Set + V8 512 MB + Cache 256/128 MB giữ nguyên chất lượng HD/4K + TrySuspend 0% CPU. Đổi Codec hiệu lực khi Ctrl+R; đổi Ngôn ngữ hiệu lực khi mở lại tab/app.",
                             fmt,
                             note_r,
                             D2dTheme::TEXT_MUTED,
@@ -1054,6 +1058,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
                 cfg.web_adblock_enabled,
                 cfg.web_sponsorblock_enabled,
                 cfg.web_optimize_media,
+                cfg.web_auto_hd_video,
                 cfg.messenger_desktop_layout,
                 cfg.messenger_block_typing,
             ],
@@ -1069,7 +1074,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             tracking_mouse: false,
             done: false,
             accepted: false,
-            row_rects: [RECT::default(); 12],
+            row_rects: [RECT::default(); 13],
             section_y: 0,
             note_y: 0,
             scroll_y: 0,
@@ -1142,8 +1147,9 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> (bool, bool) {
             cfg.web_adblock_enabled = vals[5];
             cfg.web_sponsorblock_enabled = vals[6];
             cfg.web_optimize_media = vals[7];
-            cfg.messenger_desktop_layout = vals[8];
-            cfg.messenger_block_typing = vals[9];
+            cfg.web_auto_hd_video = vals[8];
+            cfg.messenger_desktop_layout = vals[9];
+            cfg.messenger_block_typing = vals[10];
             cfg.yt_codec_mode = YT_CODEC_MODES[codec_idx % YT_CODEC_MODES.len()].to_string();
             cfg.app_language = APP_LANG_MODES[lang_idx % APP_LANG_MODES.len()].to_string();
             (true, filters_updated)
@@ -1221,7 +1227,7 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let prev = (st.hover_row, st.hover_btn);
                 let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
                 st.hover_row = if in_vp {
-                    (0..12).find(|&i| pt_in_rect(st.row_rects[i], x, y))
+                    (0..13).find(|&i| pt_in_rect(st.row_rects[i], x, y))
                 } else {
                     None
                 };
@@ -1274,17 +1280,17 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let y = ((py as f32) / scale).round() as i32;
                 let in_vp = y >= st.viewport_top && y < st.viewport_bottom;
                 if in_vp {
-                    if let Some(i) = (0..10).find(|&i| pt_in_rect(st.row_rects[i], x, y)) {
+                    if let Some(i) = (0..11).find(|&i| pt_in_rect(st.row_rects[i], x, y)) {
                         st.values[i] = !st.values[i];
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    if pt_in_rect(st.row_rects[10], x, y) {
+                    if pt_in_rect(st.row_rects[11], x, y) {
                         st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    if pt_in_rect(st.row_rects[11], x, y) {
+                    if pt_in_rect(st.row_rects[12], x, y) {
                         st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
@@ -1328,8 +1334,8 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
                 let reverse = vk == VK_UP.0
                     || (vk == VK_TAB.0 && (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0);
                 let next = match st.focused_row {
-                    None => if reverse { 11 } else { 0 },
-                    Some(cur) => if reverse { (cur + 11) % 12 } else { (cur + 1) % 12 },
+                    None => if reverse { 12 } else { 0 },
+                    Some(cur) => if reverse { (cur + 12) % 13 } else { (cur + 1) % 13 },
                 };
                 st.focused_row = Some(next);
                 // Auto-scroll focused row into viewport cleanly when screen is compact
@@ -1346,11 +1352,11 @@ unsafe extern "system" fn settings_d2d_wnd_proc(
             } else if vk == VK_SPACE.0 {
                 let mut st = cell.borrow_mut();
                 if let Some(i) = st.focused_row {
-                    if i < 10 {
+                    if i < 11 {
                         st.values[i] = !st.values[i];
-                    } else if i == 10 {
-                        st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
                     } else if i == 11 {
+                        st.yt_codec_idx = (st.yt_codec_idx + 1) % YT_CODEC_MODES.len();
+                    } else if i == 12 {
                         st.app_lang_idx = (st.app_lang_idx + 1) % APP_LANG_MODES.len();
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1830,6 +1836,21 @@ unsafe extern "system" fn modal_wnd_proc(
             let (mut done, mut accepted) = (false, false);
             if let Some(ref mut f) = cb {
                 f(hwnd, eff_id, &mut done, &mut accepted);
+            }
+            let mut st = cell.borrow_mut();
+            st.on_cmd = cb;
+            if done {
+                st.done = true;
+                st.accepted = accepted;
+            }
+            return LRESULT(0);
+        }
+        WM_ADBLOCK_UI => {
+            // Async background task completion notification routed to `on_cmd` with synthetic ID `0xFFFE`
+            let mut cb = cell.borrow_mut().on_cmd.take();
+            let (mut done, mut accepted) = (false, false);
+            if let Some(ref mut f) = cb {
+                f(hwnd, 0xFFFE, &mut done, &mut accepted);
             }
             let mut st = cell.borrow_mut();
             st.on_cmd = cb;
@@ -2428,7 +2449,395 @@ pub struct AdblockPanelResult {
     pub changed: bool,
     pub reload_tab: bool,
     pub start_picker: bool,
+    pub open_custom_filters: bool,
     pub open_full_settings: bool,
+}
+
+#[derive(Clone, Debug)]
+enum CustomFilterRow {
+    Rule(String),
+    List(String),
+    Cosmetic(String, String),
+}
+
+struct CustomFilterModel {
+    cfg: HubConfig,
+    current_host: String,
+    rows: Vec<CustomFilterRow>,
+    changed: bool,
+    downloading: bool,
+    dl_rx: Option<Receiver<(String, Result<usize, String>)>>,
+}
+
+impl CustomFilterModel {
+    fn rebuild_rows(&mut self) -> Vec<String> {
+        self.rows.clear();
+        let mut labels = Vec::new();
+        for u in &self.cfg.adblock_custom_lists {
+            self.rows.push(CustomFilterRow::List(u.clone()));
+            labels.push(format!("[Danh sách] {u}"));
+        }
+        for r in &self.cfg.adblock_custom_rules {
+            self.rows.push(CustomFilterRow::Rule(r.clone()));
+            labels.push(format!("[Luật] {r}"));
+        }
+        let mut hosts: Vec<String> = self.cfg.adblock_custom_cosmetic.keys().cloned().collect();
+        let cur = HubConfig::normalize_host_key(&self.current_host);
+        hosts.sort_by(|a, b| {
+            let a_cur = !cur.is_empty() && crate::adblock::host_matches_domain(&cur, &HubConfig::normalize_host_key(a));
+            let b_cur = !cur.is_empty() && crate::adblock::host_matches_domain(&cur, &HubConfig::normalize_host_key(b));
+            b_cur.cmp(&a_cur).then_with(|| a.cmp(b))
+        });
+        for h in hosts {
+            if let Some(sels) = self.cfg.adblock_custom_cosmetic.get(&h) {
+                for s in sels {
+                    self.rows.push(CustomFilterRow::Cosmetic(h.clone(), s.clone()));
+                    labels.push(format!("[Ẩn #{h}] {s}"));
+                }
+            }
+        }
+        labels
+    }
+}
+
+/// Dark PerMonitorV2 modal for adding/deleting custom ABP/uBO filter rules, HTTPS filter list subscriptions,
+/// and Element Picker cosmetic rules with instant validation & live hot-reload.
+pub fn show_custom_adblock_filters_dialog(
+    owner: HWND,
+    current_host: &str,
+    cfg: &mut HubConfig,
+) -> bool {
+    let model = Rc::new(RefCell::new(CustomFilterModel {
+        cfg: cfg.clone(),
+        current_host: current_host.to_string(),
+        rows: Vec::new(),
+        changed: false,
+        downloading: false,
+        dl_rx: None,
+    }));
+    let handles = Rc::new(RefCell::new([HWND::default(); 4])); // [e_input, lbl_status, lbl_list, lb]
+    let m_build = model.clone();
+    let h_build = handles.clone();
+    let m_cmd = model.clone();
+    let h_cmd = handles.clone();
+
+    unsafe fn refresh_lb(
+        model: &Rc<RefCell<CustomFilterModel>>,
+        lb: HWND,
+        lbl_list: HWND,
+        keep_sel: Option<usize>,
+    ) {
+        let labels = model.borrow_mut().rebuild_rows();
+        let _ = SendMessageW(lb, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        for l in &labels {
+            let w = to_wide(l);
+            let _ = SendMessageW(lb, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        }
+        if !labels.is_empty() {
+            let sel = keep_sel.unwrap_or(0).min(labels.len() - 1);
+            let _ = SendMessageW(lb, LB_SETCURSEL, WPARAM(sel), LPARAM(0));
+        }
+        let header = format!(
+            "Bộ lọc tùy chỉnh đang kích hoạt ({} mục · Luật / Danh sách / Ẩn phần tử):",
+            labels.len()
+        );
+        let wh = to_wide(&header);
+        let _ = SetWindowTextW(lbl_list, PCWSTR(wh.as_ptr()));
+    }
+
+    let _ = run_modal_dialog(
+        owner,
+        "Quản lý Bộ lọc tùy chỉnh · AdBlock",
+        616,
+        466,
+        vec![201, 2],
+        vec![],
+        move |dlg, font| unsafe {
+            mk_label(
+                dlg,
+                font,
+                "Nhập luật ABP/uBO (vd: ||ads.site.com^, site.com##.banner) hoặc URL danh sách https://...:",
+                20,
+                16,
+                560,
+                20,
+            );
+            let e_in = mk_edit(dlg, font, 101, "", 20, 42, 466, 28);
+            mk_owner_btn(dlg, font, 201, "+ Thêm", 494, 42, 86, 28);
+
+            let sc = modal_scale(dlg);
+            let cls_static = to_wide("STATIC");
+            let init_st = to_wide("Gợi ý: ||domain.com^ chặn tên miền · @@||domain.com^ ngoại lệ · https://... đăng ký list.");
+            let lbl_status = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_static.as_ptr()),
+                PCWSTR(init_st.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                sc_px(20, sc),
+                sc_px(76, sc),
+                sc_px(560, sc),
+                sc_px(20, sc),
+                dlg,
+                HMENU(102usize as *mut _),
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(lbl_status, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lbl_status, 20, 76, 560, 20);
+
+            let init_lh = to_wide("Bộ lọc tùy chỉnh đang kích hoạt:");
+            let lbl_list = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_static.as_ptr()),
+                PCWSTR(init_lh.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                sc_px(20, sc),
+                sc_px(102, sc),
+                sc_px(560, sc),
+                sc_px(20, sc),
+                dlg,
+                HMENU(104usize as *mut _),
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(lbl_list, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lbl_list, 20, 102, 560, 20);
+
+            let cls_lb = to_wide("LISTBOX");
+            let lb = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_lb.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(LBS_NOTIFY as u32),
+                sc_px(20, sc),
+                sc_px(126, sc),
+                sc_px(560, sc),
+                sc_px(244, sc),
+                dlg,
+                HMENU(103usize as *mut _),
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(lb, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lb, 20, 126, 560, 244);
+
+            mk_owner_btn(dlg, font, 202, "Xóa mục chọn", 20, 384, 122, 32);
+            mk_owner_btn(dlg, font, 203, "Xóa tất cả", 150, 384, 108, 32);
+            mk_owner_btn(dlg, font, 2, "Xong & Áp dụng", 442, 384, 138, 32);
+
+            *h_build.borrow_mut() = [e_in, lbl_status, lbl_list, lb];
+            refresh_lb(&m_build, lb, lbl_list, Some(0));
+        },
+        move |dlg, id, done, accepted| unsafe {
+            let [e_in, lbl_status, lbl_list, lb] = *h_cmd.borrow();
+            let set_status = |msg: &str| {
+                let w = to_wide(msg);
+                let _ = SetWindowTextW(lbl_status, PCWSTR(w.as_ptr()));
+            };
+            // Enter in Edit box fires ID 1 -> add filter if non-empty, else close; ignore ListBox dbl-click!
+            let eff_id = if id == 1 {
+                let foc = GetFocus();
+                if foc == e_in {
+                    if get_ctl_text(e_in).trim().is_empty() {
+                        2
+                    } else {
+                        201
+                    }
+                } else {
+                    0
+                }
+            } else {
+                id
+            };
+
+            match eff_id {
+                0xFFFE => {
+                    // Async HTTPS filter list download completed on background thread (0 ms UI stall!)
+                    let completed = {
+                        let mut m = m_cmd.borrow_mut();
+                        let got = m.dl_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+                        if got.is_some() {
+                            m.downloading = false;
+                            m.dl_rx = None;
+                        }
+                        got
+                    };
+                    if let Some((u, dl_res)) = completed {
+                        match dl_res {
+                            Ok(lines) => {
+                                let add_res = {
+                                    let mut m = m_cmd.borrow_mut();
+                                    let r = m.cfg.add_custom_adblock_list(&u);
+                                    if r.is_ok() {
+                                        m.changed = true;
+                                    }
+                                    r
+                                };
+                                match add_res {
+                                    Ok(_) => {
+                                        let empty = to_wide("");
+                                        let _ = SetWindowTextW(e_in, PCWSTR(empty.as_ptr()));
+                                        refresh_lb(&m_cmd, lb, lbl_list, Some(0));
+                                        set_status(&format!(
+                                            "Đã tải & thêm danh sách bộ lọc (~{lines} dòng luật)."
+                                        ));
+                                    }
+                                    Err(e) => set_status(&format!("Lỗi: {e}")),
+                                }
+                            }
+                            Err(err) => set_status(&format!("Lỗi: {err}")),
+                        }
+                    }
+                }
+                201 => {
+                    if m_cmd.borrow().downloading {
+                        set_status("Đang tải danh sách bộ lọc trước đó, vui lòng chờ giây lát...");
+                        return;
+                    }
+                    let raw = get_ctl_text(e_in).trim().to_string();
+                    if raw.is_empty() {
+                        set_status("Vui lòng nhập luật lọc hoặc URL https:// trước khi bấm + Thêm.");
+                        let _ = SetFocus(e_in);
+                        return;
+                    }
+                    let low = raw.to_ascii_lowercase();
+                    if low.starts_with("http://") {
+                        set_status("Lỗi: Danh sách bộ lọc tùy chỉnh bắt buộc dùng https:// (không dùng http://).");
+                        return;
+                    }
+                    if low.starts_with("https://") {
+                        // Validate URL against a dry-run clone BEFORE spawning background WinHTTP fetch
+                        let validated = {
+                            let m = m_cmd.borrow();
+                            let mut probe = m.cfg.clone();
+                            probe.add_custom_adblock_list(&raw)
+                        };
+                        match validated {
+                            Ok(u) => {
+                                let (tx, rx) = mpsc::channel();
+                                {
+                                    let mut m = m_cmd.borrow_mut();
+                                    m.downloading = true;
+                                    m.dl_rx = Some(rx);
+                                }
+                                set_status("Đang tải và kiểm tra danh sách bộ lọc HTTPS ở nền...");
+                                let dlg_raw = dlg.0 as isize;
+                                let u_bg = u.clone();
+                                std::thread::spawn(move || {
+                                    let res = adblock::download_and_validate_custom_list_file(&u_bg);
+                                    let _ = tx.send((u_bg, res));
+                                    let _ = PostMessageW(
+                                        HWND(dlg_raw as *mut _),
+                                        WM_ADBLOCK_UI,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                });
+                            }
+                            Err(e) => set_status(&format!("Lỗi: {e}")),
+                        }
+                    } else {
+                        let res = {
+                            let mut m = m_cmd.borrow_mut();
+                            let r = m.cfg.add_custom_adblock_rule(&raw);
+                            if r.is_ok() {
+                                m.changed = true;
+                            }
+                            r
+                        };
+                        match res {
+                            Ok(added) => {
+                                let empty = to_wide("");
+                                let _ = SetWindowTextW(e_in, PCWSTR(empty.as_ptr()));
+                                refresh_lb(&m_cmd, lb, lbl_list, Some(0));
+                                set_status(&format!("Đã thêm luật: {added}"));
+                                let _ = SetFocus(e_in);
+                            }
+                            Err(e) => set_status(&format!("Lỗi: {e}")),
+                        }
+                    }
+                }
+                202 => {
+                    let sel = SendMessageW(lb, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel < 0 {
+                        set_status("Hãy chọn một mục trong danh sách để xóa.");
+                        return;
+                    }
+                    let idx = sel as usize;
+                    let removed_desc = {
+                        let mut m = m_cmd.borrow_mut();
+                        if idx >= m.rows.len() {
+                            None
+                        } else {
+                            let item = m.rows[idx].clone();
+                            let ok = match &item {
+                                CustomFilterRow::Rule(r) => m.cfg.remove_custom_adblock_rule(r),
+                                CustomFilterRow::List(u) => m.cfg.remove_custom_adblock_list(u),
+                                CustomFilterRow::Cosmetic(h, s) => m.cfg.remove_custom_cosmetic_rule(h, s),
+                            };
+                            if ok {
+                                m.changed = true;
+                                Some(match item {
+                                    CustomFilterRow::Rule(r) => format!("Đã xóa luật: {r}"),
+                                    CustomFilterRow::List(u) => format!("Đã xóa danh sách: {u}"),
+                                    CustomFilterRow::Cosmetic(h, s) => format!("Đã xóa luật ẩn #{h}: {s}"),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(desc) = removed_desc {
+                        refresh_lb(&m_cmd, lb, lbl_list, Some(idx));
+                        set_status(&desc);
+                    }
+                }
+                203 => {
+                    let cleared = {
+                        let mut m = m_cmd.borrow_mut();
+                        let count = m.rows.len();
+                        if count > 0 {
+                            m.cfg.adblock_custom_rules.clear();
+                            m.cfg.adblock_custom_lists.clear();
+                            m.cfg.adblock_custom_cosmetic.clear();
+                            m.changed = true;
+                        }
+                        count
+                    };
+                    if cleared > 0 {
+                        refresh_lb(&m_cmd, lb, lbl_list, None);
+                        set_status(&format!("Đã xóa toàn bộ {cleared} bộ lọc tùy chỉnh."));
+                    } else {
+                        set_status("Chưa có bộ lọc tùy chỉnh nào để xóa.");
+                    }
+                }
+                2 => {
+                    *done = true;
+                    *accepted = true;
+                }
+                _ => {}
+            }
+        },
+    );
+
+    let m = model.borrow();
+    if m.changed {
+        cfg.adblock_custom_rules = m.cfg.adblock_custom_rules.clone();
+        cfg.adblock_custom_lists = m.cfg.adblock_custom_lists.clone();
+        cfg.adblock_custom_cosmetic = m.cfg.adblock_custom_cosmetic.clone();
+        true
+    } else {
+        false
+    }
 }
 
 struct AdblockPanelState {
@@ -2441,7 +2850,7 @@ struct AdblockPanelState {
     filter_mode: String,
     recent_blocked: Vec<String>,
     custom_rules_count: usize,
-    clear_custom_requested: bool,
+    open_custom_filters: bool,
 
     site_enabled: bool,
     global_adblock: bool,
@@ -2886,12 +3295,12 @@ impl AdblockPanelState {
                         rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: sw_r.top + 11.0 }, radiusX: 7.5, radiusY: 7.5 }, br);
                     }
 
-                    // 4. Tool buttons (Element Picker, Clear Custom, Update Filters)
-                    let clear_lbl = format!("Xóa luật tự ẩn ({})", self.custom_rules_count);
+                    // 4. Tool buttons (Element Picker, Custom Filter Manager, Update Filters)
+                    let custom_lbl = format!("Filter tùy chỉnh ({})", self.custom_rules_count);
                     let upd_lbl = if self.updating_filters { "Đang tải..." } else { "Cập nhật bộ lọc" };
                     let tool_defs: [(usize, RECT, &str, bool, bool); 3] = [
                         (0, self.btn_picker, "Chọn & ẩn phần tử", !self.host.is_empty(), false),
-                        (1, self.btn_clear_custom, &clear_lbl, self.custom_rules_count > 0, false),
+                        (1, self.btn_clear_custom, &custom_lbl, true, false),
                         (2, self.btn_update, upd_lbl, !self.updating_filters, self.updating_filters),
                     ];
                     if let Some(ref fmt) = self.fmt_btn {
@@ -3103,7 +3512,7 @@ pub fn show_adblock_panel(
             filter_mode: info.filter_mode.clone(),
             recent_blocked: info.recent_blocked.clone(),
             custom_rules_count: info.custom_rules_count,
-            clear_custom_requested: false,
+            open_custom_filters: false,
             site_enabled,
             global_adblock: cfg.web_adblock_enabled,
             sponsorblock: cfg.web_sponsorblock_enabled,
@@ -3185,7 +3594,7 @@ pub fn show_adblock_panel(
                 s.initial_global_adblock,
                 s.sponsorblock,
                 s.initial_sponsorblock,
-                s.clear_custom_requested,
+                s.open_custom_filters,
                 s.filters_updated,
                 s.start_picker,
                 s.open_full_settings,
@@ -3212,7 +3621,7 @@ pub fn show_adblock_panel(
             init_glob_ab,
             sb,
             init_sb,
-            clear_custom,
+            open_custom_filters,
             filters_updated,
             start_picker,
             open_full_settings,
@@ -3222,6 +3631,7 @@ pub fn show_adblock_panel(
             changed: filters_updated,
             reload_tab: false,
             start_picker,
+            open_custom_filters,
             open_full_settings,
         };
         if site_en != init_site_en && !host.is_empty() {
@@ -3231,25 +3641,20 @@ pub fn show_adblock_panel(
                 cfg.toggle_host_adblock_whitelist(&host);
             }
             res.changed = true;
-            if !start_picker {
+            if !start_picker && !open_custom_filters {
                 res.reload_tab = true;
             }
         }
         if glob_ab != init_glob_ab {
             cfg.web_adblock_enabled = glob_ab;
             res.changed = true;
-            if !start_picker {
+            if !start_picker && !open_custom_filters {
                 res.reload_tab = true;
             }
         }
         if sb != init_sb {
             cfg.web_sponsorblock_enabled = sb;
             res.changed = true;
-        }
-        if clear_custom && !host.is_empty() {
-            if cfg.clear_custom_cosmetic_for_host(&host) > 0 {
-                res.changed = true;
-            }
         }
         res
     }
@@ -3420,11 +3825,9 @@ unsafe extern "system" fn adblock_panel_wnd_proc(
                 st.done = true;
                 return LRESULT(0);
             }
-            if pt_in_rect(st.btn_clear_custom, x, y) && st.custom_rules_count > 0 {
-                st.custom_rules_count = 0;
-                st.clear_custom_requested = true;
-                st.status_line = "Đã xóa toàn bộ luật tự ẩn phần tử cho trang này.".into();
-                let _ = InvalidateRect(hwnd, None, false);
+            if pt_in_rect(st.btn_clear_custom, x, y) {
+                st.open_custom_filters = true;
+                st.done = true;
                 return LRESULT(0);
             }
             if pt_in_rect(st.btn_update, x, y) {

@@ -129,7 +129,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
         CatalogAppItem {
             id: "web-threads".into(),
             name: "Threads".into(),
-            description: "Lướt Threads tức thì, dùng chung nhân WebView2 và tự đóng băng RAM sau 2 phút ẩn.".into(),
+            description: "Lướt Threads tức thì, chung cookies Meta, chặn telemetry/bài tài trợ, giải mã ảnh async và tự đóng băng RAM sau 2 phút ẩn.".into(),
             category: "Social".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),
@@ -142,7 +142,39 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
             sleep_after_minutes: 2,
             default_env: vec![],
         },
+        CatalogAppItem {
+            id: "web-tiktok".into(),
+            name: "TikTok".into(),
+            description: "Xem TikTok Web giữ nguyên chất lượng HD gốc, chặn telemetry/quảng cáo không tốn IPC, ẩn banner tải app và tự ngủ sau 2 phút im lặng.".into(),
+            category: "Social".into(),
+            stack_tag: "WebView2 gộp".into(),
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            install_folder: String::new(),
+            preferred_exe: String::new(),
+            web_url: "https://www.tiktok.com".into(),
+            wake_arguments: String::new(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 2,
+            default_env: vec![],
+        },
         // --- Native Rust / C++ Desktop Apps (GitHub auto-install + manual update check) ---
+        CatalogAppItem {
+            id: "stream-tube".into(),
+            name: "Stream Tube".into(),
+            description: "YouTube native siêu nhẹ (Rust + GPUI + libmpv, không Chromium), không quảng cáo, sẵn SponsorBlock, DeArrow & Return YouTube Dislike.".into(),
+            category: "Video".into(),
+            stack_tag: "Rust · GPUI + mpv".into(),
+            git_hub_repo: "Avaneesh-Inamdar/Stream-Tube-Desktop".into(),
+            asset_pattern: "StreamTube-*-windows-x64.zip".into(),
+            install_folder: "StreamTube".into(),
+            preferred_exe: "streamtube.exe".into(),
+            web_url: String::new(),
+            wake_arguments: String::new(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 5,
+            default_env: vec![],
+        },
         CatalogAppItem {
             id: "ytm-rs".into(),
             name: "YT Music".into(),
@@ -219,45 +251,109 @@ pub fn fetch_latest_release(repo: &str, asset_pattern: &str) -> GitHubReleaseInf
         return info;
     }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let body = match winhttp_get_bytes(&url, Some("Accept: application/vnd.github+json\r\n"), None::<fn(u64, u64)>) {
+    let mut latest_404 = false;
+    match winhttp_get_bytes(
+        &url,
+        Some("Accept: application/vnd.github+json\r\n"),
+        None::<fn(u64, u64)>,
+    ) {
         Ok((status, data)) => {
             if status == 403 {
                 info.error = "GitHub giới hạn lượt API (thử lại sau ít phút).".into();
                 return info;
             } else if status == 404 {
-                info.error = "Không tìm thấy Releases cho repo này.".into();
-                return info;
+                latest_404 = true;
             } else if !(200..300).contains(&status) {
                 info.error = format!("GitHub trả về mã lỗi HTTP {status}.");
                 return info;
+            } else if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
+                if populate_release_from_json(&val, repo, asset_pattern, &mut info) {
+                    return info;
+                }
             }
-            data
         }
         Err(e) => {
             info.error = format!("Lỗi kết nối GitHub: {e}");
             return info;
         }
-    };
-
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        info.error = "Phản hồi GitHub không hợp lệ.".into();
-        return info;
-    };
-
-    info.tag_name = val
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    info.normalized_version = HubAppEntry::normalize_version(&info.tag_name);
-
-    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
-        pick_best_asset(assets, asset_pattern, &mut info);
     }
+
+    // Fallback for multi-platform repos (e.g. Stream-Tube-Desktop interleaving `android-v1.2.x` APK releases
+    // with desktop `v1.0.x` Windows ZIP releases): scan recent 10 releases for the newest non-draft,
+    // non-prerelease release that contains a matching Windows x64 asset!
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    if let Ok((status, data)) = winhttp_get_bytes(
+        &list_url,
+        Some("Accept: application/vnd.github+json\r\n"),
+        None::<fn(u64, u64)>,
+    ) {
+        if status == 403 {
+            info.error = "GitHub giới hạn lượt API (thử lại sau ít phút).".into();
+            return info;
+        }
+        if (200..300).contains(&status) {
+            if let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(&data) {
+                if let Some(best) = select_best_windows_release(&arr, repo, asset_pattern) {
+                    return best;
+                }
+            }
+        }
+    }
+
     if info.download_url.is_empty() {
-        info.error = "Không tìm thấy gói Windows x64 phù hợp trong bản mới nhất.".into();
+        info.error = if latest_404 {
+            "Không tìm thấy Releases cho repo này.".into()
+        } else {
+            "Không tìm thấy gói Windows x64 phù hợp trong các bản phát hành gần nhất.".into()
+        };
     }
     info
+}
+
+fn populate_release_from_json(
+    val: &serde_json::Value,
+    repo: &str,
+    asset_pattern: &str,
+    info: &mut GitHubReleaseInfo,
+) -> bool {
+    let mut cand = GitHubReleaseInfo {
+        repo: repo.to_string(),
+        tag_name: val
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ..Default::default()
+    };
+    cand.normalized_version = HubAppEntry::normalize_version(&cand.tag_name);
+    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+        pick_best_asset(assets, asset_pattern, &mut cand);
+    }
+    if !cand.download_url.is_empty() {
+        *info = cand;
+        true
+    } else {
+        false
+    }
+}
+
+fn select_best_windows_release(
+    releases: &[serde_json::Value],
+    repo: &str,
+    asset_pattern: &str,
+) -> Option<GitHubReleaseInfo> {
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+            || rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            continue;
+        }
+        let mut info = GitHubReleaseInfo::default();
+        if populate_release_from_json(rel, repo, asset_pattern, &mut info) {
+            return Some(info);
+        }
+    }
+    None
 }
 
 fn pick_best_asset(assets: &[serde_json::Value], pattern: &str, info: &mut GitHubReleaseInfo) {
@@ -285,11 +381,15 @@ fn pick_best_asset(assets: &[serde_json::Value], pattern: &str, info: &mut GitHu
             || lower.ends_with(".flatpak")
             || lower.ends_with(".tar.gz")
             || lower.ends_with(".tar.zst")
+            || lower.ends_with(".apk")
+            || lower.ends_with(".aab")
+            || lower.ends_with(".ipa")
             || lower.contains("arm64")
             || lower.contains("aarch64")
             || lower.contains("macos")
             || lower.contains("darwin")
             || lower.contains("linux")
+            || lower.contains("android")
         {
             continue;
         }
@@ -896,5 +996,67 @@ fn winhttp_stream_with_timeouts<F: FnMut(&[u8], u64, u64) -> Result<(), String>>
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_newest_windows_release_past_android_only_releases() {
+        let releases = vec![
+            serde_json::json!({
+                "tag_name": "android-v1.2.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "StreamTube-android-1.2.1.apk",
+                        "browser_download_url": "https://example.com/android.apk",
+                        "size": 25000000
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.7-beta",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "StreamTube-1.0.7-windows-x64.zip",
+                        "browser_download_url": "https://example.com/beta.zip",
+                        "size": 55000000
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.0.6",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "StreamTube-1.0.6-linux-x64.tar.gz",
+                        "browser_download_url": "https://example.com/linux.tar.gz",
+                        "size": 45000000
+                    },
+                    {
+                        "name": "StreamTube-1.0.6-windows-x64.zip",
+                        "browser_download_url": "https://example.com/win.zip",
+                        "size": 56000000
+                    }
+                ]
+            }),
+        ];
+        let best = select_best_windows_release(
+            &releases,
+            "Avaneesh-Inamdar/Stream-Tube-Desktop",
+            "StreamTube-*-windows-x64.zip",
+        )
+        .expect("should select desktop Windows v1.0.6 skipping android-v1.2.1 & prerelease");
+        assert_eq!(best.tag_name, "v1.0.6");
+        assert_eq!(best.normalized_version, "1.0.6");
+        assert_eq!(best.asset_name, "StreamTube-1.0.6-windows-x64.zip");
+        assert_eq!(best.download_url, "https://example.com/win.zip");
     }
 }

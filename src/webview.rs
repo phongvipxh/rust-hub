@@ -97,13 +97,28 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=3 --disk-cache-size=104857600 --media-cache-size=41943040 --enable-gpu-rasterization --enable-zero-copy --process-per-site --js-flags=--max-old-space-size=256,--max-semi-space-size=8";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=6 --disk-cache-size=268435456 --media-cache-size=134217728 --enable-gpu-rasterization --process-per-site --js-flags=--max-old-space-size=512";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
     Off,
     FastTargeted,
     FullAbp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdblockFilterState {
+    mode: AdblockFilterMode,
+    extra_fast_patterns: Vec<String>,
+}
+
+impl Default for AdblockFilterState {
+    fn default() -> Self {
+        Self {
+            mode: AdblockFilterMode::Off,
+            extra_fast_patterns: Vec::new(),
+        }
+    }
 }
 
 const FAST_TARGETED_AD_PATTERNS: &[&str] = &[
@@ -133,6 +148,16 @@ const FAST_TARGETED_AD_PATTERNS: &[&str] = &[
     "*://*.instagram.com/ajax/bz*",
     "*://*.instagram.com/api/v1/loom/*",
     "*://*.instagram.com/api/v1/ads/*",
+    "*://*.threads.com/logging*",
+    "*://*.threads.com/ajax/bz*",
+    "*://*.threads.net/logging*",
+    "*://*.threads.net/ajax/bz*",
+    "*://ads.tiktok.com/*",
+    "*://analytics.tiktok.com/*",
+    "*://business-api.tiktok.com/*",
+    "*://mon*.tiktokv.com/monitor_browser/*",
+    "*://mcs-*.tiktokv.com/v1/list*",
+    "*://log*.tiktokv.com/service/2/app_log/*",
     "*://connect.facebook.net/*/fbevents.js*",
 ];
 
@@ -154,32 +179,85 @@ fn is_fast_targeted_host(host: &str) -> bool {
         || adblock::host_matches_domain(host, "instagram.com")
         || adblock::host_matches_domain(host, "threads.net")
         || adblock::host_matches_domain(host, "threads.com")
+        || adblock::host_matches_domain(host, "tiktok.com")
 }
 
 unsafe fn sync_web_resource_filters(
     wv: &ICoreWebView2,
-    cur_mode: &Rc<RefCell<AdblockFilterMode>>,
+    cur_state: &Rc<RefCell<AdblockFilterState>>,
     adblock_enabled: bool,
     host: &str,
 ) {
-    let desired = if !adblock_enabled {
+    let desired_mode = if !adblock_enabled {
         AdblockFilterMode::Off
     } else if is_fast_targeted_host(host) {
         AdblockFilterMode::FastTargeted
     } else {
         AdblockFilterMode::FullAbp
     };
-    let prev = *cur_mode.borrow();
-    if prev == desired {
+    let desired_extra: Vec<String> = if desired_mode == AdblockFilterMode::FastTargeted {
+        adblock::get_or_load_engine()
+            .custom_network_patterns()
+            .iter()
+            .filter(|p| {
+                !FAST_TARGETED_AD_PATTERNS
+                    .iter()
+                    .any(|base| base.eq_ignore_ascii_case(p))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let (prev_mode, prev_extra) = {
+        let st = cur_state.borrow();
+        if st.mode == desired_mode && st.extra_fast_patterns == desired_extra {
+            return;
+        }
+        (st.mode, st.extra_fast_patterns.clone())
+    };
+    {
+        let mut st = cur_state.borrow_mut();
+        st.mode = desired_mode;
+        st.extra_fast_patterns = desired_extra.clone();
+    }
+
+    // Fast path: staying in FastTargeted, only diff custom extra patterns (zero flicker on core patterns!)
+    if prev_mode == AdblockFilterMode::FastTargeted && desired_mode == AdblockFilterMode::FastTargeted {
+        for pat in &prev_extra {
+            if !desired_extra.contains(pat) {
+                let w = to_wide(pat);
+                let _ = wv.RemoveWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+        }
+        for pat in &desired_extra {
+            if !prev_extra.contains(pat) {
+                let w = to_wide(pat);
+                let _ = wv.AddWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+        }
         return;
     }
-    *cur_mode.borrow_mut() = desired;
 
     // Remove previous filter set cleanly
-    match prev {
+    match prev_mode {
         AdblockFilterMode::Off => {}
         AdblockFilterMode::FastTargeted => {
             for pat in FAST_TARGETED_AD_PATTERNS {
+                let w = to_wide(pat);
+                let _ = wv.RemoveWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+            for pat in &prev_extra {
                 let w = to_wide(pat);
                 let _ = wv.RemoveWebResourceRequestedFilter(
                     PCWSTR(w.as_ptr()),
@@ -196,12 +274,20 @@ unsafe fn sync_web_resource_filters(
     }
 
     // Install new filter set:
-    // - FastTargeted (YouTube/FB/Messenger/IG/Threads): ZERO Mojo IPC on googlevideo.com chunks, ytimg.com, fbcdn.net!
-    // - FullAbp (all other sites): full ABPVN+uBO+EasyList while still bypassing MEDIA/FONT/STYLESHEET!
-    match desired {
+    // - FastTargeted (YouTube/FB/Messenger/IG/Threads/TikTok): ZERO Mojo IPC on googlevideo.com / fbcdn / tiktokcdn chunks,
+    //   while still registering any user custom network rules!
+    // - FullAbp (all other sites): full ABPVN+uBO+EasyList+custom lists while still bypassing MEDIA/FONT/STYLESHEET!
+    match desired_mode {
         AdblockFilterMode::Off => {}
         AdblockFilterMode::FastTargeted => {
             for pat in FAST_TARGETED_AD_PATTERNS {
+                let w = to_wide(pat);
+                let _ = wv.AddWebResourceRequestedFilter(
+                    PCWSTR(w.as_ptr()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+            for pat in &desired_extra {
                 let w = to_wide(pat);
                 let _ = wv.AddWebResourceRequestedFilter(
                     PCWSTR(w.as_ptr()),
@@ -264,6 +350,7 @@ pub struct WebOptConfig {
     pub yt_codec_mode: String, // "Auto" | "BlockAv1" | "H264Only" | "H264_30fps"
     pub app_language: String,  // "vi-VN" | "en-US" | "system"
     pub optimize_media: bool,
+    pub auto_hd_video: bool,
     pub messenger: MessengerOptions,
     pub whitelisted_hosts: Vec<String>,
     pub custom_cosmetic: HashMap<String, Vec<String>>,
@@ -277,6 +364,7 @@ impl WebOptConfig {
             yt_codec_mode: cfg.yt_codec_mode.clone(),
             app_language: cfg.app_language.clone(),
             optimize_media: cfg.web_optimize_media,
+            auto_hd_video: cfg.web_auto_hd_video,
             messenger: MessengerOptions {
                 desktop_layout: cfg.messenger_desktop_layout,
                 pinned_chats: cfg.messenger_pinned_chats,
@@ -362,7 +450,7 @@ pub struct WebTabSlot {
     pub webview: Option<ICoreWebView2>,
     pub doc_script_ids: Rc<RefCell<Vec<String>>>,
     pub doc_script_gen: Rc<RefCell<u32>>,
-    filter_mode: Rc<RefCell<AdblockFilterMode>>,
+    filter_mode: Rc<RefCell<AdblockFilterState>>,
     pub app_origin_host: Rc<RefCell<String>>,
     pub current_host: Rc<RefCell<String>>,
     pub is_messenger_tab: Rc<RefCell<bool>>,
@@ -866,10 +954,10 @@ impl WebTabSlot {
             .lock()
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-        let mode = match *b.filter_mode.borrow() {
+        let mode = match b.filter_mode.borrow().mode {
             AdblockFilterMode::Off => "Tạm tắt",
             AdblockFilterMode::FastTargeted => "FastTargeted · 0 IPC Media",
-            AdblockFilterMode::FullAbp => "FullAbp · 6 bộ lọc",
+            AdblockFilterMode::FullAbp => "FullAbp · 6+ bộ lọc",
         };
         (host, count, recent, mode)
     }
@@ -1176,8 +1264,8 @@ impl WebTabSlot {
                 String::new()
             };
             let js = format!(
-                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();{}",
-                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media, msgr_js
+                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{},autoHd:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();{}",
+                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media, opt.auto_hd_video, msgr_js
             );
             let wjs = to_wide(&js);
             unsafe {
@@ -1187,15 +1275,15 @@ impl WebTabSlot {
         }
     }
 
-    /// Lightweight cosmetic-CSS-only refresh called when the background 6-list AdBlock engine finishes compiling!
+    /// Lightweight cosmetic CSS + custom FastTargeted pattern refresh when the AdBlock engine reloads!
     pub fn refresh_cosmetic_only_rc(slot: &Rc<RefCell<WebTabSlot>>, opt: &WebOptConfig) {
-        let (wv, host) = {
+        let (wv, host, filter_state) = {
             let b = slot.borrow();
             if b.closed {
                 return;
             }
             if b.is_suspended.load(Ordering::Relaxed) || b.suspend_pending.load(Ordering::Relaxed) {
-                // Defer to wake-up so sleeping tabs also pick up newly compiled/updated 6-list cosmetic CSS
+                // Defer to wake-up so sleeping tabs also pick up newly compiled/updated cosmetic CSS & filters
                 // without discarding any previously queued reload_after flag!
                 let mut pend = b.pending_live_opts.borrow_mut();
                 let prev_reload = pend.as_ref().map(|(_, r)| *r).unwrap_or(false);
@@ -1206,13 +1294,17 @@ impl WebTabSlot {
                 return;
             };
             let h = b.current_host.borrow().clone();
-            (wv, h)
+            (wv, h, b.filter_mode.clone())
         };
         let eff_host = if host.is_empty() {
             current_webview_host(&wv)
         } else {
             host
         };
+        let site_ab = opt.is_adblock_active_for_host(&eff_host);
+        unsafe {
+            sync_web_resource_filters(&wv, &filter_state, site_ab, &eff_host);
+        }
         inject_cosmetic_css(&wv, &eff_host, opt);
     }
 
@@ -1450,6 +1542,85 @@ impl SharedWebEngine {
         *self.browser_pid.borrow()
     }
 
+    /// Asynchronously queries `ICoreWebView2Environment13::GetProcessExtendedInfos` to map every
+    /// `SharedWebView2` process (`pid`, `kind`, associated `frame_ids`) for the live Resource Monitor.
+    pub fn query_process_infos_async<F: FnOnce(Vec<(u32, i32, Vec<u32>)>) + 'static>(
+        &self,
+        on_done: F,
+    ) {
+        let env_opt = self.env.borrow().clone();
+        let Some(env) = env_opt else {
+            on_done(Vec::new());
+            return;
+        };
+        let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+            on_done(Vec::new());
+            return;
+        };
+        let mut cb_opt = Some(on_done);
+        let handler: ICoreWebView2GetProcessExtendedInfosCompletedHandler =
+            GetProcessExtendedInfosCompletedHandler::create(Box::new(move |hr, coll_opt| {
+                let mut out = Vec::new();
+                if hr.is_ok() {
+                    if let Some(coll) = coll_opt {
+                        unsafe {
+                            let mut count = 0u32;
+                            if coll.Count(&mut count).is_ok() {
+                                for i in 0..count {
+                                    let Ok(ext) = coll.GetValueAtIndex(i) else { continue };
+                                    let Ok(pinfo) = ext.ProcessInfo() else { continue };
+                                    let mut pid_i = 0i32;
+                                    let mut kind = COREWEBVIEW2_PROCESS_KIND(0);
+                                    if pinfo.ProcessId(&mut pid_i).is_err() || pid_i <= 0 {
+                                        continue;
+                                    }
+                                    let _ = pinfo.Kind(&mut kind);
+                                    let mut fids = Vec::new();
+                                    if kind == COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                                        if let Ok(frames) = ext.AssociatedFrameInfos() {
+                                            if let Ok(iter) = frames.GetIterator() {
+                                                let mut has = BOOL(0);
+                                                while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
+                                                    if let Ok(fi) = iter.GetCurrent() {
+                                                        let mut cur = Some(fi);
+                                                        for _ in 0..8 {
+                                                            let Some(f_now) = cur.take() else { break };
+                                                            if let Ok(fi2) = f_now.cast::<ICoreWebView2FrameInfo2>() {
+                                                                let mut fid = 0u32;
+                                                                if fi2.FrameId(&mut fid).is_ok()
+                                                                    && fid != 0
+                                                                    && !fids.contains(&fid)
+                                                                {
+                                                                    fids.push(fid);
+                                                                }
+                                                                cur = fi2.ParentFrameInfo().ok();
+                                                            }
+                                                        }
+                                                    }
+                                                    let mut moved = BOOL(0);
+                                                    if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out.push((pid_i as u32, kind.0, fids));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(cb) = cb_opt.take() {
+                    cb(out);
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = env13.GetProcessExtendedInfos(&handler);
+        }
+    }
+
     /// Drops the shared ICoreWebView2Environment COM reference on clean app exit or idle grace expiry
     /// so msedgewebview2.exe flushes cleanly and any in-flight environment creation callback is invalidated.
     /// Records `last_released_pid` so any rapid reopen waits asynchronously for UDF unlock before recreating.
@@ -1615,7 +1786,7 @@ impl SharedWebEngine {
             webview: None,
             doc_script_ids: Rc::new(RefCell::new(Vec::new())),
             doc_script_gen: Rc::new(RefCell::new(0)),
-            filter_mode: Rc::new(RefCell::new(AdblockFilterMode::Off)),
+            filter_mode: Rc::new(RefCell::new(AdblockFilterState::default())),
             app_origin_host: Rc::new(RefCell::new(init_host.clone())),
             current_host: Rc::new(RefCell::new(init_host)),
             is_messenger_tab: Rc::new(RefCell::new(messenger::is_messenger_url(url))),
@@ -2350,7 +2521,7 @@ unsafe fn attach_cosmetic_and_source_tracker(
     opts: Rc<RefCell<WebOptConfig>>,
     cached_host: Rc<RefCell<String>>,
     top_nav_url: Rc<RefCell<String>>,
-    filter_mode: Rc<RefCell<AdblockFilterMode>>,
+    filter_mode: Rc<RefCell<AdblockFilterState>>,
     blocked_count: Arc<AtomicU32>,
     recent_blocked: Arc<Mutex<VecDeque<String>>>,
     picker_armed: Arc<AtomicBool>,
@@ -3302,7 +3473,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     }}
     return false;
   }}
-  window.__RH_OPT = {{ adblock: ({adblock} && !__rhIsSitePaused()), sponsorblock: {sponsorblock}, codec: {codec}, optMedia: {opt_media} }};
+  window.__RH_OPT = {{ adblock: ({adblock} && !__rhIsSitePaused()), sponsorblock: {sponsorblock}, codec: {codec}, optMedia: {opt_media}, autoHd: {auto_hd} }};
   if (window.__RH_BOOTSTRAPPED) {{
     if (window.__rhApplyOpt) window.__rhApplyOpt();
     return;
@@ -3312,17 +3483,19 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
   var path = location.pathname || '';
   var isYT = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
   var isIG = host === 'instagram.com' || host.endsWith('.instagram.com');
-  var isMeta = host === 'facebook.com' || host.endsWith('.facebook.com')
-            || isIG
-            || host === 'threads.net' || host.endsWith('.threads.net')
-            || host === 'threads.com' || host.endsWith('.threads.com');
+  var isThreads = host === 'threads.net' || host.endsWith('.threads.net')
+               || host === 'threads.com' || host.endsWith('.threads.com');
+  var isTikTok = host === 'tiktok.com' || host.endsWith('.tiktok.com');
+  var isMeta = host === 'facebook.com' || host.endsWith('.facebook.com') || isIG || isThreads;
+  var isSocial = isMeta || isTikTok;
+  var isMessengerTab = {is_msgr};
   // Never run YouTube DOM observers / SponsorBlock inside /live_chat iframes!
   if (isYT && path.indexOf('/live_chat') === 0) return;
   var isTop = (window === window.top);
   var isYtEmbed = isYT && path.indexOf('/embed/') === 0;
 
-  // Drop Instagram telemetry/logging beacons BEFORE network serialization (saves CPU/bandwidth, 0 impact on Feed/Reels/DM!)
-  if (isIG && navigator && typeof navigator.sendBeacon === 'function') {{
+  // Drop Instagram / Threads / TikTok pure telemetry beacons BEFORE network serialization (0 quality or feature impact!)
+  if ((isIG || isThreads || isTikTok) && navigator && typeof navigator.sendBeacon === 'function') {{
     try {{
       var origBeacon = navigator.sendBeacon.bind(navigator);
       navigator.sendBeacon = function(url, data) {{
@@ -3331,7 +3504,10 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
           if (u.indexOf('/logging/falco') !== -1
               || u.indexOf('logging_client_events') !== -1
               || u.indexOf('/ajax/bz') !== -1
-              || u.indexOf('/api/v1/loom/') !== -1) {{
+              || u.indexOf('/api/v1/loom/') !== -1
+              || u.indexOf('/monitor_browser/') !== -1
+              || u.indexOf('/service/2/app_log/') !== -1
+              || (u.indexOf('tiktokv.com/v1/list') !== -1)) {{
             return true;
           }}
         }}
@@ -3379,8 +3555,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     }} catch(e) {{}}
   }}
 
-  // 1. Video Codec Controller (YouTube + Instagram Reels: zero-op in "Auto"; avoids AV1/VP9 software decode CPU spikes when enabled!)
-  if ((isYT && (isTop || isYtEmbed)) || (isIG && isTop)) {{
+  // 1. YouTube Video Codec Controller (strictly YouTube ONLY — NEVER downgrades Instagram/TikTok/Facebook/Threads VP9/AV1 HD quality!)
+  if (isYT && (isTop || isYtEmbed)) {{
     function isBlockedCodec(typeStr, fps) {{
       var m = (window.__RH_OPT && window.__RH_OPT.codec) || 'Auto';
       if (m === 'Auto') return false;
@@ -3500,17 +3676,25 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       // Keep .ytp-ad-module visible so .ytp-skip-ad-button remains clickable if an SSAI ad ever slips through!
       rules.push('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-action-companion-ad-renderer, ytd-companion-slot-renderer, ytd-merch-shelf-renderer, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytp-ad-image-overlay {{ display: none !important; }}');
     }}
-    if (isMeta && opt.adblock) {{
+    if (isSocial && opt.adblock) {{
       rules.push('.__rh_meta_ad_hidden {{ display: none !important; }}');
     }}
-    if (isIG && opt.optMedia) {{
-      // Isolate per-post layout/style recalc, thin scrollbars, and freeze idle CSS shimmer/ring animations while tab is hidden (0% background GPU!)
-      rules.push('article {{ contain: layout style; }}');
-      rules.push('html {{ scrollbar-width: thin; }}');
-      rules.push('html.__rh_ig_hidden *, html.__rh_ig_hidden *::before, html.__rh_ig_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
-      if (document.documentElement) document.documentElement.classList.toggle('__rh_ig_hidden', Boolean(document.hidden));
-    }} else if (isIG && document.documentElement) {{
-      document.documentElement.classList.remove('__rh_ig_hidden');
+    if (isTikTok && opt.adblock) {{
+      // Hide intrusive floating "Get App" promo buttons without touching login/settings/video controls
+      rules.push('[data-e2e="bottom-get-app-btn"], [class*="DivGetAppContainer"], [class*="StyledGetAppButton"] {{ display: none !important; }}');
+    }}
+    if (isSocial && !isMessengerTab && opt.optMedia) {{
+      if (isIG || isThreads) {{
+        rules.push('article, [role="article"] {{ contain: layout style; }}');
+      }}
+      if (isIG || isThreads || isTikTok) {{
+        rules.push('html {{ scrollbar-width: thin; }}');
+      }}
+      // Freeze idle CSS shimmers, spinning vinyls, story rings & skeleton loaders to 0% GPU while tab is hidden!
+      rules.push('html.__rh_social_hidden *, html.__rh_social_hidden *::before, html.__rh_social_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      if (document.documentElement) document.documentElement.classList.toggle('__rh_social_hidden', Boolean(document.hidden));
+    }} else if (isSocial && document.documentElement) {{
+      document.documentElement.classList.remove('__rh_social_hidden');
     }}
     if (rules.length) {{
       if (!st) {{
@@ -3525,6 +3709,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     if (window.__rhRestoreAdMute && !opt.adblock) window.__rhRestoreAdMute();
     if (window.__rhSbRefresh) window.__rhSbRefresh();
     if (window.__rhMetaRefresh) window.__rhMetaRefresh();
+    if (window.__rhAutoHdRefresh) window.__rhAutoHdRefresh();
   }};
 
   window.__rhFlushHiddenVideos = function(forceAll) {{
@@ -3806,6 +3991,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
             if (!skipped[key] && t >= s.start && t < s.end - 0.35) {{
               skipped[key] = true;
               try {{
+                window.__rhLastSeekTs = Date.now();
                 v.currentTime = s.end;
                 showSkipToast(s, v);
               }} catch(e) {{}}
@@ -3944,7 +4130,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       }}
     }}
 
-    if (isMeta && isTop && !window.__RH_MESSENGER_BOOT) {{
+    if (isSocial && isTop && !isMessengerTab) {{
       var io = ('IntersectionObserver' in window) ? new IntersectionObserver(function(entries) {{
         if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
         for (var i = 0; i < entries.length; i++) {{
@@ -3970,24 +4156,18 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         card.classList.add('__rh_meta_ad_hidden');
         reportAdHit(detail);
       }}
-      function optimizeIgVideo(v) {{
-        if (!v || v.srcObject) return;
-        if (v.paused && v.preload !== 'metadata' && v.preload !== 'none') {{
-          try {{ v.preload = 'metadata'; }} catch(e) {{}}
-        }}
-      }}
-      function optimizeIgImg(img) {{
+      function optimizeSocialImg(img) {{
         if (!img || img.tagName !== 'IMG') return;
         if (img.decoding !== 'async') {{
           try {{ img.decoding = 'async'; }} catch(e) {{}}
         }}
         if (!img.complete && !img.getAttribute('loading')) {{
-          if ((img.width === 0 || img.width > 56) && img.closest && img.closest('article, main') && !img.closest('header, nav')) {{
+          if ((img.width === 0 || img.width > 56) && img.closest && img.closest('article, main, [role="article"]') && !img.closest('header, nav')) {{
             try {{ img.loading = 'lazy'; }} catch(e) {{}}
           }}
         }}
       }}
-      function checkIgSponsoredArticle(art) {{
+      function checkSocialSponsoredArticle(art) {{
         if (!art || art.classList.contains('__rh_meta_ad_hidden')) return;
         var hdr = art.querySelector('header') || art.firstElementChild;
         if (!hdr || !hdr.querySelectorAll) return;
@@ -4009,41 +4189,49 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         var o = window.__RH_OPT;
         if (!o) return;
         if (io && o.optMedia) {{
-          if (root.tagName === 'VIDEO') {{
-            if (isIG) optimizeIgVideo(root);
-            if (!observedVids.has(root)) {{
-              observedVids.add(root);
-              io.observe(root);
-            }}
+          // Never force preload='metadata' on social videos so MSE/ABR always starts at full native HD quality!
+          if (root.tagName === 'VIDEO' && !observedVids.has(root)) {{
+            observedVids.add(root);
+            io.observe(root);
           }}
           var vids = root.querySelectorAll('video');
           for (var i = 0; i < vids.length; i++) {{
-            if (isIG) optimizeIgVideo(vids[i]);
             if (!observedVids.has(vids[i])) {{
               observedVids.add(vids[i]);
               io.observe(vids[i]);
             }}
           }}
         }}
-        if (isIG && o.optMedia) {{
-          if (root.tagName === 'IMG') optimizeIgImg(root);
+        if ((isIG || isThreads || isTikTok) && o.optMedia) {{
+          if (root.tagName === 'IMG') optimizeSocialImg(root);
           var imgs = root.querySelectorAll('img');
-          for (var im = 0; im < imgs.length; im++) optimizeIgImg(imgs[im]);
+          for (var im = 0; im < imgs.length; im++) optimizeSocialImg(imgs[im]);
         }}
         if (o.adblock) {{
-          if (root.matches && root.matches(AD_LINK_SEL)) {{
-            var selfCard = root.closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
-            hideMetaSponsoredCard(selfCard, host + ':sponsored-card');
+          if (isMeta) {{
+            if (root.matches && root.matches(AD_LINK_SEL)) {{
+              var selfCard = root.closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
+              hideMetaSponsoredCard(selfCard, host + ':sponsored-card');
+            }}
+            var adLinks = root.querySelectorAll(AD_LINK_SEL);
+            for (var j = 0; j < adLinks.length; j++) {{
+              var card = adLinks[j].closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
+              hideMetaSponsoredCard(card, host + ':sponsored-card');
+            }}
+            if (isIG || isThreads) {{
+              if (root.tagName === 'ARTICLE' || (root.getAttribute && root.getAttribute('role') === 'article')) {{
+                checkSocialSponsoredArticle(root);
+              }}
+              var arts = root.querySelectorAll('article, [role="article"]');
+              for (var a = 0; a < arts.length; a++) checkSocialSponsoredArticle(arts[a]);
+            }}
           }}
-          var adLinks = root.querySelectorAll(AD_LINK_SEL);
-          for (var j = 0; j < adLinks.length; j++) {{
-            var card = adLinks[j].closest('[role="article"], article, [data-pagelet^="FeedUnit"]');
-            hideMetaSponsoredCard(card, host + ':sponsored-card');
-          }}
-          if (isIG) {{
-            if (root.tagName === 'ARTICLE') checkIgSponsoredArticle(root);
-            var arts = root.querySelectorAll('article');
-            for (var a = 0; a < arts.length; a++) checkIgSponsoredArticle(arts[a]);
+          if (isTikTok) {{
+            var adBadges = root.querySelectorAll('[data-e2e="ad-badge"], [class*="AdTag"], [class*="SponsoredTag"]');
+            for (var tb = 0; tb < adBadges.length; tb++) {{
+              var tcard = adBadges[tb].closest('[data-e2e="recommend-list-item-container"], article');
+              hideMetaSponsoredCard(tcard, 'tiktok.com:sponsored-video');
+            }}
           }}
         }}
       }}
@@ -4056,14 +4244,14 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       window.__rhMetaRefresh = scanMeta;
       scanMeta();
       document.addEventListener('visibilitychange', function() {{
-        if (isIG && document.documentElement) {{
+        if (document.documentElement) {{
           var freeze = Boolean(document.hidden && window.__RH_OPT && window.__RH_OPT.optMedia);
-          document.documentElement.classList.toggle('__rh_ig_hidden', freeze);
+          document.documentElement.classList.toggle('__rh_social_hidden', freeze);
         }}
         if (!document.hidden) scanMeta();
       }});
-      // Auto-request same-site Web Notification permission on Instagram so DM alerts work out-of-the-box on fresh profiles
-      if (isIG && typeof window.Notification === 'function' && window.Notification.permission === 'default' && typeof window.Notification.requestPermission === 'function') {{
+      // Auto-request same-site Web Notification permission on Instagram / Threads / TikTok for DM & activity alerts
+      if ((isIG || isThreads || isTikTok) && typeof window.Notification === 'function' && window.Notification.permission === 'default' && typeof window.Notification.requestPermission === 'function') {{
         try {{ window.Notification.requestPermission(); }} catch(e) {{}}
       }}
       var metaTimer = 0;
@@ -4099,11 +4287,10 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
       var mroot = document.body || document.documentElement;
       if (mroot) metaObs.observe(mroot, {{ subtree: true, childList: true }});
 
-      // fMess-grade Web Push fallback desktop notifier for Messenger & Facebook Messages inside Shared WebView2:
-      // Facebook/Messenger often suppress Web Push inside embedded WebView2; synthesize a clickable Windows
-      // desktop notification whenever unread count rises or a sender alert hits <title> while tab is backgrounded!
-      var isMessengerHost = /(^|\.)messenger\.com$/i.test(host) || /(^|\.)facebook\.com$/i.test(host);
-      if (isMessengerHost && typeof window.Notification === 'function') {{
+      // Fallback desktop notifier when browsing Facebook Messages inside a regular Facebook tab
+      // (dedicated Messenger tabs use messenger.rs's native MWDesktopNotifications pipeline with 0 duplicate alerts!).
+      var isFbHost = /(^|\.)facebook\.com$/i.test(host);
+      if (isFbHost && typeof window.Notification === 'function') {{
         var prevMsgCnt = 0;
         var lastSynthTitle = '';
         var lastSynthTs = 0;
@@ -4113,8 +4300,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         }};
         prevMsgCnt = parseMsgCount(document.title);
         var checkMessengerTitle = function() {{
-          var onChat = /(^|\.)messenger\.com$/i.test(host)
-            || location.pathname.indexOf('/messages') === 0;
+          var onChat = location.pathname.indexOf('/messages') === 0;
           var t = String(document.title || '').trim();
           var cnt = parseMsgCount(t);
           if (!onChat) {{ prevMsgCnt = cnt; return; }}
@@ -4159,8 +4345,234 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
     }}
 
     // Background feed/preview <video> pause shedder (4s after tab hides): saves GPU/decoder RAM immediately on
-    // inactive Facebook/Instagram/Threads/YouTube tabs without interrupting active audio, WebRTC calls, or PiP!
-    if (isTop && (isMeta || isYT)) {{
+    // inactive Facebook/Instagram/Threads/TikTok/YouTube tabs without interrupting active audio, WebRTC calls, or PiP!
+    if (isTop && (isSocial || isYT)) {{
+      // Adaptive Network-Aware Auto-HD Video Quality Engine + Anti-Stutter Stall Guard + Bandwidth Focus Rule:
+      // Boosts quality cleanly on fast networks without causing rebuffering on weak Wi-Fi/4G!
+      var stallTimes = [];
+      var stepDownTiers = 0;
+      var lastStepDownTs = 0;
+      var recoverTimer = 0;
+      var ytManualVid = '';
+      var ytLastAppliedKey = '';
+      var YT_LEVELS = [
+        {{ q: 'hd2160', h: 2160 }},
+        {{ q: 'hd1440', h: 1440 }},
+        {{ q: 'hd1080', h: 1080 }},
+        {{ q: 'hd720',  h: 720  }},
+        {{ q: 'large',  h: 480  }},
+        {{ q: 'medium', h: 360  }}
+      ];
+      function getAdaptiveCapHeight() {{
+        var dispH = Math.min(2160, Math.round((window.screen && screen.height ? screen.height : 1080) * (window.devicePixelRatio || 1)));
+        var c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        var cap = dispH;
+        if (c) {{
+          // Note: Chromium caps navigator.connection.downlink at 10.0 Mbps for privacy;
+          // treat 4g + dl >= 9.0 + rtt <= 140 as full broadband eligible for 1440p/4K up to dispH!
+          var dl = typeof c.downlink === 'number' ? c.downlink : 10;
+          var rtt = typeof c.rtt === 'number' ? c.rtt : 50;
+          var et = String(c.effectiveType || '4g').toLowerCase();
+          if (c.saveData || et === 'slow-2g' || et === '2g' || dl < 2.5) cap = Math.min(cap, 480);
+          else if (et === '3g' || dl < 5.5 || rtt > 260) cap = Math.min(cap, 720);
+          else if (dl < 9.0 || rtt > 140) cap = Math.min(cap, 1080);
+        }}
+        if (stepDownTiers > 0 && Date.now() - lastStepDownTs > 60000) {{
+          stepDownTiers = Math.max(0, stepDownTiers - 1);
+          lastStepDownTs = Date.now();
+        }}
+        if (stepDownTiers > 0) {{
+          var idx = 0;
+          for (var i = 0; i < YT_LEVELS.length; i++) {{
+            if (YT_LEVELS[i].h <= cap) {{ idx = i; break; }}
+          }}
+          cap = YT_LEVELS[Math.min(YT_LEVELS.length - 1, idx + stepDownTiers)].h;
+        }}
+        return cap;
+      }}
+      function scheduleStallRecovery() {{
+        if (recoverTimer) clearTimeout(recoverTimer);
+        if (stepDownTiers <= 0) {{ recoverTimer = 0; return; }}
+        recoverTimer = setTimeout(function() {{
+          recoverTimer = 0;
+          if (stepDownTiers <= 0) return;
+          stepDownTiers = Math.max(0, stepDownTiers - 1);
+          lastStepDownTs = Date.now();
+          ytLastAppliedKey = '';
+          if (isYT) applyYtAdaptiveQuality(false);
+          else if (isSocial) applySocialAdaptivePreload();
+          if (stepDownTiers > 0) scheduleStallRecovery();
+        }}, 61000);
+      }}
+      function applyYtAdaptiveQuality(allowStepDownOnly) {{
+        if (!isYT || !window.__RH_OPT || !window.__RH_OPT.autoHd) return;
+        var p = document.getElementById('movie_player');
+        if (!p || typeof p.getAvailableQualityLevels !== 'function' || typeof p.setPlaybackQualityRange !== 'function') return;
+        var vid = '';
+        try {{
+          var vd = p.getVideoData && p.getVideoData();
+          vid = (vd && vd.video_id) || '';
+        }} catch(e) {{}}
+        if (vid && vid === ytManualVid) return;
+        var avail = [];
+        try {{ avail = p.getAvailableQualityLevels() || []; }} catch(e) {{}}
+        if (!avail.length) return;
+        var capH = getAdaptiveCapHeight();
+        var chosen = '';
+        var chosenIdx = -1;
+        for (var i = 0; i < YT_LEVELS.length; i++) {{
+          if (YT_LEVELS[i].h <= capH && avail.indexOf(YT_LEVELS[i].q) !== -1) {{
+            chosen = YT_LEVELS[i].q;
+            chosenIdx = i;
+            break;
+          }}
+        }}
+        if (!chosen) return;
+        var curQ = '';
+        try {{ curQ = (p.getPlaybackQuality && p.getPlaybackQuality()) || ''; }} catch(e) {{}}
+        var curH = 0, chH = 0;
+        for (var j = 0; j < YT_LEVELS.length; j++) {{
+          if (YT_LEVELS[j].q === curQ) curH = YT_LEVELS[j].h;
+          if (YT_LEVELS[j].q === chosen) chH = YT_LEVELS[j].h;
+        }}
+        var key = vid + ':' + chosen + ':' + stepDownTiers;
+        if (key === ytLastAppliedKey) return;
+        if (allowStepDownOnly && curH > 0 && chH >= curH) return;
+        try {{
+          if (stepDownTiers > 0 || capH <= 720 || (curH > 0 && chH < curH)) {{
+            // On network stalls or weak links, cap upper tier while keeping full downward ABR fluidity (0 endless buffering!)
+            p.setPlaybackQualityRange('tiny', chosen);
+            ytLastAppliedKey = key;
+          }} else if (chH > curH) {{
+            // Upgrade smoothly: set target ceiling + 1-tier ABR safety cushion below so transient dips never freeze playback!
+            var floorQ = 'tiny';
+            if (chosenIdx >= 0 && chosenIdx + 1 < YT_LEVELS.length) {{
+              for (var k = chosenIdx + 1; k < YT_LEVELS.length; k++) {{
+                if (avail.indexOf(YT_LEVELS[k].q) !== -1) {{
+                  floorQ = YT_LEVELS[k].q;
+                  break;
+                }}
+              }}
+            }}
+            p.setPlaybackQualityRange(floorQ, chosen);
+            if (typeof p.setPlaybackQuality === 'function') p.setPlaybackQuality(chosen);
+            ytLastAppliedKey = key;
+          }}
+        }} catch(e) {{}}
+      }}
+      function applySocialAdaptivePreload() {{
+        if (!isSocial || !window.__RH_OPT || !window.__RH_OPT.autoHd || document.hidden) return;
+        var capH = getAdaptiveCapHeight();
+        var weak = (capH <= 720 || stepDownTiers > 0);
+        var vh = window.innerHeight || 900;
+        var vids = document.querySelectorAll('video');
+        for (var i = 0; i < vids.length; i++) {{
+          var v = vids[i];
+          if (!v || v.srcObject) continue;
+          var r = v.getBoundingClientRect();
+          var inView = r.bottom > 0 && r.top < vh && r.width > 80 && r.height > 80;
+          if (inView) {{
+            if (v.preload === 'none' || v.preload === 'metadata') {{
+              try {{ v.preload = 'auto'; }} catch(e) {{}}
+            }}
+          }} else if (weak && v.paused) {{
+            try {{ v.preload = 'none'; }} catch(e) {{}}
+          }}
+        }}
+      }}
+      window.__rhAutoHdRefresh = function() {{
+        if (!window.__RH_OPT || !window.__RH_OPT.autoHd) return;
+        ytLastAppliedKey = '';
+        if (isYT) applyYtAdaptiveQuality(false);
+        else if (isSocial) applySocialAdaptivePreload();
+      }};
+      // Detect manual quality selection in YouTube gear menu (including 60fps: 720p60/1080p60/1440p60/2160p60) so we NEVER override!
+      if (isYT) {{
+        document.addEventListener('click', function(ev) {{
+          var t = ev && ev.target;
+          if (t && t.closest && t.closest('.ytp-quality-menu, .ytp-menuitem')) {{
+            var txt = (t.textContent || '');
+            if (/(?:\b(2160p|1440p|1080p|720p|480p|360p|240p|144p)\d*|\b(Auto|Tự động)\b)/i.test(txt)) {{
+              try {{
+                var p = document.getElementById('movie_player');
+                var vd = p && p.getVideoData && p.getVideoData();
+                if (vd && vd.video_id) ytManualVid = vd.video_id;
+              }} catch(e) {{}}
+            }}
+          }}
+        }}, true);
+        window.addEventListener('yt-navigate-start', function() {{
+          if (recoverTimer) {{ clearTimeout(recoverTimer); recoverTimer = 0; }}
+          stallTimes.length = 0;
+          stepDownTiers = 0;
+          ytLastAppliedKey = '';
+        }});
+        window.addEventListener('yt-navigate-finish', function() {{
+          if (recoverTimer) {{ clearTimeout(recoverTimer); recoverTimer = 0; }}
+          stallTimes.length = 0;
+          stepDownTiers = 0;
+          ytLastAppliedKey = '';
+          setTimeout(function() {{ applyYtAdaptiveQuality(false); }}, 450);
+        }});
+        window.addEventListener('yt-player-updated', function() {{
+          setTimeout(function() {{ applyYtAdaptiveQuality(false); }}, 450);
+        }});
+        setTimeout(function() {{ applyYtAdaptiveQuality(false); }}, 900);
+      }}
+      // Bandwidth Focus Rule + Anti-Stutter Stall Guard across YouTube & Social Media:
+      // When the watched video stalls/rebuffers, immediately pause competing off-screen videos & step down 1 tier on repeat stalls!
+      // Track seek timestamps so timeline scrubbing & SponsorBlock skips NEVER trigger false stall downgrades!
+      var lastSeekTs = 0;
+      document.addEventListener('seeking', function(ev) {{
+        if (ev && ev.target && ev.target.tagName === 'VIDEO') lastSeekTs = Date.now();
+      }}, true);
+      function onVideoStall(ev) {{
+        var v = ev && ev.target;
+        if (!v || v.tagName !== 'VIDEO' || v.paused || v.srcObject || document.hidden) return;
+        var now = Date.now();
+        var recentSeek = v.seeking || (now - Math.max(lastSeekTs, window.__rhLastSeekTs || 0) < 1600);
+        if (ev.type === 'waiting' && recentSeek) return;
+        if (window.__RH_OPT && window.__RH_OPT.optMedia) {{
+          var allV = document.querySelectorAll('video');
+          for (var i = 0; i < allV.length; i++) {{
+            if (allV[i] !== v && !allV[i].paused && !allV[i].srcObject && allV[i] !== document.pictureInPictureElement) {{
+              try {{ allV[i].pause(); }} catch(e) {{}}
+            }}
+          }}
+        }}
+        if (!window.__RH_OPT || !window.__RH_OPT.autoHd) return;
+        stallTimes.push(now);
+        while (stallTimes.length && now - stallTimes[0] > 15000) stallTimes.shift();
+        var highDrop = false;
+        try {{
+          if (typeof v.getVideoPlaybackQuality === 'function') {{
+            var pq = v.getVideoPlaybackQuality();
+            if (pq && pq.totalVideoFrames > 180 && (pq.droppedVideoFrames / pq.totalVideoFrames) > 0.08) highDrop = true;
+          }}
+        }} catch(e) {{}}
+        if (stallTimes.length >= 2 || highDrop) {{
+          stallTimes.length = 0;
+          if (stepDownTiers < 3) {{
+            stepDownTiers++;
+            lastStepDownTs = now;
+            if (isYT) applyYtAdaptiveQuality(true);
+            else if (isSocial) applySocialAdaptivePreload();
+            scheduleStallRecovery();
+          }}
+        }}
+      }}
+      document.addEventListener('stalled', onVideoStall, true);
+      document.addEventListener('waiting', onVideoStall, true);
+      if (navigator.connection && navigator.connection.addEventListener) {{
+        navigator.connection.addEventListener('change', function() {{
+          if (isYT) applyYtAdaptiveQuality(false);
+          else if (isSocial) applySocialAdaptivePreload();
+        }});
+      }}
+      if (isSocial) {{
+        setTimeout(applySocialAdaptivePreload, 800);
+      }}
+
       var bgPauseTimer = 0;
       document.addEventListener('visibilitychange', function() {{
         if (bgPauseTimer) {{ clearTimeout(bgPauseTimer); bgPauseTimer = 0; }}
@@ -4173,7 +4585,7 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
             for (var i = 0; i < vids.length; i++) {{
               var v = vids[i];
               if (!v || v.paused || v.srcObject || (pipEl && v === pipEl)) continue;
-              // Never pause unmuted active playback on YouTube, Meta, or Messenger when tab is hidden!
+              // Never pause unmuted active playback on YouTube, Meta, TikTok, or Messenger when tab is hidden!
               if (v.muted || v.volume === 0) {{
                 try {{ v.pause(); }} catch(e) {{}}
               }}
@@ -4189,6 +4601,8 @@ fn build_document_start_script(opt: &WebOptConfig, is_messenger_tab: bool) -> St
         sponsorblock = opt.sponsorblock_enabled,
         codec = codec_lit,
         opt_media = opt.optimize_media,
+        auto_hd = opt.auto_hd_video,
+        is_msgr = is_messenger_tab,
     );
     if is_messenger_tab {
         script.push('\n');

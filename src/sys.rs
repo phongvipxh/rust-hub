@@ -39,7 +39,9 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, ProcessMemoryPriority,
     ProcessPowerThrottling, QueryFullProcessImageNameW, SetPriorityClass, SetProcessInformation,
@@ -1067,6 +1069,64 @@ pub fn get_pid_working_set_bytes(pid: u32) -> u64 {
             pmc.WorkingSetSize as u64
         } else {
             0
+        }
+    }
+}
+
+/// Returns `(working_set_bytes, private_bytes, cpu_time_100ns)` for `pid` in a single `OpenProcess` call.
+pub fn get_pid_memory_and_cpu(pid: u32) -> Option<(u64, u64, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let mem_ok = K32GetProcessMemoryInfo(
+            h,
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            pmc.cb,
+        )
+        .as_bool();
+        let mut c = FILETIME::default();
+        let mut e = FILETIME::default();
+        let mut k = FILETIME::default();
+        let mut u = FILETIME::default();
+        let time_ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(h);
+        if !mem_ok {
+            return None;
+        }
+        let cpu_100ns = if time_ok {
+            let kt = ((k.dwHighDateTime as u64) << 32) | (k.dwLowDateTime as u64);
+            let ut = ((u.dwHighDateTime as u64) << 32) | (u.dwLowDateTime as u64);
+            kt.saturating_add(ut)
+        } else {
+            0
+        };
+        Some((
+            pmc.WorkingSetSize as u64,
+            pmc.PrivateUsage as u64,
+            cpu_100ns,
+        ))
+    }
+}
+
+/// Gently trims working-set pages for a list of PIDs (used by Resource Monitor "Giải phóng RAM ngay").
+pub fn trim_pids_working_set(pids: &[u32]) {
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        unsafe {
+            if let Ok(h) = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) {
+                let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+                let _ = CloseHandle(h);
+            }
         }
     }
 }

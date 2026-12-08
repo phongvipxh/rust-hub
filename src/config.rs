@@ -168,6 +168,9 @@ pub struct HubConfig {
     pub app_language: String,
     #[serde(default = "default_true")]
     pub web_optimize_media: bool,
+    /// Network-aware adaptive HD video quality enhancer (auto HD/4K on fast networks, anti-stutter step-down on weak links).
+    #[serde(default = "default_true")]
+    pub web_auto_hd_video: bool,
     /// Built-in Shared WebView2 Messenger Desktop Mode options (replaces standalone fMess with ~350 MB less RAM).
     #[serde(default = "default_true")]
     pub messenger_desktop_layout: bool,
@@ -187,6 +190,12 @@ pub struct HubConfig {
     /// Permanent per-host custom element-hiding CSS selectors created via the interactive Element Picker.
     #[serde(default)]
     pub adblock_custom_cosmetic: HashMap<String, Vec<String>>,
+    /// User-added custom AdBlock filter rules (ABP/uBO network or cosmetic syntax).
+    #[serde(default)]
+    pub adblock_custom_rules: Vec<String>,
+    /// User-added custom HTTPS filter list subscription URLs (synced alongside built-in lists).
+    #[serde(default)]
+    pub adblock_custom_lists: Vec<String>,
     #[serde(default = "default_neg_one")]
     pub window_x: i32,
     #[serde(default = "default_neg_one")]
@@ -205,6 +214,15 @@ pub struct HubConfig {
     /// One-time migration marker adding built-in optimized Shared WebView2 `Instagram` to My Apps.
     #[serde(default)]
     pub migrated_default_instagram: bool,
+    /// One-time migration marker adding built-in optimized Shared WebView2 `TikTok` & `Threads` to My Apps.
+    #[serde(default)]
+    pub migrated_default_tiktok_threads: bool,
+    /// One-time migration marker unlocking hardware VP9/AV1 (`Auto`) from legacy `H264Only` for sharp HD/4K video.
+    #[serde(default)]
+    pub migrated_video_quality_v6: bool,
+    /// One-time migration marker replacing `YouTube (Shared)` with native Rust `Stream Tube` when installed.
+    #[serde(default)]
+    pub migrated_youtube_to_streamtube: bool,
     /// Set when `config.json` existed on disk but transiently failed to read (e.g. AV lock);
     /// blocks passive saves (`save_window_placement`) from wiping the user's real config!
     #[serde(skip)]
@@ -243,6 +261,7 @@ impl Default for HubConfig {
             yt_codec_mode: default_yt_codec(),
             app_language: default_app_language(),
             web_optimize_media: true,
+            web_auto_hd_video: true,
             messenger_desktop_layout: true,
             messenger_pinned_chats: true,
             messenger_block_typing: false,
@@ -251,6 +270,8 @@ impl Default for HubConfig {
             messenger_spellcheck: false,
             adblock_whitelisted_hosts: Vec::new(),
             adblock_custom_cosmetic: HashMap::new(),
+            adblock_custom_rules: Vec::new(),
+            adblock_custom_lists: Vec::new(),
             window_x: i32::MIN,
             window_y: i32::MIN,
             window_width: 1280,
@@ -259,6 +280,9 @@ impl Default for HubConfig {
             apps: Vec::new(),
             migrated_fmess_to_shared: false,
             migrated_default_instagram: false,
+            migrated_default_tiktok_threads: false,
+            migrated_video_quality_v6: false,
+            migrated_youtube_to_streamtube: false,
             preserve_disk_on_passive_save: false,
         }
     }
@@ -513,6 +537,7 @@ impl HubConfig {
             .sum()
     }
 
+    #[allow(dead_code)]
     pub fn clear_custom_cosmetic_for_host(&mut self, host: &str) -> usize {
         let key = Self::normalize_host_key(host);
         if key.is_empty() {
@@ -534,6 +559,93 @@ impl HubConfig {
             }
         }
         removed
+    }
+
+    pub fn remove_custom_cosmetic_rule(&mut self, host_key: &str, selector: &str) -> bool {
+        let key = Self::normalize_host_key(host_key);
+        let Some(list) = self.adblock_custom_cosmetic.get_mut(&key) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|s| s != selector);
+        let changed = list.len() != before;
+        if list.is_empty() {
+            self.adblock_custom_cosmetic.remove(&key);
+        }
+        changed
+    }
+
+    /// Validates and adds a user custom ABP/uBO filter rule (network or cosmetic `##`).
+    pub fn add_custom_adblock_rule(&mut self, raw: &str) -> Result<String, &'static str> {
+        let rule = raw.trim();
+        if rule.is_empty() {
+            return Err("Luật lọc không được để trống.");
+        }
+        if rule.len() > 512 {
+            return Err("Luật lọc quá dài (tối đa 512 ký tự).");
+        }
+        if rule.starts_with('!') || rule.starts_with('[') {
+            return Err("Dòng ghi chú (! hoặc [...]) không phải luật lọc.");
+        }
+        if rule.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+            return Err("Luật lọc chỉ được nằm trên một dòng hợp lệ.");
+        }
+        crate::adblock::validate_custom_rule_supported(rule)?;
+        if self.adblock_custom_rules.len() >= 2048 {
+            return Err("Đã đạt giới hạn 2048 luật tùy chỉnh.");
+        }
+        if self.adblock_custom_rules.iter().any(|r| r == rule) {
+            return Err("Luật lọc này đã tồn tại.");
+        }
+        self.adblock_custom_rules.push(rule.to_string());
+        Ok(rule.to_string())
+    }
+
+    pub fn remove_custom_adblock_rule(&mut self, rule: &str) -> bool {
+        let before = self.adblock_custom_rules.len();
+        self.adblock_custom_rules.retain(|r| r != rule);
+        self.adblock_custom_rules.len() != before
+    }
+
+    /// Validates and adds a user custom HTTPS filter list subscription URL.
+    pub fn add_custom_adblock_list(&mut self, raw: &str) -> Result<String, &'static str> {
+        let url = raw.trim();
+        if !url.starts_with("https://") {
+            return Err("Danh sách bộ lọc tùy chỉnh bắt buộc dùng giao thức https://.");
+        }
+        if url.len() > 512 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("URL danh sách bộ lọc không hợp lệ.");
+        }
+        let url_low = url.to_ascii_lowercase();
+        let host = crate::adblock::extract_host(&url_low);
+        if host.is_empty() || !host.contains('.') {
+            return Err("Tên miền trong URL danh sách bộ lọc không hợp lệ.");
+        }
+        if self.adblock_custom_lists.len() >= 32 {
+            return Err("Đã đạt giới hạn 32 danh sách bộ lọc tùy chỉnh.");
+        }
+        if self
+            .adblock_custom_lists
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(url))
+        {
+            return Err("Danh sách bộ lọc này đã có trong danh sách.");
+        }
+        self.adblock_custom_lists.push(url.to_string());
+        Ok(url.to_string())
+    }
+
+    pub fn remove_custom_adblock_list(&mut self, url: &str) -> bool {
+        let before = self.adblock_custom_lists.len();
+        self.adblock_custom_lists
+            .retain(|u| !u.eq_ignore_ascii_case(url));
+        self.adblock_custom_lists.len() != before
+    }
+
+    pub fn total_custom_adblock_count(&self, host: &str) -> usize {
+        self.adblock_custom_rules.len()
+            + self.adblock_custom_lists.len()
+            + self.custom_cosmetic_count_for_host(host)
     }
 
     pub fn load() -> Self {
@@ -604,6 +716,21 @@ impl HubConfig {
                     a.sleep_after_minutes = 0;
                     changed = true;
                 }
+            } else if a.id.eq_ignore_ascii_case("stream-tube") {
+                if a.git_hub_repo.is_empty() {
+                    a.git_hub_repo = "Avaneesh-Inamdar/Stream-Tube-Desktop".into();
+                    changed = true;
+                }
+                if a.asset_pattern.is_empty() {
+                    a.asset_pattern = "StreamTube-*-windows-x64.zip".into();
+                    changed = true;
+                }
+                if a.category.is_empty() || a.category == "Other" {
+                    a.category = "Video".into();
+                    a.sleep_policy = "WhenSilent".into();
+                    a.sleep_after_minutes = 5;
+                    changed = true;
+                }
             } else if a.id.eq_ignore_ascii_case("web-messenger")
                 && (a.web_url.eq_ignore_ascii_case("https://www.messenger.com")
                     || a.web_url.eq_ignore_ascii_case("https://messenger.com")
@@ -662,7 +789,160 @@ impl HubConfig {
                 cfg.apps.push(Self::default_instagram_entry());
             }
         }
+        if !cfg.migrated_default_tiktok_threads {
+            cfg.migrated_default_tiktok_threads = true;
+            changed = true;
+            let has_tiktok = cfg.apps.iter().any(|a| {
+                a.id.eq_ignore_ascii_case("web-tiktok")
+                    || crate::adblock::host_matches_domain(
+                        &crate::favicon::host_from_url(&a.web_url),
+                        "tiktok.com",
+                    )
+            });
+            if !has_tiktok {
+                cfg.apps.push(Self::default_tiktok_entry());
+            }
+            let has_threads = cfg.apps.iter().any(|a| {
+                a.id.eq_ignore_ascii_case("web-threads")
+                    || crate::adblock::host_matches_domain(
+                        &crate::favicon::host_from_url(&a.web_url),
+                        "threads.com",
+                    )
+                    || crate::adblock::host_matches_domain(
+                        &crate::favicon::host_from_url(&a.web_url),
+                        "threads.net",
+                    )
+            });
+            if !has_threads {
+                cfg.apps.push(Self::default_threads_entry());
+            }
+        }
+        if !cfg.migrated_video_quality_v6 {
+            cfg.migrated_video_quality_v6 = true;
+            changed = true;
+            // Unlock hardware VP9/AV1 (`Auto`) from legacy `H264Only` so 1080p/1440p/4K video stays razor sharp!
+            if cfg.yt_codec_mode.eq_ignore_ascii_case("H264Only") {
+                cfg.yt_codec_mode = "Auto".into();
+            }
+        }
+        if Self::migrate_youtube_to_streamtube_inner(cfg, Self::default_streamtube_entry().exists_or_web()) {
+            changed = true;
+        }
         changed
+    }
+
+    fn migrate_youtube_to_streamtube_inner(cfg: &mut HubConfig, streamtube_installed: bool) -> bool {
+        if cfg.migrated_youtube_to_streamtube {
+            return false;
+        }
+        // Only lock the migration once Stream Tube is actually installed on disk (or if no YouTube Web exists & not installed, still tighten FB sleep once)
+        if !streamtube_installed {
+            return false;
+        }
+        cfg.migrated_youtube_to_streamtube = true;
+        let has_streamtube = cfg.apps.iter().any(|a| {
+            a.id.eq_ignore_ascii_case("stream-tube")
+                || a.git_hub_repo
+                    .eq_ignore_ascii_case("Avaneesh-Inamdar/Stream-Tube-Desktop")
+                || a.executable_path
+                    .to_ascii_lowercase()
+                    .ends_with("streamtube.exe")
+        });
+        if !has_streamtube {
+            let is_web_yt = |a: &HubAppEntry| {
+                a.id.eq_ignore_ascii_case("web-youtube")
+                    || (a.is_web_app()
+                        && crate::adblock::host_matches_domain(
+                            &crate::favicon::host_from_url(&a.web_url),
+                            "youtube.com",
+                        ))
+            };
+            if let Some(pos) = cfg.apps.iter().position(is_web_yt) {
+                cfg.apps.retain(|a| !is_web_yt(a));
+                let insert_at = pos.min(cfg.apps.len());
+                cfg.apps.insert(insert_at, Self::default_streamtube_entry());
+            } else {
+                cfg.apps.push(Self::default_streamtube_entry());
+            }
+        }
+        // Tighten untouched default Facebook tab auto-sleep (5 -> 2 min) for lighter background RAM
+        for a in &mut cfg.apps {
+            if a.id.eq_ignore_ascii_case("web-facebook") && a.sleep_after_minutes == 5 {
+                a.sleep_policy = "WhenSilent".into();
+                a.sleep_after_minutes = 2;
+            }
+        }
+        true
+    }
+
+    pub fn default_streamtube_entry() -> HubAppEntry {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        let exe = PathBuf::from(local)
+            .join("Programs")
+            .join("StreamTube")
+            .join("streamtube.exe")
+            .to_string_lossy()
+            .into_owned();
+        HubAppEntry {
+            id: "stream-tube".into(),
+            name: "Stream Tube".into(),
+            subtitle: "YouTube native (Rust · GPUI + libmpv) · nhẹ hơn WebView2 3.4×, sẵn SponsorBlock".into(),
+            executable_path: exe,
+            web_url: String::new(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Video".into(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 5,
+            git_hub_repo: "Avaneesh-Inamdar/Stream-Tube-Desktop".into(),
+            asset_pattern: "StreamTube-*-windows-x64.zip".into(),
+            installed_version: "1.0.6".into(),
+            environment: Vec::new(),
+        }
+    }
+
+    pub fn default_tiktok_entry() -> HubAppEntry {
+        HubAppEntry {
+            id: "web-tiktok".into(),
+            name: "TikTok".into(),
+            subtitle: "TikTok Web · WebView2 gộp · video HD gốc, chặn telemetry".into(),
+            executable_path: String::new(),
+            web_url: "https://www.tiktok.com".into(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Social".into(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 2,
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        }
+    }
+
+    pub fn default_threads_entry() -> HubAppEntry {
+        HubAppEntry {
+            id: "web-threads".into(),
+            name: "Threads".into(),
+            subtitle: "Threads · WebView2 gộp · chung cookies, tối ưu RAM & cuộn mượt".into(),
+            executable_path: String::new(),
+            web_url: "https://www.threads.com".into(),
+            arguments: String::new(),
+            wake_arguments: String::new(),
+            open_on_startup: false,
+            top_crop_px: 0,
+            category: "Social".into(),
+            sleep_policy: "WhenSilent".into(),
+            sleep_after_minutes: 2,
+            git_hub_repo: String::new(),
+            asset_pattern: String::new(),
+            installed_version: String::new(),
+            environment: Vec::new(),
+        }
     }
 
     pub fn default_instagram_entry() -> HubAppEntry {
@@ -798,10 +1078,19 @@ impl HubConfig {
             installed_version: String::new(),
             environment: Vec::new(),
         });
+        let st = Self::default_streamtube_entry();
+        if st.exists_or_web() {
+            cfg.apps.push(st);
+            cfg.migrated_youtube_to_streamtube = true;
+        }
         cfg.apps.push(Self::default_messenger_entry());
         cfg.apps.push(Self::default_instagram_entry());
+        cfg.apps.push(Self::default_tiktok_entry());
+        cfg.apps.push(Self::default_threads_entry());
         cfg.migrated_fmess_to_shared = true;
         cfg.migrated_default_instagram = true;
+        cfg.migrated_default_tiktok_threads = true;
+        cfg.migrated_video_quality_v6 = true;
         cfg
     }
 }
@@ -904,6 +1193,9 @@ mod tests {
     fn migrates_legacy_fmess_to_shared_messenger_in_place() {
         let mut cfg = HubConfig::default();
         cfg.migrated_default_instagram = true;
+        cfg.migrated_default_tiktok_threads = true;
+        cfg.migrated_video_quality_v6 = true;
+        cfg.migrated_youtube_to_streamtube = true;
         cfg.apps.push(super::HubAppEntry {
             id: "ytm-rs".into(),
             name: "YT Music".into(),
@@ -938,6 +1230,9 @@ mod tests {
     fn adds_default_instagram_once_and_respects_removal() {
         let mut cfg = HubConfig::default();
         cfg.migrated_fmess_to_shared = true;
+        cfg.migrated_default_tiktok_threads = true;
+        cfg.migrated_video_quality_v6 = true;
+        cfg.migrated_youtube_to_streamtube = true;
         assert!(HubConfig::ensure_known_repo_metadata(&mut cfg));
         assert!(cfg.migrated_default_instagram);
         assert_eq!(cfg.apps.len(), 1);
@@ -950,5 +1245,97 @@ mod tests {
         cfg.apps.clear();
         assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
         assert!(cfg.apps.is_empty());
+    }
+
+    #[test]
+    fn adds_default_tiktok_and_threads_once_and_respects_removal() {
+        let mut cfg = HubConfig::default();
+        cfg.migrated_fmess_to_shared = true;
+        cfg.migrated_default_instagram = true;
+        cfg.migrated_video_quality_v6 = true;
+        cfg.migrated_youtube_to_streamtube = true;
+        assert!(HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.migrated_default_tiktok_threads);
+        assert_eq!(cfg.apps.len(), 2);
+        assert_eq!(cfg.apps[0].id, "web-tiktok");
+        assert_eq!(cfg.apps[0].web_url, "https://www.tiktok.com");
+        assert_eq!(cfg.apps[1].id, "web-threads");
+        assert_eq!(cfg.apps[1].web_url, "https://www.threads.com");
+
+        cfg.apps.clear();
+        assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.apps.is_empty());
+    }
+
+    #[test]
+    fn migrates_video_quality_and_replaces_web_youtube_with_streamtube_in_place() {
+        let mut cfg = HubConfig::default();
+        cfg.yt_codec_mode = "H264Only".into();
+        cfg.migrated_fmess_to_shared = true;
+        cfg.migrated_default_instagram = true;
+        cfg.migrated_default_tiktok_threads = true;
+        cfg.migrated_youtube_to_streamtube = true;
+        assert!(HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert!(cfg.migrated_video_quality_v6);
+        assert_eq!(cfg.yt_codec_mode, "Auto");
+        // User explicitly sets H264Only later -> must NOT be overwritten again!
+        cfg.yt_codec_mode = "H264Only".into();
+        assert!(!HubConfig::ensure_known_repo_metadata(&mut cfg));
+        assert_eq!(cfg.yt_codec_mode, "H264Only");
+
+        // Stream Tube replacement replaces web-youtube in-place and tightens Facebook default sleep
+        cfg.migrated_youtube_to_streamtube = false;
+        cfg.apps.push(super::HubAppEntry {
+            id: "ytm-rs".into(),
+            name: "YT Music".into(),
+            ..Default::default()
+        });
+        cfg.apps.push(super::HubAppEntry {
+            id: "web-youtube".into(),
+            name: "YouTube".into(),
+            web_url: "https://www.youtube.com".into(),
+            ..Default::default()
+        });
+        cfg.apps.push(super::HubAppEntry {
+            id: "web-facebook".into(),
+            name: "Facebook".into(),
+            web_url: "https://www.facebook.com".into(),
+            sleep_after_minutes: 5,
+            ..Default::default()
+        });
+        assert!(HubConfig::migrate_youtube_to_streamtube_inner(&mut cfg, true));
+        assert!(cfg.migrated_youtube_to_streamtube);
+        assert_eq!(cfg.apps.len(), 3);
+        assert_eq!(cfg.apps[1].id, "stream-tube");
+        assert_eq!(cfg.apps[1].git_hub_repo, "Avaneesh-Inamdar/Stream-Tube-Desktop");
+        assert_eq!(cfg.apps[2].sleep_after_minutes, 2);
+        // Second call is idempotent
+        assert!(!HubConfig::migrate_youtube_to_streamtube_inner(&mut cfg, true));
+    }
+
+    #[test]
+    fn custom_adblock_rules_and_lists_validate_and_remove() {
+        let mut cfg = HubConfig::default();
+        assert!(cfg.add_custom_adblock_rule("||tracker.example.com^").is_ok());
+        assert!(cfg.add_custom_adblock_rule("||tracker.example.com^").is_err()); // duplicate
+        assert!(cfg.add_custom_adblock_rule("! comment").is_err());
+        assert!(cfg.add_custom_adblock_rule("##body").is_err()); // dangerous root
+        assert!(cfg.add_custom_adblock_rule("example.com##+js(set, x, 1)").is_err()); // unsupported scriptlet
+        assert!(cfg.add_custom_adblock_rule("example.com#?#div:has-text(Ad)").is_err()); // unsupported extended cosmetic
+        assert!(cfg.add_custom_adblock_rule("example.com#$#.ad { display: none; }").is_err()); // unsupported snippet
+        assert!(cfg.add_custom_adblock_rule("example.com##^script:has-text(ad)").is_err()); // unsupported HTML filter
+        assert!(cfg.add_custom_adblock_rule("/^https:\\/\\/ads\\./").is_err()); // unsupported regex
+        assert!(cfg.add_custom_adblock_rule("||foo.com^$csp=default-src 'none'").is_err()); // unsupported modifier
+        assert!(cfg.add_custom_adblock_rule("example.com##.promo-box").is_ok());
+        assert_eq!(cfg.adblock_custom_rules.len(), 2);
+
+        assert!(cfg.add_custom_adblock_list("http://insecure.example/list.txt").is_err());
+        assert!(cfg.add_custom_adblock_list("https://filters.example.com/custom.txt").is_ok());
+        assert!(cfg.add_custom_adblock_list("https://filters.example.com/custom.txt").is_err());
+        assert_eq!(cfg.total_custom_adblock_count("example.com"), 3);
+
+        assert!(cfg.remove_custom_adblock_rule("||tracker.example.com^"));
+        assert!(cfg.remove_custom_adblock_list("https://filters.example.com/custom.txt"));
+        assert_eq!(cfg.total_custom_adblock_count("example.com"), 1);
     }
 }

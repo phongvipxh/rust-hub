@@ -1,88 +1,76 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 43 Vòng Blind Audit & Tối Ưu Độc Lập (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 47 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
-- **Ngày lập báo cáo:** 2026-12-07
+- **Ngày lập báo cáo:** 2026-12-08
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
-- **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2`)
-- **Quy mô mã nguồn:** 17 file Rust (`build.rs` + 16 module dưới `src/`, bổ sung `src/messenger.rs`) · **27,863 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **43 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo một sub-agent kiểm định độc lập từ con số 0, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 43).
+- **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`, bổ sung `src/monitor.rs`) · **31,761 dòng code** (`31,063` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **47 vòng Blind Independent QA & Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 47).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 4 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 với `140` lỗi; **Đợt 2:** Round 11–22 với `91` lỗi -> `AUDIT_CLEAN` tại Round 22; **Đợt 3:** Round 23–33 với `47` lỗi -> `AUDIT_CLEAN` tại Round 33; **Đợt 4 — Messenger Desktop Mode, Gỡ `fMess`, Browser Left Nav & Tối ưu Instagram:** Round 34–43 với `20` lỗi -> `AUDIT_CLEAN` tại Round 42 & Round 43), tổng cộng **298 lỗi / nút thắt thực tế** đã được phát hiện, vá triệt để và xác minh bằng `node --check`, `cargo test --release` (**12/12 pass**), `cargo build --release` (**0 warnings · 0 errors**), chạy thực tế (`--multi` smoke test) và Windows Defender deep scan (**0 threats**).
+Qua 5 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5 — Resource Monitor Thực Tế, Flush-Top Tabs, Adaptive Auto-HD, TikTok/Threads, Custom AdBlock Filter Manager & Thay Thế YouTube Bằng Stream Tube:** Round 45–47 · `12` lỗi -> **`AUDIT_CLEAN`** tại Round 47), tổng cộng **310 lỗi / nút thắt hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**17/17 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (có icon 16..256px + PE manifest + Messenger/IG engine)** | **`1,362,944 bytes` (`1.30 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **Kích thước `WebView2Loader.dll` đi kèm** | **`165,968 bytes`** (tự động copy bởi `build.rs`) |
-| **SHA-256 (`RustHub.exe`)** | `AD51E750A82A7D59D889C88DAE01C2A95A60A181B18914E496BA063F08711EF1` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Monitor + AdBlock + Messenger)** | **`1,511,424 bytes` (`1.44 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `CB363CECFE5138499AF55DAC2111A003DD5B27E49B6D92BFBA35B80942C736E2` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`12/12 passed`** (AdBlock whitelist/cosmetic, Legacy `fMess` -> Messenger & default `Instagram` migrations, WebView2 Vietnamese locale sync, Messenger URL/link/script engine, Unread parser, UNC normalization, Job Object detach, SponsorBlock live, AdBlock 6/6 lists) |
-| **RAM Idle thực tế (`--multi` 3s smoke test)** | **`11.75 MB` Private · `18.96 MB` Working Set** (`125.0 ms` CPU, `0 MB` host GPU VRAM) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn, 20,000 checks)** | **`0.355 µs / check`** (`59,277` network + `18,710` cosmetic = `77,987` rules) |
-| **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** (`DEFENDER_EXIT=0`) |
-| **Kết quả Blind Audit Vòng 43 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`17/17 passed`** (bao gồm PDH GPU live sampling `15` PID, multi-platform GitHub release selection, custom AdBlock rules/lists, Stream Tube & video quality migrations, SponsorBlock live, AdBlock 6/6 lists) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`12.74 MB` Private · `14.04 MB` Working Set** (`78 ms` CPU, `0 MB` host GPU VRAM) |
+| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`0.340 µs / check`** (`59,419` network + `18,710` cosmetic = `78,129` rules) |
+| **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên cả `RustHub.exe` và `streamtube.exe` |
+| **Kết quả Blind Audit Vòng 47 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
-## 2. Đợt 4: Messenger Desktop Mode Trong Shared WebView2 & Loại Bỏ Hoàn Toàn `fMess`
+## 2. Benchmark Thực Nghiệm Trên Máy Thực Tế (RTX 3070 8 GB): `Stream Tube` vs `YouTube (Shared WebView2)`
 
-### 2.1. Messenger WebView2 Chuẩn Desktop (Đủ Tính Năng `fMess`, Nhẹ Hơn ~350–450 MB RAM)
-- **Dùng chung 1 nhân Chromium + 100% cookie đăng nhập với Facebook:** Mở `https://www.facebook.com/messages/` trong cùng `SharedWebView2` (`src/messenger.rs` chỉ tiêm vào tab Messenger chuyên dụng, không ảnh hưởng tab News Feed `facebook.com`), tự ánh xạ logo chuẩn Messenger (`www.messenger.com.icon`) mà không bao giờ ghi đè `www.facebook.com.icon`.
-- **Kiến trúc hướng sự kiện siêu nhẹ:** Không chạy timer polling 1s, không tải code macOS/WebKit thừa, giảm một nửa tải pre-warm E2EE LightSpeed (top 6 hội thoại) và chỉ gắn listener `wheel` khi cửa sổ xem ảnh đang mở.
-- **Đầy đủ tính năng desktop:**
-  1. **Giao diện Desktop gọn cạnh-tới-cạnh:** Ẩn thanh top bar 56px của Facebook, bỏ bo góc/bóng card, thêm đường phân chia 1px, chỉnh gọn nút đóng photo/video viewer, hỗ trợ cuộn overlay 6px mượt GPU, bật/tắt sống không cần tải lại trang.
-  2. **Kéo đổi độ rộng cột Chat List & Details** (lưu `localStorage`, nhấp đúp để khôi phục mặc định).
-  3. **Ghim hội thoại (Pinned Chats):** Hỗ trợ đồng bộ ghim từ di động (`cr:34927` + `MWLSPinnedThreadUtils`) kết hợp ghim cục bộ theo tài khoản, chèn trực tiếp mục **Ghim / Bỏ ghim / Di chuyển ghim** vào menu `⋯` & chuột phải.
-  4. **Trình xem ảnh Zoom & Pan:** `Ctrl+Cuộn` / pinch tới 8×, nhấp đúp 2.5×, kéo chuột để di chuyển (an toàn cả khi nhả chuột ngoài cửa sổ hoặc nhấn `Esc`).
-  5. **Thao tác chat tốc độ cao:** Tự động focus ô nhập tin khi chuyển hội thoại, **nhấp đúp khoảng trống trên dòng tin nhắn để Trả lời (Reply)**, menu chuột phải chuẩn cho cả hội thoại & bong bóng tin nhắn, phím tắt `Ctrl+K` (tìm), `Ctrl+N` (tin mới), `Ctrl+Shift+[` / `]` (chuyển hội thoại), `Esc` (hủy ghi âm/thoát zoom), tắt kiểm tra chính tả tiếng Anh mặc định cho tiếng Việt.
-  6. **Âm báo & Thông báo Desktop tách bạch:** Tách chuông báo qua `Web Audio API` (tự suspend sau khi phát xong -> không chiếm Windows SMTC và không kích hoạt Auto-Mute tab nhạc), tự động xin quyền `Notification` hợp lệ ngay trên profile mới, đếm tin chưa đọc **chính xác theo hội thoại không tắt thông báo** (`messenger_unread` -> huy hiệu đỏ tab + tooltip khay + nháy taskbar), bấm thông báo mở ngay đúng hội thoại; link Facebook không phải chat tự mở ra trình duyệt ngoài.
-  7. **Bộ công cụ Quyền riêng tư (bật/tắt sống bằng chuột phải lên tab Messenger — 0 reload):** Ẩn trạng thái đang gõ (`/ws/lightspeed` + E2EE `MessagePort`), Ẩn ảnh đại diện (chữ cái đầu màu), Chế độ ẩn nội dung (Redact Mode che tin nhắn/ảnh/thông báo).
+Đo trực tiếp trong trạng thái chạy thật trên máy người dùng (Windows 11, NVIDIA GeForce RTX 3070):
 
-### 2.2. Gỡ Bỏ Hoàn Toàn `fMess` & Di Trú Tự Động
-- Xóa `fMess` khỏi danh mục Discover (`src/store.rs`), cấu hình mặc định và auto-discovery (`src/config.rs`).
-- Tự động di trú 1 lần trong `config.json` (`MigratedFmessToShared`): thay thế nguyên vị trí mục `fmess` cũ sang `web-messenger` (`https://www.facebook.com/messages/`) mà giữ nguyên toàn bộ các app và cài đặt khác.
-- Gỡ sạch bản cài `fMess` cục bộ (`%LOCALAPPDATA%\Programs\fMess`, `io.github.toanbku.fmess`, và thư mục trùng lặp `%LOCALAPPDATA%\RustHub\ChildSharedWebView2`) — thu hồi **90.75 MB** ổ cứng và giữ nguyên toàn bộ cookie đăng nhập trong `%LOCALAPPDATA%\RustHub\SharedWebView2`.
+| Chỉ số thực đo | `Stream Tube v1.0.6` (`Rust + GPUI + libmpv`) | `YouTube (Shared WebView2)` (Chromium) | Chênh lệch |
+| --- | ---: | ---: | --- |
+| **Số tiến trình chạy nền** | **1 tiến trình duy nhất** (`0` child) | `1` renderer + `gpu-process` + `browser` + `network` | **Gọn hơn nhiều lần** |
+| **RAM Working Set (hoạt động)** | **`119.1 MB`** | **`400.8 MB`** (riêng renderer) + **`431.9 MB`** (shared GPU/browser) | **Nhẹ hơn 3.4× – 7.0×** |
+| **RAM Private Commit** | **`147.8 MB`** | **`633.0 MB`** (riêng renderer) + **`405.9 MB`** (GPU) | **Nhẹ hơn 4.3× – 7.0×** |
+| **GPU Dedicated VRAM** | **`49.0 MB`** (+ `2.5 MB` Shared) | **`223.5 MB`** (WebView2 GPU process) | **Tiết kiệm 4.6× VRAM** |
+| **Giải mã 4K60 / Quảng cáo / Tiện ích** | `libmpv` DXVA2/D3D11VA cứng, 0 quảng cáo, sẵn SponsorBlock + DeArrow + Return YouTube Dislike + tự cập nhật SHA-256 & `yt-dlp` | MSE/Chromium + bộ lọc RustHub AdBlock & SponsorBlock | **Stream Tube vượt trội** |
+| **Khi ngủ tab nền (`TrySuspend`)** | Nén Working Set + EcoQoS -> treo kernel sau 5 phút im lặng | `1.4 MB` WS / `29.9 MB` Private (đã đo trên PID suspended) | Đều rất nhẹ khi ngủ |
 
-### 2.3. Nút Back & Reload Bên Trái Kiểu Trình Duyệt & Tối Ưu Chuyên Sâu Cho Instagram
-- **Thanh điều hướng bên trái (`src/d2d.rs`, `src/app.rs`):** Đặt cố định `[Home] [← Quay lại] [↻ Tải lại] | [Tabs...] [+]` bên trái thanh tiêu đề (không gây giật ngang khi chuyển tab); phía phải giữ gọn `Khiên AdBlock` cho tab Web hoặc `Tách / Gắn lại` cho tab Native + `Cài đặt` + `Min/Max/Close`.
-- **Instagram Shared WebView2 tối ưu RAM/tốc độ (`src/config.rs`, `src/adblock.rs`, `src/webview.rs`):**
-  - Tự thêm 1 lần `Instagram` (`https://www.instagram.com`, `WhenSilent / 2 phút`) vào My Apps (tôn trọng nếu người dùng xóa sau đó).
-  - Chặn telemetry & quảng cáo không tốn IPC (`FastTargeted`: `/logging*`, `/ajax/bz`, `/api/v1/loom/`, `/api/v1/ads/`, `fbevents.js`) + ngắt sớm `navigator.sendBeacon` rác; bộ phát hiện bài tài trợ giới hạn chặt trong `<header>` bài viết tự dừng `<video>` trước khi ẩn.
-  - Giảm RAM & mượt cuộn: `preload="metadata"` + `IntersectionObserver` dừng `<video>` ngoài màn hình, `decoding="async"` + `loading="lazy"` cho ảnh feed/explore dưới nếp gấp, `article { contain: layout style; }`, đóng băng 100% animation CSS khi tab ẩn (`__rh_ig_hidden`), hỗ trợ chọn codec AV1/VP9 cho Reels, tự xin quyền thông báo DM, giảm RAM mức `LOW` sau 2.5s nền và `TrySuspend` 0% CPU sau 2 phút im lặng.
+**Kết luận & hành động:** Đã cài đặt `Stream Tube v1.0.6` sạch tại `%LOCALAPPDATA%\Programs\StreamTube\streamtube.exe` (`0 threats` Defender) và di trú tự động 1 lần (`MigratedYoutubeToStreamtube`) thay `web-youtube` sang `Stream Tube` (vẫn giữ `YouTube (Shared)` trong mục Discover nếu cần dùng song song).
 
 ---
 
-## 3. Diễn Tiến Đợt 4: 10 Vòng Blind Audit Độc Lập Liên Tiếp (Round 34 → Round 43 · 20 Lỗi Đã Vá)
+## 3. Đợt 5: Các Nâng Cấp & Tối Ưu Chuyên Sâu Đã Hoàn Thiện
 
-| Vòng | Tổng lỗi | P0 | P1 | P2 | Trọng tâm các lỗi & nút thắt đã xử lý triệt để |
-| :---: | :---: | :---: | :---: | :---: | --- |
-| **Round 34** | **6** | 1 | 3 | 2 | Chống ghi đè mất Pinned Chats `localStorage` trước khi `syncServerPins()` hoàn tất (`ensureLocalPinsLoaded`); tự gắn lại `gridObs` khi `[role="grid"]` remount/đăng nhập chậm; khóa tuyệt đối favicon `facebook.com/messages/` vào `www.messenger.com.icon`; giữ cờ `reload_after` cho tab Messenger đang ngủ & đồng bộ đủ mọi tab Messenger; đồng bộ lại ngôn ngữ `lang` khi đổi Cài đặt; xử lý đủ `xlink:href` khi bật/tắt Hide Avatars |
-| **Round 35** | **3** | 0 | 1 | 2 | Vá vòng lặp đồng bộ `MutationObserver` ~1.8s 100% CPU khi chuyển menu `⋯` giữa hai hội thoại (`prev` guard + `takeRecords()`); sửa bộ tiết kiệm video nền chỉ tạm dừng video đã tắt tiếng (`v.muted \|\| v.volume === 0`, không cắt ngang video có tiếng trên Meta/Messenger); đồng bộ lại `TabInstance.app` sau khi cài mới/cập nhật từ Discover cho tab đang ở trạng thái Error/Idle |
-| **Round 36** | **2** | 0 | 0 | 2 | Ẩn thẻ Tab Preview & Floating Tooltip `WS_EX_TOPMOST` khi chuyển tab bằng phím tắt (`select_tab_internal`); dời thao tác reset `messenger_unread_override` & `picker_armed` từ `NavigationStarting` sang `ICoreWebView2::add_ContentLoading` để tải tệp đính kèm (`cdn.fbsbx.com`) không làm hỏng bộ đếm tin chưa đọc của hội thoại đã tắt tiếng |
-| **Round 37** | **4** | 0 | 2 | 2 | Snapshot `IsWindowVisible`/`IsIconic` **trước** `SetWindowLongPtrW` khi thoát HTML5 fullscreen để không tự bật cửa sổ đang thu nhỏ/ẩn khay; thêm 60s backoff `mark_decode_failed` chặn vòng lặp tải/xóa/vẽ vô hạn khi gặp favicon hỏng; thêm `is_env_language_stale()` giải phóng ngay WebView2 env cũ khi đóng tab web cuối sau khi đổi ngôn ngữ; giữ `lastHref = location.href` trong `yt-navigate-start` tránh SponsorBlock skip lại video cũ lúc chuyển trang SPA |
-| **Round 38** | **2** | 0 | 1 | 1 | Bổ sung `ensureNotifPermission()` xin quyền `Notification` thực ngay trên profile WebView2 mới & mở rộng `attach_permission_handler` cho cặp tên miền `messenger.com` <-> `facebook.com` trên tab Messenger; thêm `stopDrag()` cho `pointercancel` / `blur` / `resetZoom` / `(ev.buttons & 1) === 0` tránh kẹt trạng thái kéo ảnh khi nhả chuột ngoài cửa sổ |
-| **Round 39** | **2** | 0 | 0 | 2 | Đọc chính xác `getAttributeNS` & không ghi đè `data-rh-href-kind` khi React tái sử dụng SVG `xlink:href` + giữ đồng bộ invalidation khi tab Messenger đang ẩn trong `Hide Avatars`; cho `useFilterPinnedThreads` đăng ký `PinBoundary` `failL` để không làm biến mất các hội thoại đã ghim nếu `PinnedRow` lỗi |
-| **Round 40** | **1** | 0 | 0 | 1 | Bổ sung bộ nhớ root tiến trình `CHILD_SHARED_WV2_ROOTS` (xác thực theo `GetProcessTimes` chống PID reuse) để ứng dụng Tauri/Pake dùng chung `ChildSharedWebView2` không bị kẹt EcoQoS sau khi ứng dụng khởi tạo đầu tiên đóng trước |
-| **Round 41** | **2** | 0 | 1 | 1 | Cô lập triệt để đo âm thanh & Mute/Auto-Mute giữa nhiều tab `ChildSharedWebView2` chạy song song (`exclude_webview2` + `shared_wv2_audio_active` bảo vệ `WhenSilent` auto-sleep); đồng bộ lại EcoQoS cho `ChildSharedWebView2` khi có âm thanh nền, đổi danh mục Music, hoặc ngủ/thức |
-| **Round 42** | **0** | **0** | **0** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs` và toàn bộ 16 module dưới `src/` |
-| **Round 43** | **0** | **0** | **0** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch sau nâng cấp thanh điều hướng trái (`Back`/`Reload`) và bộ tối ưu Instagram |
-| **Tổng Đợt 4** | **20** | **1** | **8** | **11** | **Hội tụ sạch về 0 lỗi thực tế và giữ vững `AUDIT_CLEAN` ở Round 43** |
-
-*(Lũy kế toàn dự án: Đợt 1 Round 1–9 vá `140` lỗi + Đợt 2 Round 11–22 vá `91` lỗi + Đợt 3 Round 23–33 vá `47` lỗi + Đợt 4 Round 34–43 vá `20` lỗi = **298 lỗi thực tế đã vá** qua 43 vòng kiểm định độc lập).*
-
----
-
-## 4. Tóm Tắt Các Đợt Trước (Đợt 1–3 · Round 1 → Round 33 · 278 Lỗi Đã Vá)
-
-- **AdBlock Shield & Control Panel (`src/adblock.rs`, `src/dialogs.rs`, `src/d2d.rs`):** 6 danh sách live (`77,970` luật, `0.346 µs/check`), tiêm CSS sớm tại `DOMContentLoaded`, Element Picker an toàn xuyên `<iframe>`, Whitelist theo subdomain, opt-in `$popup`/`$all`, 2-pass `$badfilter`.
-- **Shared WebView2 & YouTube Media (`src/webview.rs`, `src/sponsorblock.rs`):** Tắt 9 module Edge thừa, trần V8 `384 MB`, `LOW` memory target nền, PiP-safe `TrySuspend`, SponsorBlock k-anonymity 64-entry LRU + 4-worker pool không rớt Shorts, `IntersectionObserver` tạm dừng preview ngoài màn hình.
-- **Native Docking & Audio (`src/dock.rs`, `src/sys.rs`, `src/audio.rs`, `src/tray.rs`):** Gắn cửa sổ không độ trễ kéo, DPI crop màn hình đích, Job Object giới hạn 15% CPU nền an toàn khi tách/thoát, WASAPI worker cố định chống race `audio_scan_gen`, đóng song song mượt mà.
+1. **Thanh chọn tab chạm sát mép trên cùng (`src/d2d.rs`, `src/app.rs`):**
+   - Toàn bộ thẻ tab giãn `y = 0..38 DIP` sát mép trên (chuẩn Fitts's Law khi phóng to tối đa — đẩy chuột chạm cạnh trên bấm trúng tab ngay lập tức), viền nhấn 2px trên đầu tab đang chọn và vùng kéo chỉnh kích thước mép trên gọn `3px` khi ở chế độ cửa sổ.
+2. **Xử lý triệt để giảm chất lượng video MXH + Động cơ Adaptive Auto-HD theo tốc độ mạng (`src/webview.rs`, `src/config.rs`, `src/dialogs.rs`):**
+   - Gỡ bỏ `--enable-zero-copy`, nâng `--media-cache-size=128 MB`, `--disk-cache-size=256 MB`, `--js-flags=--max-old-space-size=512`, `--renderer-process-limit=6`.
+   - Khóa `yt_codec_mode` **chỉ áp dụng riêng cho YouTube** (không bao giờ hạ VP9/AV1 của Facebook/Instagram/Threads/TikTok), bỏ ép `preload="metadata"` trên video Instagram, và tự di trú 1 lần `H264Only` -> `Auto` (`MigratedVideoQualityV6`) mở khóa giải mã cứng VP9/AV1 4K trên RTX 3070.
+   - Bổ sung công tắc **Adaptive Auto-HD (`WebAutoHdVideo`)**: tự chọn tới 1440p/4K theo độ phân giải màn hình khi mạng khỏe (tương thích giới hạn bảo mật `10 Mbps` của Chromium `navigator.connection.downlink`, giữ đệm ABR 1 bậc tránh đứng hình), tôn trọng tuyệt đối lựa chọn thủ công kể cả các mức 60fps (`720p60`/`1080p60`/`1440p60`/`2160p60`), không nhầm tua video/SponsorBlock là lag mạng, tự hạ bậc chống giật khi stall thực sự và tự hồi phục sau 61 giây; đồng thời tập trung băng thông & điều phối `preload` trên các trang MXH.
+3. **Thêm & tối ưu riêng từng trang WebView2 gộp (`TikTok`, `Threads`, `Instagram`, `Facebook`, `Messenger`):**
+   - Tự thêm `TikTok` (`https://www.tiktok.com`) & `Threads` (`https://www.threads.com`), đồng bộ tự ngủ `WhenSilent / 2 phút` cho cả `Facebook`, `Instagram`, `TikTok`, `Threads` (riêng `Messenger` giữ `Never` để không lỡ tin nhắn/cuộc gọi).
+   - Chặn telemetry & quảng cáo `FastTargeted` 0-IPC + `sendBeacon` drop, ẩn bài/video tài trợ & nút tải app TikTok, giải mã ảnh `async` + `loading="lazy"`, `contain: layout style`, đóng băng 0%-GPU animation khi tab ẩn (`__rh_social_hidden`), tự tách sạch luồng Messenger khỏi observer News Feed Facebook (`isMessengerTab`).
+4. **Cửa sổ Theo dõi Tài nguyên Thực tế tích hợp (`src/monitor.rs`, `Ctrl+Shift+M`):**
+   - Dựng bằng Software Direct2D (`0 MB` VRAM, `0%` CPU khi đóng), đọc trực tiếp RAM (Private/WS), CPU %, GPU 3D & Video Decode %, GPU Dedicated/Shared VRAM qua `pdh.dll` (`PdhAddEnglishCounterW`), phân tách từng tab WebView2 (`GetProcessExtendedInfos`) + app Native, kèm chẩn đoán tối ưu trực tiếp và 2 nút hành động nhanh **"Giải phóng RAM ngay"** & **"Ngủ các tab nền"**.
+5. **Quản lý Bộ lọc AdBlock tùy chỉnh (`src/adblock.rs`, `src/config.rs`, `src/dialogs.rs`, `src/app.rs`):**
+   - Thêm & xóa tự do luật ABP/uBO (`||domain^`, `||host/path`, `@@ngoại lệ`, `site.com##.ad`, `##.ad`), danh sách lọc `https://...` (tải & kiểm định bất đồng bộ ở luồng nền, `0 ms` đứng giao diện) và luật Element Picker.
+   - Kiểm định chặt cú pháp hỗ trợ (`validate_custom_rule_supported`), cấp kho ưu tiên `custom_cosmetic_by_domain` (không bao giờ bị tràn giới hạn EasyList 160 luật trên YouTube/Facebook), đồng bộ động pattern tùy chỉnh vào cả chế độ `FastTargeted` (bảo vệ nguyên vẹn lõi `FAST_TARGETED_AD_PATTERNS`), và nạp lại engine hoàn toàn ở luồng nền.
+6. **Cập nhật GitHub thông minh & tận dụng bộ tự cập nhật sẵn có (`src/store.rs`, `src/dock.rs`, `src/app.rs`):**
+   - Nâng cấp `fetch_latest_release` tự quét `/releases?per_page=10` chọn đúng bản Windows x64 mới nhất khi repo đa nền tảng phát hành bản Android/Linux mới hơn (như `Stream-Tube-Desktop` xen kẽ `android-v1.2.1` với desktop `v1.0.6`).
+   - Thêm mục `"Kiểm tra bản mới (GitHub)"` trực tiếp trong menu `⋯` từng thẻ app.
+   - Thêm cửa sổ tự động gắn lại **20 giây (`self_restart_until`)** trong `dock.rs`: khi người dùng cập nhật ngay bằng bộ tự cập nhật tích hợp bên trong `Stream Tube` hoặc `ytm-rs`, cửa sổ phiên bản mới mở lại sẽ tự gắn mượt về đúng tab cũ.
 
 ---
 
-## 5. Trạng Thái Cuối Cùng
+## 4. Diễn Tiến Đợt 5: Blind Audit Độc Lập (Round 45 → Round 47 · 12 Lỗi Đã Vá)
 
-- **Triển khai sạch:** `C:\Users\nctvi\RustHub\RustHub.exe` (`1.30 MB`, `1,362,944 bytes`) + `WebView2Loader.dll` (`165,968 bytes`).
-- **Kiểm định bảo mật & tính toàn vẹn:** `node --check` pass, `cargo test --release` **12/12 pass**, `cargo build --release` **0 warnings / 0 errors**, Windows Defender **0 threats**, Round 43 Blind Audit **`AUDIT_CLEAN: 0 real issues found`**.
+| Vòng | Tổng lỗi | Trọng tâm các lỗi & nút thắt đã xử lý triệt để |
+| :---: | :---: | --- |
+| **Round 45** | **7** | Sửa trần `navigator.connection.downlink <= 10 Mbps` trên Chromium khiến Auto-HD bị kẹt 1080p + đệm ABR + hẹn giờ hồi phục 61s sau stall; sửa regex nhận diện 60fps (`720p60`/`1080p60`/`2160p60`) khi người dùng chỉnh tay; tạo kho ưu tiên `custom_cosmetic_by_domain` tránh tràn 160 luật EasyList trên YT/FB; loại trừ pattern trùng `FAST_TARGETED_AD_PATTERNS` khi xóa luật tùy chỉnh; nạp danh sách tùy chỉnh offline qua `has_any_disk_lists()`; chặn sớm cú pháp chưa hỗ trợ (`##+js`, `#?#`, `#$#`, regex) tại `validate_custom_rule_supported`; chuyển tải danh sách HTTPS & reload engine sang luồng nền không khóa UI |
+| **Round 46** | **5** | Gắn `HWND` vào `WM_MONITOR_CLOSED` + re-post khi bận + `stop_and_join_worker()` trong `MonitorController::toggle` triệt tiêu race đóng/mở nhanh & ghi đè cờ `alive`; mở rộng trích xuất pattern `FastTargeted` cho cả danh sách HTTPS tùy chỉnh, `|https://...`, Case-C `/ads/...` và ký tự `^`; truyền `isMessengerTab` từ Rust tránh chạy trùng observer News Feed Facebook trên tab Messenger; bỏ qua sự kiện `waiting` trong 1.6s sau khi tua video/SponsorBlock để không hạ nhầm chất lượng Auto-HD; chuyển `ProcessTreeMap::capture()` của nút "Giải phóng RAM ngay" sang chạy đúng 1 lần trên luồng nền |
+| **Round 47** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ `Cargo.toml`, `build.rs` và toàn bộ 17 module dưới `src/` |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` = **310 lỗi thực tế đã vá** qua 47 vòng Blind Audit độc lập).*

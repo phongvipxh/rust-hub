@@ -73,8 +73,15 @@ const BUILTIN_CORE_RULES: &str = r#"
 ||instagram.com/ajax/bz
 ||instagram.com/api/v1/loom/
 ||instagram.com/api/v1/ads/
+||threads.com/logging/
+||threads.com/ajax/bz
 ||ads.tiktok.com^
 ||analytics.tiktok.com^
+||business-api.tiktok.com^
+||mon.tiktokv.com/monitor_browser/
+||mon-va.tiktokv.com/monitor_browser/
+||mcs-sg.tiktokv.com/v1/list
+||mcs-va.tiktokv.com/v1/list
 ||admicro.vn^
 ||admicro1.vcmedia.vn^
 ||ads.zalo.me^
@@ -185,80 +192,114 @@ pub struct AdblockEngine {
     generic_path_rules: Vec<UrlRule>,
     /// Cosmetic CSS hiding rules keyed by domain (`youtube.com` -> selectors)
     cosmetic_by_domain: HashMap<String, Vec<String>>,
+    /// High-priority user/custom-list domain-scoped cosmetic selectors (NEVER evicted by upstream 160-rule domain caps!)
+    custom_cosmetic_by_domain: HashMap<String, Vec<String>>,
     /// Cosmetic exception rules (`domain#@#selector`)
     cosmetic_exceptions: HashMap<String, HashSet<String>>,
     /// Global or negated-domain cosmetic exceptions (`#@#selector` or `~domain#@#selector`)
     global_cosmetic_exceptions: Vec<(String, Vec<String>)>,
+    /// User-authored global cosmetic selectors (`##.ad-box`) loaded strictly from custom_rules.txt
+    global_custom_cosmetics: Vec<String>,
+    /// WebView2 URL wildcard match patterns extracted from user custom network rules (so FastTargeted mode honors them too!)
+    custom_network_patterns: Vec<String>,
     pub network_rule_count: usize,
     pub cosmetic_rule_count: usize,
     pub cached_sources_loaded: usize,
 }
 
 impl AdblockEngine {
-    /// Ultra-fast (<0.5 ms) core-only AdBlock engine covering YouTube, Meta, DoubleClick, AdSense & core VN rules.
-    /// Seeded immediately on first Web tab launch while the 6 full disk filter lists compile off the UI thread.
-    pub fn from_core_only() -> Self {
-        let mut engine = Self {
-            blocked_domains: HashSet::with_capacity(256),
-            allowed_domains: HashSet::with_capacity(64),
-            host_url_rules: HashMap::with_capacity(64),
-            host_allow_rules: HashMap::with_capacity(32),
-            doc_scoped_rules: HashMap::with_capacity(32),
-            generic_path_rules: Vec::with_capacity(64),
-            cosmetic_by_domain: HashMap::with_capacity(32),
-            cosmetic_exceptions: HashMap::with_capacity(16),
-            global_cosmetic_exceptions: Vec::new(),
+    fn empty_with_capacity(small: bool) -> Self {
+        Self {
+            blocked_domains: HashSet::with_capacity(if small { 16 } else { 16384 }),
+            allowed_domains: HashSet::with_capacity(if small { 4 } else { 512 }),
+            host_url_rules: HashMap::with_capacity(if small { 8 } else { 2048 }),
+            host_allow_rules: HashMap::with_capacity(if small { 4 } else { 256 }),
+            doc_scoped_rules: HashMap::with_capacity(if small { 4 } else { 512 }),
+            generic_path_rules: Vec::with_capacity(if small { 8 } else { 256 }),
+            cosmetic_by_domain: HashMap::with_capacity(if small { 4 } else { 2048 }),
+            custom_cosmetic_by_domain: HashMap::new(),
+            cosmetic_exceptions: HashMap::with_capacity(if small { 4 } else { 128 }),
+            global_cosmetic_exceptions: Vec::with_capacity(if small { 0 } else { 64 }),
+            global_custom_cosmetics: Vec::new(),
+            custom_network_patterns: Vec::new(),
             network_rule_count: 0,
             cosmetic_rule_count: 0,
             cached_sources_loaded: 0,
-        };
+        }
+    }
+
+    /// Ultra-fast (<0.5 ms) core-only AdBlock engine covering YouTube, Meta, DoubleClick, AdSense & core VN rules.
+    /// Seeded immediately on first Web tab launch while full disk filter lists compile off the UI thread.
+    pub fn from_core_only() -> Self {
+        let mut engine = Self::empty_with_capacity(true);
+        let custom_text = fs::read_to_string(custom_rules_path()).unwrap_or_default();
         let mut badfilters: HashSet<String> = HashSet::new();
         collect_badfilters(BUILTIN_CORE_RULES, &mut badfilters);
+        if !custom_text.is_empty() {
+            collect_badfilters(&custom_text, &mut badfilters);
+        }
         let mut seen_generic: HashSet<String> = HashSet::new();
-        engine.parse_filter_text(BUILTIN_CORE_RULES, &badfilters, &mut seen_generic);
+        engine.parse_filter_text(BUILTIN_CORE_RULES, &badfilters, &mut seen_generic, false, false);
+        if !custom_text.is_empty() {
+            engine.parse_filter_text(&custom_text, &badfilters, &mut seen_generic, true, true);
+            engine.custom_network_patterns = extract_custom_webview_patterns(&custom_text);
+        }
         engine
     }
 
     pub fn load_from_disk_or_core() -> Self {
-        let mut engine = Self {
-            blocked_domains: HashSet::with_capacity(16384),
-            allowed_domains: HashSet::with_capacity(512),
-            host_url_rules: HashMap::with_capacity(2048),
-            host_allow_rules: HashMap::with_capacity(256),
-            doc_scoped_rules: HashMap::with_capacity(512),
-            generic_path_rules: Vec::with_capacity(256),
-            cosmetic_by_domain: HashMap::with_capacity(2048),
-            cosmetic_exceptions: HashMap::with_capacity(128),
-            global_cosmetic_exceptions: Vec::with_capacity(64),
-            network_rule_count: 0,
-            cosmetic_rule_count: 0,
-            cached_sources_loaded: 0,
-        };
+        let mut engine = Self::empty_with_capacity(false);
 
         // Load all filter texts into memory briefly so $badfilter directives across lists
         // (e.g., uBlock Origin Quick Fixes cancelling broken EasyList rules) apply cleanly!
-        let mut loaded_texts: Vec<String> = Vec::with_capacity(FILTER_SOURCES.len());
+        let mut upstream_texts: Vec<String> = Vec::with_capacity(FILTER_SOURCES.len());
+        let mut custom_list_texts: Vec<String> = Vec::new();
         let dir = HubConfig::adblock_dir();
         for src in FILTER_SOURCES {
             let path = dir.join(src.file_name);
             if let Ok(text) = fs::read_to_string(&path) {
-                loaded_texts.push(text);
+                upstream_texts.push(text);
                 engine.cached_sources_loaded += 1;
             }
         }
+        for url in read_custom_lists_manifest() {
+            let path = dir.join(custom_list_filename(&url));
+            if let Ok(text) = fs::read_to_string(&path) {
+                custom_list_texts.push(text);
+                engine.cached_sources_loaded += 1;
+            }
+        }
+        let custom_rules_text = fs::read_to_string(custom_rules_path()).unwrap_or_default();
 
-        // Pass 1: Collect $badfilter cancellation keys across built-in + all upstream lists
+        // Pass 1: Collect $badfilter cancellation keys across built-in + all upstream + custom lists
         let mut badfilters: HashSet<String> = HashSet::new();
         collect_badfilters(BUILTIN_CORE_RULES, &mut badfilters);
-        for text in &loaded_texts {
+        for text in &upstream_texts {
             collect_badfilters(text, &mut badfilters);
         }
+        for text in &custom_list_texts {
+            collect_badfilters(text, &mut badfilters);
+        }
+        if !custom_rules_text.is_empty() {
+            collect_badfilters(&custom_rules_text, &mut badfilters);
+        }
 
-        // Pass 2: Parse rules honoring $badfilter cancellations & deduplicating generic rules globally across all lists
+        // Pass 2: Parse custom rules & custom lists with priority cosmetic bucket so upstream caps NEVER drop them!
         let mut seen_generic: HashSet<String> = HashSet::new();
-        engine.parse_filter_text(BUILTIN_CORE_RULES, &badfilters, &mut seen_generic);
-        for text in &loaded_texts {
-            engine.parse_filter_text(text, &badfilters, &mut seen_generic);
+        let mut custom_wv_pats: Vec<String> = Vec::new();
+        let mut seen_wv_pats: HashSet<String> = HashSet::new();
+        if !custom_rules_text.is_empty() {
+            engine.parse_filter_text(&custom_rules_text, &badfilters, &mut seen_generic, true, true);
+            extract_custom_webview_patterns_into(&custom_rules_text, &mut custom_wv_pats, &mut seen_wv_pats, 128, false);
+        }
+        for text in &custom_list_texts {
+            engine.parse_filter_text(text, &badfilters, &mut seen_generic, true, false);
+            extract_custom_webview_patterns_into(text, &mut custom_wv_pats, &mut seen_wv_pats, 256, true);
+        }
+        engine.custom_network_patterns = custom_wv_pats;
+        engine.parse_filter_text(BUILTIN_CORE_RULES, &badfilters, &mut seen_generic, false, false);
+        for text in &upstream_texts {
+            engine.parse_filter_text(text, &badfilters, &mut seen_generic, false, false);
         }
 
         // Deduplicate cosmetic lists & shrink oversized allocations to save RAM
@@ -267,6 +308,13 @@ impl AdblockEngine {
             sels.dedup();
             sels.shrink_to_fit();
         }
+        for sels in engine.custom_cosmetic_by_domain.values_mut() {
+            sels.sort_unstable();
+            sels.dedup();
+            sels.shrink_to_fit();
+        }
+        engine.global_custom_cosmetics.sort_unstable();
+        engine.global_custom_cosmetics.dedup();
         engine.blocked_domains.shrink_to_fit();
         engine.allowed_domains.shrink_to_fit();
         engine.host_url_rules.shrink_to_fit();
@@ -276,11 +324,17 @@ impl AdblockEngine {
         engine
     }
 
+    pub fn custom_network_patterns(&self) -> &[String] {
+        &self.custom_network_patterns
+    }
+
     fn parse_filter_text(
         &mut self,
         text: &str,
         badfilters: &HashSet<String>,
         seen_generic: &mut HashSet<String>,
+        is_custom_priority: bool,
+        allow_global_cosmetic: bool,
     ) {
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -348,7 +402,7 @@ impl AdblockEngine {
                 continue;
             }
 
-            // Cosmetic hiding: domain1,~sub.domain1##selector (domain-scoped ONLY; honors negated subdomain exclusions!)
+            // Cosmetic hiding: domain1,~sub.domain1##selector (and global ##selector when allow_global_cosmetic is set for user custom rules)
             if let Some(pos) = line.find("##") {
                 if pos > 0 {
                     let domains_part = &line[..pos];
@@ -371,10 +425,18 @@ impl AdblockEngine {
                         }
                         if !pos_doms.is_empty() {
                             for dom in pos_doms {
-                                let entry = self.cosmetic_by_domain.entry(dom).or_default();
-                                if entry.len() < 160 {
-                                    entry.push(sel.to_string());
-                                    self.cosmetic_rule_count += 1;
+                                if is_custom_priority {
+                                    let entry = self.custom_cosmetic_by_domain.entry(dom).or_default();
+                                    if entry.len() < 256 {
+                                        entry.push(sel.to_string());
+                                        self.cosmetic_rule_count += 1;
+                                    }
+                                } else {
+                                    let entry = self.cosmetic_by_domain.entry(dom).or_default();
+                                    if entry.len() < 160 {
+                                        entry.push(sel.to_string());
+                                        self.cosmetic_rule_count += 1;
+                                    }
                                 }
                             }
                             for ex_dom in neg_doms {
@@ -384,6 +446,15 @@ impl AdblockEngine {
                                     .insert(sel.to_string());
                             }
                         }
+                    }
+                } else if allow_global_cosmetic {
+                    let sel = line[2..].trim();
+                    if is_valid_native_css_selector(sel)
+                        && !is_dangerous_root_selector(sel)
+                        && self.global_custom_cosmetics.len() < 128
+                    {
+                        self.global_custom_cosmetics.push(sel.to_string());
+                        self.cosmetic_rule_count += 1;
                     }
                 }
                 continue;
@@ -727,6 +798,31 @@ impl AdblockEngine {
 
         let mut selectors: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
+
+        // 1. Emit user custom domain-scoped & global cosmetics FIRST so upstream 160/220 caps NEVER drop them!
+        let mut cur = host_l.as_str();
+        loop {
+            if let Some(list) = self.custom_cosmetic_by_domain.get(cur) {
+                for s in list {
+                    let st = s.as_str();
+                    if !exceptions.contains(st) && seen.insert(st) && selectors.len() < 160 {
+                        selectors.push(st);
+                    }
+                }
+            }
+            match cur.find('.') {
+                Some(idx) => cur = &cur[idx + 1..],
+                None => break,
+            }
+        }
+        for s in &self.global_custom_cosmetics {
+            let st = s.as_str();
+            if !exceptions.contains(st) && seen.insert(st) && selectors.len() < 200 {
+                selectors.push(st);
+            }
+        }
+
+        // 2. Append upstream ABPVN/uBO/EasyList cosmetic selectors up to total budget
         let mut cur = host_l.as_str();
         loop {
             if let Some(list) = self.cosmetic_by_domain.get(cur) {
@@ -734,13 +830,13 @@ impl AdblockEngine {
                     let st = s.as_str();
                     if !exceptions.contains(st) && seen.insert(st) {
                         selectors.push(st);
-                        if selectors.len() >= 220 {
+                        if selectors.len() >= 280 {
                             break;
                         }
                     }
                 }
             }
-            if selectors.len() >= 220 {
+            if selectors.len() >= 280 {
                 break;
             }
             match cur.find('.') {
@@ -844,7 +940,7 @@ pub fn warm_engine_async_notify(on_ready: Option<Box<dyn FnOnce() + Send>>) {
             }
         }
     }
-    if has_cached_lists_on_disk() && !DISK_LOAD_STARTED.swap(true, Ordering::SeqCst) {
+    if has_any_disk_lists() && !DISK_LOAD_STARTED.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || {
             let full = Arc::new(AdblockEngine::load_from_disk_or_core());
             let mut upgraded = false;
@@ -879,13 +975,313 @@ pub fn get_or_load_engine() -> Arc<AdblockEngine> {
     loaded
 }
 
+static RELOAD_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
 pub fn reload_engine_from_disk() -> Arc<AdblockEngine> {
+    let _guard = RELOAD_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     DISK_LOAD_STARTED.store(true, Ordering::SeqCst);
     let loaded = Arc::new(AdblockEngine::load_from_disk_or_core());
     if let Ok(mut guard) = global_slot().write() {
         *guard = Some(loaded.clone());
     }
     loaded
+}
+
+/// Validates that a single user-entered custom AdBlock rule is actually supported and parsed by `AdblockEngine`
+/// (prevents silently accepting scriptlets `##+js`, extended cosmetics `#?#`/`#$#`, regex `/.../`, or unknown `$options`!).
+pub fn validate_custom_rule_supported(rule: &str) -> Result<(), &'static str> {
+    let line = rule.trim();
+    if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+        return Err("Dòng ghi chú hoặc dòng trống không phải luật lọc.");
+    }
+    if line.contains("##+js(")
+        || line.contains("#?#")
+        || line.contains("#$#")
+        || line.contains("#@?#")
+        || line.contains("##^")
+        || line.contains(":style(")
+        || line.contains(":has-text(")
+        || line.contains(":xpath(")
+        || line.contains(":upward(")
+        || line.contains(":matches-path(")
+        || line.contains(":nth-ancestor(")
+        || line.contains(":min-text-length(")
+        || line.contains(":watch-attr(")
+        || line.contains(":others(")
+        || line.contains(":contains(")
+        || line.contains(":-abp-")
+    {
+        return Err("Cú pháp scriptlet/mở rộng (##+js, #?#, #$#, ##^, :has-text...) chưa được hỗ trợ.");
+    }
+    if let Some(pos) = line.find("##") {
+        if !line.contains("#@#") {
+            let sel = line[pos + 2..].trim();
+            if !is_valid_native_css_selector(sel) || is_dangerous_root_selector(sel) {
+                return Err("CSS selector trong luật ẩn phần tử (##) không hợp lệ hoặc quá rộng.");
+            }
+        }
+    }
+    let body = line.strip_prefix("@@").unwrap_or(line);
+    let (pat_raw, _) = split_network_rule_options(body);
+    let pat = pat_raw.trim();
+    if pat.starts_with('/') && pat.ends_with('/') && pat.len() > 2 && !line.contains("##") && !line.contains("#@#") {
+        return Err("Luật mạng dạng Regex (/.../) chưa được hỗ trợ — hãy dùng ||domain^ hoặc đường dẫn.");
+    }
+    if let Some((true, _)) = canonical_network_rule_key(line) {
+        return Ok(());
+    }
+    let mut probe = AdblockEngine::empty_with_capacity(true);
+    let empty_bf = HashSet::new();
+    let mut seen_g = HashSet::new();
+    probe.parse_filter_text(line, &empty_bf, &mut seen_g, true, true);
+    let accepted = probe.network_rule_count > 0
+        || probe.cosmetic_rule_count > 0
+        || !probe.cosmetic_exceptions.is_empty()
+        || !probe.global_cosmetic_exceptions.is_empty();
+    if accepted {
+        Ok(())
+    } else {
+        Err("Cú pháp hoặc tùy chọn ($...) chưa được bộ lọc hỗ trợ (vd: ||ads.site.com^, site.com##.ad).")
+    }
+}
+
+fn fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn custom_rules_path() -> PathBuf {
+    HubConfig::adblock_dir().join("custom_rules.txt")
+}
+
+pub fn custom_lists_manifest_path() -> PathBuf {
+    HubConfig::adblock_dir().join("custom_lists.json")
+}
+
+pub fn custom_list_filename(url: &str) -> String {
+    format!("custom_list_{:016x}.txt", fnv1a_64(url.trim()))
+}
+
+fn read_custom_lists_manifest() -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(custom_lists_manifest_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+}
+
+/// Fast (<1 ms) persistence of user custom rules + custom HTTPS filter list manifest to disk
+/// plus pruning of orphaned `custom_list_*.txt` caches (safe to call on UI thread before async reload!).
+pub fn write_custom_filters_to_disk(custom_rules: &[String], custom_lists: &[String]) {
+    let dir = HubConfig::adblock_dir();
+    let _ = fs::create_dir_all(&dir);
+
+    let rules_p = custom_rules_path();
+    if custom_rules.is_empty() {
+        let _ = fs::remove_file(&rules_p);
+    } else {
+        let mut body = String::new();
+        for r in custom_rules {
+            let t = r.trim();
+            if !t.is_empty() {
+                body.push_str(t);
+                body.push('\n');
+            }
+        }
+        let _ = atomic_write_file(&rules_p, body.as_bytes());
+    }
+
+    let manifest_p = custom_lists_manifest_path();
+    if custom_lists.is_empty() {
+        let _ = fs::remove_file(&manifest_p);
+    } else if let Ok(json) = serde_json::to_string_pretty(custom_lists) {
+        let _ = atomic_write_file(&manifest_p, json.as_bytes());
+    }
+
+    // Prune orphaned cached custom list files no longer referenced by custom_lists
+    let keep: HashSet<String> = custom_lists.iter().map(|u| custom_list_filename(u)).collect();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with("custom_list_")
+                && fname.ends_with(".txt")
+                && !keep.contains(&fname)
+            {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
+}
+
+/// Persists user custom rules + custom HTTPS filter list manifest to `%LOCALAPPDATA%\RustHub\adblock\`,
+/// removes stale cached `custom_list_*.txt` files for deleted lists, and hot-reloads the live engine immediately.
+#[allow(dead_code)]
+pub fn sync_custom_filters_and_reload(
+    custom_rules: &[String],
+    custom_lists: &[String],
+) -> Arc<AdblockEngine> {
+    write_custom_filters_to_disk(custom_rules, custom_lists);
+    reload_engine_from_disk()
+}
+
+/// Downloads and validates a single custom HTTPS filter subscription OFF the UI thread,
+/// caching it atomically to `%LOCALAPPDATA%\RustHub\adblock\custom_list_<hash>.txt`.
+pub fn download_and_validate_custom_list_file(url: &str) -> Result<usize, String> {
+    let u = url.trim();
+    if !u.starts_with("https://") || u.len() > 512 {
+        return Err("Chỉ hỗ trợ URL bộ lọc HTTPS hợp lệ (https://...).".into());
+    }
+    let (status, text) = crate::store::winhttp_get_status_and_text_with_timeout(
+        u, 4_000, 6_000, 6_000, 12_000,
+    )
+    .map_err(|e| format!("Không tải được danh sách: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Máy chủ danh sách trả mã lỗi HTTP {status}."));
+    }
+    let trimmed = text.trim_start();
+    if trimmed.len() < 8 {
+        return Err("Nội dung danh sách rỗng hoặc không hợp lệ.".into());
+    }
+    let low_head = trimmed
+        .get(..64)
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if low_head.starts_with("<!doctype") || low_head.starts_with("<html") {
+        return Err("URL trả về trang HTML thay vì danh sách bộ lọc text (raw .txt).".into());
+    }
+    let line_count = trimmed
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('!') && !t.starts_with('[')
+        })
+        .count();
+    let dir = HubConfig::adblock_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục adblock: {e}"))?;
+    let target = dir.join(custom_list_filename(u));
+    atomic_write_file(&target, text.as_bytes()).map_err(|e| format!("Lỗi lưu bộ lọc: {e}"))?;
+    Ok(line_count)
+}
+
+/// Extracts WebView2 `AddWebResourceRequestedFilter` wildcard patterns from user custom rules & custom HTTPS lists
+/// so custom blocks (`||domain^`, `||host/path^sub`, `|https://...`, `/ads/...`) also trigger on FastTargeted hosts!
+pub fn extract_custom_webview_patterns(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    extract_custom_webview_patterns_into(text, &mut out, &mut seen, 128, false);
+    out
+}
+
+fn is_media_cdn_host_for_fast_skip(host: &str) -> bool {
+    host.ends_with("googlevideo.com")
+        || host.ends_with("ytimg.com")
+        || host.ends_with("fbcdn.net")
+        || host.ends_with("cdninstagram.com")
+        || host.ends_with("tiktokcdn.com")
+        || host.ends_with("tiktokcdn-us.com")
+        || host.ends_with("tiktokcdn-eu.com")
+}
+
+fn extract_custom_webview_patterns_into(
+    text: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    cap: usize,
+    from_list: bool,
+) {
+    fn push_pat(out: &mut Vec<String>, seen: &mut HashSet<String>, cap: usize, p: String) {
+        if out.len() < cap && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    }
+    for raw in text.lines() {
+        if out.len() >= cap {
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('!')
+            || line.starts_with('[')
+            || line.starts_with("@@")
+            || line.contains("##")
+            || line.contains("#@#")
+            || line.contains("#?#")
+            || line.contains("#$#")
+        {
+            continue;
+        }
+        let (pat_raw, _opts) = split_network_rule_options(line);
+        let pat = pat_raw.trim();
+        if pat.is_empty() || (pat.starts_with('/') && pat.ends_with('/') && pat.len() > 2) {
+            continue;
+        }
+        if let Some(rest) = pat.strip_prefix("||") {
+            if let Some(slash) = rest.find('/') {
+                let host = rest[..slash].trim_end_matches('^').to_ascii_lowercase();
+                if from_list && is_media_cdn_host_for_fast_skip(&host) {
+                    continue;
+                }
+                let path_part = rest[slash..]
+                    .trim_end_matches('^')
+                    .trim_end_matches('|')
+                    .replace('^', "*")
+                    .to_ascii_lowercase();
+                if is_pure_domain(&host) && !path_part.is_empty() {
+                    push_pat(out, seen, cap, format!("*://*.{host}{path_part}*"));
+                    push_pat(out, seen, cap, format!("*://{host}{path_part}*"));
+                }
+            } else {
+                let dom = rest.trim_end_matches('^').trim_end_matches('|').to_ascii_lowercase();
+                if from_list && is_media_cdn_host_for_fast_skip(&dom) {
+                    continue;
+                }
+                if is_pure_domain(&dom) {
+                    push_pat(out, seen, cap, format!("*://*.{dom}/*"));
+                    push_pat(out, seen, cap, format!("*://{dom}/*"));
+                }
+            }
+            continue;
+        }
+        // `|https://host/path` or `|http://host/path` anchored rules
+        if let Some(url_rest) = pat.strip_prefix('|') {
+            let low = url_rest
+                .trim_end_matches('|')
+                .trim_end_matches('^')
+                .replace('^', "*")
+                .to_ascii_lowercase();
+            if low.starts_with("https://") || low.starts_with("http://") {
+                let h = extract_host(&low);
+                if !h.is_empty() && !(from_list && is_media_cdn_host_for_fast_skip(h)) {
+                    push_pat(out, seen, cap, format!("{low}*"));
+                }
+                continue;
+            }
+        }
+        // Case-C generic path rules (e.g. `/ads/banner.js`, `/pagead/script`) from user custom rules
+        if !from_list {
+            let clean = pat
+                .trim_start_matches('|')
+                .trim_end_matches('|')
+                .trim_end_matches('^')
+                .trim_matches('*')
+                .replace('^', "*")
+                .to_ascii_lowercase();
+            if clean.len() >= 10
+                && (clean.starts_with('/')
+                    || clean.contains("/ads")
+                    || clean.contains("pagead")
+                    || clean.contains("doubleclick"))
+            {
+                push_pat(out, seen, cap, format!("*://*{clean}*"));
+            }
+        }
+    }
 }
 
 pub fn record_blocked_hit() {
@@ -899,6 +1295,16 @@ pub fn blocked_hit_count() -> u64 {
 pub fn has_cached_lists_on_disk() -> bool {
     let dir = HubConfig::adblock_dir();
     FILTER_SOURCES.iter().any(|s| dir.join(s.file_name).is_file())
+}
+
+pub fn has_any_disk_lists() -> bool {
+    if has_cached_lists_on_disk() {
+        return true;
+    }
+    let dir = HubConfig::adblock_dir();
+    read_custom_lists_manifest()
+        .iter()
+        .any(|u| dir.join(custom_list_filename(u)).is_file())
 }
 
 pub fn read_cache_meta() -> Option<FilterCacheMeta> {
@@ -949,7 +1355,8 @@ pub fn update_all_filter_lists<F: Fn(usize, usize, &str)>(
     let dir = HubConfig::adblock_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục adblock: {e}"))?;
 
-    let total = FILTER_SOURCES.len();
+    let custom_lists = read_custom_lists_manifest();
+    let total = FILTER_SOURCES.len() + custom_lists.len();
     let mut ok_count = 0usize;
     let mut last_err = String::new();
 
@@ -969,6 +1376,42 @@ pub fn update_all_filter_lists<F: Fn(usize, usize, &str)>(
             }
             Err(e) => {
                 last_err = format!("{}: {e}", src.name);
+            }
+        }
+    }
+
+    for (ci, url) in custom_lists.iter().enumerate() {
+        let url_low = url.to_ascii_lowercase();
+        let host_lbl = extract_host(&url_low);
+        let lbl = if host_lbl.is_empty() {
+            format!("Danh sách tùy chỉnh #{}", ci + 1)
+        } else {
+            format!("Tùy chỉnh ({host_lbl})")
+        };
+        on_progress(FILTER_SOURCES.len() + ci + 1, total, &lbl);
+        match winhttp_get_text(url) {
+            Ok(text) if text.trim().len() >= 8 => {
+                let low_head = text
+                    .trim_start()
+                    .get(..64)
+                    .unwrap_or(text.trim_start())
+                    .to_ascii_lowercase();
+                if low_head.starts_with("<!doctype") || low_head.starts_with("<html") {
+                    last_err = format!("{lbl}: trả về HTML");
+                } else {
+                    let target = dir.join(custom_list_filename(url));
+                    if let Err(e) = atomic_write_file(&target, text.as_bytes()) {
+                        last_err = format!("{lbl}: {e}");
+                    } else {
+                        ok_count += 1;
+                    }
+                }
+            }
+            Ok(_) => {
+                last_err = format!("{lbl}: phản hồi rỗng");
+            }
+            Err(e) => {
+                last_err = format!("{lbl}: {e}");
             }
         }
     }
@@ -1142,6 +1585,19 @@ fn collect_badfilters(text: &str, out: &mut HashSet<String>) {
     }
 }
 
+#[allow(dead_code)]
+pub fn is_valid_native_css_selector_pub(sel: &str) -> bool {
+    is_valid_native_css_selector(sel)
+}
+
+pub fn is_dangerous_root_selector(sel: &str) -> bool {
+    let low = sel.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "*" | "html" | "body" | "head" | ":root" | "html > body" | "html>body" | "div" | "span" | "a" | "p" | "img" | "video"
+    )
+}
+
 fn is_valid_native_css_selector(sel: &str) -> bool {
     if sel.is_empty() || sel.len() > 220 {
         return false;
@@ -1257,6 +1713,14 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
         || req_host.ends_with("ggpht.com")
         || req_host.ends_with("cdninstagram.com")
         || req_host.ends_with("fbsbx.com")
+        || req_host.ends_with("tiktokcdn.com")
+        || req_host.ends_with("tiktokcdn-us.com")
+        || req_host.ends_with("tiktokcdn-eu.com")
+        || req_host.ends_with("ttwstatic.com")
+        || req_host.ends_with("muscdn.com")
+        || req_host.ends_with("ibytedtos.com")
+        || req_host.ends_with("byteoversea.com")
+        || req_host.starts_with("mssdk")
         || (req_host.ends_with("fbcdn.net")
             && (req_host.starts_with("scontent")
                 || req_host.starts_with("z-m-scontent")
@@ -1328,6 +1792,19 @@ fn is_critical_safe_resource(url_lower: &str, req_host: &str) -> bool {
             || (url_lower.contains("/api/v1/")
                 && !url_lower.contains("/api/v1/loom/")
                 && !url_lower.contains("/api/v1/ads/")))
+    {
+        return true;
+    }
+    // Never network-block TikTok core video/feed/auth/comment APIs
+    if req_host.ends_with("tiktok.com")
+        && (url_lower.contains("/passport/")
+            || url_lower.contains("/api/recommend/")
+            || url_lower.contains("/api/item/")
+            || url_lower.contains("/api/comment/")
+            || url_lower.contains("/api/user/")
+            || url_lower.contains("/api/post/")
+            || url_lower.contains("/api/search/")
+            || url_lower.contains("/node/"))
     {
         return true;
     }
@@ -1566,10 +2043,37 @@ mod tests {
         let badfilters = HashSet::new();
         let mut seen_g = HashSet::new();
         popup_eng.parse_filter_text(
-            "||meta.vn^$third-party\n||adserver.example^\n||betpopup.example^$popup\n||fullblock.example^$all\n",
+            "||meta.vn^$third-party\n||adserver.example^\n||betpopup.example^$popup\n||fullblock.example^$all\n##.custom-global-ad\nexample.org##.local-banner\n",
             &badfilters,
             &mut seen_g,
+            true,
+            true,
         );
+        // Verify custom domain cosmetic rule survives even when upstream saturates the 160-selector domain cap!
+        let mut flood = String::new();
+        for i in 0..200 {
+            flood.push_str(&format!("youtube.com##.aaa-upstream-rule-{i:03}\n"));
+        }
+        popup_eng.parse_filter_text(&flood, &badfilters, &mut seen_g, false, false);
+        popup_eng.parse_filter_text("youtube.com##.zzz-user-custom-rule\n", &badfilters, &mut seen_g, true, true);
+        assert!(
+            popup_eng.cosmetic_css_for_host("www.youtube.com").contains(".zzz-user-custom-rule"),
+            "custom domain cosmetic rule must NEVER be evicted by upstream 160/220 caps!"
+        );
+        assert!(
+            popup_eng.cosmetic_css_for_host("example.org").contains(".custom-global-ad")
+                && popup_eng.cosmetic_css_for_host("example.org").contains(".local-banner"),
+            "custom global and domain-scoped cosmetic rules should both apply"
+        );
+        let pats = extract_custom_webview_patterns(
+            "||mytracker.example^\n||cdn.site.com/ads/js\n||api.site.com/v1^ad\n|https://promo.example/popup.js\n/ads/custom_banner.js\n@@||allow.me^\nsite.com##.box\n",
+        );
+        assert!(pats.iter().any(|p| p == "*://*.mytracker.example/*"));
+        assert!(pats.iter().any(|p| p == "*://cdn.site.com/ads/js*"));
+        assert!(pats.iter().any(|p| p == "*://api.site.com/v1*ad*"));
+        assert!(pats.iter().any(|p| p == "https://promo.example/popup.js*"));
+        assert!(pats.iter().any(|p| p == "*://*/ads/custom_banner.js*"));
+        assert!(!pats.iter().any(|p| p.contains("allow.me")));
         assert!(
             !popup_eng.should_block("https://meta.vn/product/123", "www.facebook.com", RES_POPUP, false),
             "non-popup $third-party rule must NOT drop target=_blank popup navigation"
