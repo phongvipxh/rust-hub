@@ -1,27 +1,27 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 63 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 65 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,640 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **63 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 63).
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,813 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 65).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 9 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7:** Round 51–56 · `33` lỗi -> `AUDIT_CLEAN`; **Đợt 8:** Round 57–59 · `14` lỗi -> `AUDIT_CLEAN`; **Đợt 9 — Thanh Địa Chỉ & Tìm Google Thu Gọn + Tối Ưu Web Chung + Siết WebView2 Theo Kiến Trúc Obscura:** Round 60–63 · `12` lỗi -> **`AUDIT_CLEAN`** tại Round 63), tổng cộng **379 lỗi / nút thắt đồng bộ, bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**23/23 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
+Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7:** Round 51–56 · `33` lỗi -> `AUDIT_CLEAN`; **Đợt 8:** Round 57–59 · `14` lỗi -> `AUDIT_CLEAN`; **Đợt 9:** Round 60–63 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 10 — Khắc Phục Chống Trình Chặn Quảng Cáo YouTube & Gia Cố SponsorBlock:** Round 64–65 · `2` lỗi -> **`AUDIT_CLEAN`** tại Round 65), tổng cộng **381 lỗi / nút thắt đồng bộ, bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**23/23 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,630,720 bytes` (`1.56 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `D231747A70A0C2BA044C5B1707810C877D53B6487264A51E911AD1B01B228097` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,637,376 bytes` (`1.56 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `CA4A2BCE3BA2CB4E7F897BA6AB23ED5ABCD002BC4019EC54909491A16BB7CDCC` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** (bao gồm `omnibox_resolves_urls_local_hosts_and_google_searches_safely`, `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.82 MB` Working Set / `12.59 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.36 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** (bao gồm `omnibox_resolves_urls_local_hosts_and_google_searches_safely`, `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock `601HYb7gFz0` live lookup & parse) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.96 MB` Working Set / `13.12 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
+| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.45 µs / check`** (`60,014` network + `18,719` cosmetic = `78,733` rules) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
-| **Kết quả Blind Audit Vòng 63 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Blind Audit Vòng 65 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
@@ -154,4 +154,21 @@ Qua 9 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140`
 | **Round 62** | **3** | Sửa `optGenImg`/`optGenFrame` dùng `!getAttribute('loading')` & `!img.complete` (vì thuộc tính DOM `.loading` mặc định trả `"eager"` truthy trên Chromium); gọi `register_document_start_script` (`PostScriptAction::Navigate`) trong `WebTabSlot::navigate_rc` khi chuyển qua lại Messenger ↔ Web thường (cập nhật cả `EditApp`); đóng thanh địa chỉ sạch khi đóng tab active không phải tab cuối trong `close_tab_at` + xóa nhánh trùng thừa trong `on_right_up` |
 | **Round 63** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ Round 60–62 + cấu hình siết tài nguyên WebView2 (`renderer-process-limit=3`, V8 `256 MB`, `TIMER_WEB_EFF = 4s`, `!t.has_active_audio`, pill `184`) |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` = **379 lỗi thực tế đã vá** qua 63 vòng Blind Audit độc lập).*
+---
+
+## 9. Đợt 10: Vô Hiệu Hóa Popup Chống AdBlock YouTube & Gia Cố SponsorBlock (Round 64 → Round 65 · 2 Lỗi Đã Vá)
+
+1. **Xử lý triệt để thông báo *"YouTube không cho phép trình chặn quảng cáo"* (`src/webview.rs`):**
+   - **Lớp mạng (`is_youtube_probe` + `SHCreateMemStream`):** Thay vì trả `204 No Content` rỗng trên các script/XHR/Fetch probe của YouTube (`/pagead/`, `/youtubei/v1/player/ad_break`, `doubleclick.net`, `googlesyndication.com`, `googleadservices.com`), trả `200 OK` với JS stub (`window.adsbygoogle=window.adsbygoogle||{loaded:true,push:function(){}};`) hoặc `{}` JSON hợp lệ tránh kích hoạt bẫy lỗi parse/network trên YouTube.
+   - **Lớp JSON (`scrubAds(obj, depth)`):** Ngoài `adPlacements`/`playerAds`/`adSlots`, bóc sạch `enforcementMessageViewModel`, `ytdEnforcementMessageViewModel`, `auxiliaryUi.message.enforcementMessageViewModel` và xóa `openPopupAction` chứa enforcement trong `ytInitialPlayerResponse`, `ytInitialData`, `JSON.parse`, `Response.prototype.json`.
+   - **Lớp CSS & DOM (`dismissYtEnforcement` + `popupObs`):** Ẩn `:has(ytd-enforcement-message-view-model)`, tự đóng dialog & phục hồi phát video mà vẫn giữ nguyên phần tử `tp-yt-paper-dialog` tái sử dụng của YouTube và không phá backdrop cho Share / Lưu danh sách phát.
+2. **Kiểm chứng & gia cố SponsorBlock (`src/sponsorblock.rs`, `src/webview.rs`):**
+   - Kiểm tra API thực tế `https://sponsor.ajay.app/api/skipSegments/5f6b` (`200 OK`) + xác nhận lookup & cache hoạt động thật trên `601HYb7gFz0` (`SB_TEST 601HYb7gFz0 segments=1`).
+   - Bổ sung hạng mục `music_offtopic`, mở rộng nhận diện URL sang `/live/` & `/embed/` (cùng `/watch?v=` và `/shorts/`), cô lập `getActiveYtVideo()` không bao giờ bám nhầm `<video>` hover-preview ngoài feed, gắn `loadedmetadata` capture listener duy nhất trong `initSponsorBlock()`, nâng độ cao `#__rh_sb_bar` (`min-height: 3px`), và chỉ chốt `skipped[key] = true` sau khi `v.readyState >= 1` + gán `v.currentTime = s.end` thành công.
+
+| Vòng | Tổng lỗi | Trọng tâm các lỗi đã phát hiện & vá triệt để |
+| :---: | :---: | --- |
+| **Round 64** | **2** | Xóa bản `loadedmetadata` listener thừa nằm ngoài scope `initSponsorBlock()` gây `ReferenceError: bindVideo is not defined`; sửa `dismissYtEnforcement()` không `.remove()` mất container `tp-yt-paper-dialog` tái sử dụng của YouTube, không kiểm tra `offsetParent` trên dialog `position: fixed`, không khóa vĩnh viễn `style.display='none'` trên `tp-yt-iron-overlay-backdrop`, và bật `subtree: true` cho `popupObs` |
+| **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` = **381 lỗi thực tế đã vá** qua 65 vòng Blind Audit độc lập).*

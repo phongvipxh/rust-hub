@@ -73,7 +73,7 @@ use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetSystemMetrics,
     LoadCursorW, PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, IDC_ARROW,
@@ -2818,6 +2818,20 @@ fn record_tab_block_hit(
     }
 }
 
+fn is_youtube_probe(doc_host: &str, uri: &str) -> bool {
+    if !adblock::host_matches_domain(doc_host, "youtube.com")
+        && !adblock::host_matches_domain(doc_host, "youtu.be")
+    {
+        return false;
+    }
+    let u = uri.to_ascii_lowercase();
+    u.contains("/pagead/")
+        || u.contains("/youtubei/v1/player/ad_break")
+        || u.contains("doubleclick.net")
+        || u.contains("googlesyndication.com")
+        || u.contains("googleadservices.com")
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn attach_network_adblocker(
     wv: &ICoreWebView2,
@@ -2880,6 +2894,39 @@ unsafe fn attach_network_adblocker(
                     hub_hwnd,
                     &uri,
                 );
+                if is_youtube_probe(&doc_host, &uri) {
+                    if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+                        let js_stub = b"window.adsbygoogle=window.adsbygoogle||{loaded:true,push:function(){}};";
+                        let stream = unsafe { SHCreateMemStream(Some(js_stub.as_slice())) };
+                        let reason = to_wide("OK");
+                        let hdrs = to_wide("Access-Control-Allow-Origin: *\r\nContent-Type: application/javascript; charset=utf-8");
+                        if let Ok(resp) = env_for_req.CreateWebResourceResponse(
+                            stream.as_ref(),
+                            200,
+                            PCWSTR(reason.as_ptr()),
+                            PCWSTR(hdrs.as_ptr()),
+                        ) {
+                            let _ = args.SetResponse(&resp);
+                            return Ok(());
+                        }
+                    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                        || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+                    {
+                        let json_stub = b"{}";
+                        let stream = unsafe { SHCreateMemStream(Some(json_stub.as_slice())) };
+                        let reason = to_wide("OK");
+                        let hdrs = to_wide("Access-Control-Allow-Origin: *\r\nContent-Type: application/json; charset=utf-8");
+                        if let Ok(resp) = env_for_req.CreateWebResourceResponse(
+                            stream.as_ref(),
+                            200,
+                            PCWSTR(reason.as_ptr()),
+                            PCWSTR(hdrs.as_ptr()),
+                        ) {
+                            let _ = args.SetResponse(&resp);
+                            return Ok(());
+                        }
+                    }
+                }
                 let reason = to_wide("No Content");
                 let hdrs = to_wide("Access-Control-Allow-Origin: *\r\nContent-Type: text/plain");
                 if let Ok(resp) = env_for_req.CreateWebResourceResponse(
@@ -4464,15 +4511,32 @@ fn build_document_start_script(
       }};
     }}
 
-    // 2. YouTube Ad JSON Scrubbing (intercepts ytInitialPlayerResponse + object & array-wrapped /youtubei/v1/get_watch payloads)
-    function scrubAds(obj) {{
+    // 2. YouTube Ad JSON Scrubbing & Anti-AdBlock Enforcement Neutralizer
+    //    (intercepts ytInitialPlayerResponse, ytInitialData, JSON.parse & fetch Response.json)
+    if (isTop) {{
+      try {{
+        if (!window.adsbygoogle) window.adsbygoogle = {{ loaded: true, push: function(){{}} }};
+      }} catch(e) {{}}
+    }}
+    function scrubAds(obj, depth) {{
       if (!obj || typeof obj !== 'object') return obj;
+      var d = depth || 0;
+      if (d > 7) return obj;
       if (!window.__RH_OPT || !window.__RH_OPT.adblock) return obj;
       try {{
         if (Array.isArray(obj)) {{
-          if (obj.length <= 24) {{
-            for (var i = 0; i < obj.length; i++) {{
-              if (obj[i] && typeof obj[i] === 'object') scrubAds(obj[i]);
+          if (obj.length <= 40) {{
+            for (var i = obj.length - 1; i >= 0; i--) {{
+              var el = obj[i];
+              if (!el || typeof el !== 'object') continue;
+              if (el.openPopupAction && el.openPopupAction.popup
+                  && ('enforcementMessageViewModel' in el.openPopupAction.popup
+                      || 'ytdEnforcementMessageViewModel' in el.openPopupAction.popup)) {{
+                obj.splice(i, 1);
+                reportAdHit('youtube:enforcement-action-removed');
+                continue;
+              }}
+              scrubAds(el, d + 1);
             }}
           }}
           return obj;
@@ -4482,41 +4546,63 @@ fn build_document_start_script(
         if (Array.isArray(obj.playerAds) && obj.playerAds.length) {{ scrubbed += obj.playerAds.length; obj.playerAds = []; }}
         if (Array.isArray(obj.adSlots) && obj.adSlots.length) {{ scrubbed += obj.adSlots.length; obj.adSlots = []; }}
         if (scrubbed > 0) reportAdHit('youtube:player-ad-slot (' + scrubbed + ')');
+        if ('enforcementMessageViewModel' in obj) {{
+          delete obj.enforcementMessageViewModel;
+          reportAdHit('youtube:enforcement-model-scrubbed');
+        }}
+        if ('ytdEnforcementMessageViewModel' in obj) {{
+          delete obj.ytdEnforcementMessageViewModel;
+          reportAdHit('youtube:enforcement-model-scrubbed');
+        }}
+        if (obj.auxiliaryUi && typeof obj.auxiliaryUi === 'object' && obj.auxiliaryUi.message
+            && typeof obj.auxiliaryUi.message === 'object' && 'enforcementMessageViewModel' in obj.auxiliaryUi.message) {{
+          delete obj.auxiliaryUi.message.enforcementMessageViewModel;
+          if (Object.keys(obj.auxiliaryUi.message).length === 0) delete obj.auxiliaryUi.message;
+          reportAdHit('youtube:enforcement-aux-scrubbed');
+        }}
         if (obj.playerResponse && typeof obj.playerResponse === 'object') {{
-          scrubAds(obj.playerResponse);
+          scrubAds(obj.playerResponse, d + 1);
+        }}
+        if (Array.isArray(obj.onResponseReceivedActions)) {{
+          scrubAds(obj.onResponseReceivedActions, d + 1);
+        }}
+        if (Array.isArray(obj.onResponseReceivedEndpoints)) {{
+          scrubAds(obj.onResponseReceivedEndpoints, d + 1);
         }}
       }} catch(e) {{}}
       return obj;
     }}
     function maybeScrubPayload(res) {{
       if (!res || typeof res !== 'object') return;
-      if (Array.isArray(res)) {{
-        if (res.length > 0 && res.length <= 24) {{
-          for (var i = 0; i < res.length; i++) {{
-            var el = res[i];
-            if (el && typeof el === 'object' && ('playerResponse' in el || 'adPlacements' in el || 'playerAds' in el || 'adSlots' in el)) {{
-              scrubAds(el);
-            }}
-          }}
-        }}
-      }} else if ('adPlacements' in res || 'playerAds' in res || 'adSlots' in res || 'playerResponse' in res) {{
-        scrubAds(res);
-      }}
+      scrubAds(res, 0);
     }}
     try {{
       var _rhInitPR = window.ytInitialPlayerResponse;
-      if (_rhInitPR) scrubAds(_rhInitPR);
+      if (_rhInitPR) scrubAds(_rhInitPR, 0);
       Object.defineProperty(window, 'ytInitialPlayerResponse', {{
         configurable: true,
         get: function() {{ return _rhInitPR; }},
-        set: function(v) {{ _rhInitPR = scrubAds(v); }}
+        set: function(v) {{ _rhInitPR = scrubAds(v, 0); }}
+      }});
+    }} catch(e) {{}}
+    try {{
+      var _rhInitData = window.ytInitialData;
+      if (_rhInitData) scrubAds(_rhInitData, 0);
+      Object.defineProperty(window, 'ytInitialData', {{
+        configurable: true,
+        get: function() {{ return _rhInitData; }},
+        set: function(v) {{ _rhInitData = scrubAds(v, 0); }}
       }});
     }} catch(e) {{}}
     var origParse = JSON.parse;
     JSON.parse = function(text) {{
       var res = origParse.apply(this, arguments);
-      if (typeof text === 'string' && text.length >= 400
-          && (text.indexOf('adPlacements') !== -1 || text.indexOf('playerAds') !== -1 || text.indexOf('adSlots') !== -1)) {{
+      if (typeof text === 'string' && text.length >= 200
+          && (text.indexOf('adPlacements') !== -1
+              || text.indexOf('playerAds') !== -1
+              || text.indexOf('adSlots') !== -1
+              || text.indexOf('enforcementMessageViewModel') !== -1
+              || text.indexOf('ytdEnforcementMessageViewModel') !== -1)) {{
         maybeScrubPayload(res);
       }}
       return res;
@@ -4543,6 +4629,7 @@ fn build_document_start_script(
     if (isYT && opt.adblock) {{
       // Keep .ytp-ad-module visible so .ytp-skip-ad-button remains clickable if an SSAI ad ever slips through!
       rules.push('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-banner-promo-renderer, ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-action-companion-ad-renderer, ytd-companion-slot-renderer, ytd-merch-shelf-renderer, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-text-overlay, .ytp-ad-image-overlay {{ display: none !important; }}');
+      rules.push('ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model), ytd-popup-container tp-yt-paper-dialog:has(ytd-enforcement-message-view-model), #player-error-message-container:has(ytd-enforcement-message-view-model) {{ display: none !important; visibility: hidden !important; pointer-events: none !important; }}');
     }}
     if (isYTM && opt.adblock) {{
       rules.push('ytmusic-mealbar-promo-renderer, ytmusic-upsell-dialog-renderer, .ytmusic-nav-bar-upsell {{ display: none !important; }}');
@@ -4644,25 +4731,68 @@ fn build_document_start_script(
         }} catch(e) {{}}
       }}
       function getActiveYtVideo() {{
-        var isShorts = location.pathname.indexOf('/shorts/') === 0;
-        if (isShorts) {{
+        if (location.pathname.indexOf('/shorts/') === 0) {{
           var sv = document.querySelector('#shorts-player video.html5-main-video')
             || document.querySelector('ytd-reel-video-renderer[is-active] video');
           if (sv) return sv;
-          var allV = document.querySelectorAll('video');
-          for (var k = 0; k < allV.length; k++) {{
-            if (allV[k].offsetParent !== null && allV[k].readyState > 0) return allV[k];
-          }}
         }}
         var mv = document.querySelector('#movie_player video.html5-main-video');
-        if (mv && mv.offsetParent !== null) return mv;
-        return document.querySelector('video.html5-main-video') || document.querySelector('video');
+        if (mv) return mv;
+        var allMain = document.querySelectorAll('video.html5-main-video');
+        for (var k = 0; k < allMain.length; k++) {{
+          if (!allMain[k].closest || !allMain[k].closest('#inline-preview-player, ytd-video-preview')) return allMain[k];
+        }}
+        return null;
+      }}
+      function dismissYtEnforcement() {{
+        if (!window.__RH_OPT || !window.__RH_OPT.adblock) return;
+        var nodes = document.querySelectorAll('ytd-enforcement-message-view-model');
+        if (!nodes || !nodes.length) return;
+        for (var i = 0; i < nodes.length; i++) {{
+          var el = nodes[i];
+          var dlg = el.closest ? el.closest('tp-yt-paper-dialog, yt-dialog-view-model, #dialog') : null;
+          var scope = dlg || el;
+          var btn = scope.querySelector('#dismiss-button button, button[aria-label="Close"], button[aria-label="Đóng"], yt-icon-button#close-button, #dismiss-button');
+          if (btn && btn.click) {{
+            try {{ btn.click(); }} catch(e) {{}}
+          }}
+          if (dlg) {{
+            try {{ if (typeof dlg.close === 'function') dlg.close(); }} catch(e) {{}}
+            try {{ dlg.removeAttribute('opened'); dlg.setAttribute('aria-hidden', 'true'); }} catch(e) {{}}
+          }}
+          try {{ el.remove(); }} catch(e) {{}}
+        }}
+        var openDlgs = document.querySelectorAll('tp-yt-paper-dialog');
+        var hasOtherOpen = false;
+        for (var d = 0; d < openDlgs.length; d++) {{
+          var od = openDlgs[d];
+          if (od.hasAttribute('opened') && (!window.getComputedStyle || getComputedStyle(od).display !== 'none')) {{
+            hasOtherOpen = true;
+            break;
+          }}
+        }}
+        if (!hasOtherOpen) {{
+          var bds = document.querySelectorAll('tp-yt-iron-overlay-backdrop.opened, tp-yt-iron-overlay-backdrop[opened]');
+          for (var b = 0; b < bds.length; b++) {{
+            try {{ bds[b].classList.remove('opened'); bds[b].removeAttribute('opened'); }} catch(e) {{}}
+          }}
+          try {{
+            if (document.body) document.body.style.overflow = '';
+            if (document.documentElement) document.documentElement.style.overflow = '';
+          }} catch(e) {{}}
+        }}
+        var v = getActiveYtVideo();
+        if (v && v.paused && !v.ended && !document.hidden) {{
+          try {{ var p = v.play(); if (p && p.catch) p.catch(function(){{}}); }} catch(e) {{}}
+        }}
+        reportAdHit('youtube:enforcement-dismissed');
       }}
       var ytTimer = 0;
       var adPoll = 0;
       var savedMuteBeforeAd = null;
       var mutedAdVideo = null;
       var observedPlayer = null;
+      var observedPopup = null;
       function stopAdPoll() {{
         if (adPoll) {{ clearInterval(adPoll); adPoll = 0; }}
       }}
@@ -4714,7 +4844,17 @@ fn build_document_start_script(
           if (window.__rhSbCheckDom) window.__rhSbCheckDom();
         }}, 80);
       }});
+      var popupObs = new MutationObserver(function() {{
+        dismissYtEnforcement();
+      }});
       function attachPlayerObserver() {{
+        dismissYtEnforcement();
+        var pc = document.querySelector('ytd-popup-container');
+        if (pc && pc !== observedPopup) {{
+          popupObs.disconnect();
+          observedPopup = pc;
+          popupObs.observe(pc, {{ childList: true, subtree: true }});
+        }}
         var isShorts = location.pathname.indexOf('/shorts/') === 0;
         var target = isShorts
           ? (document.getElementById('shorts-player') || document.getElementById('movie_player'))
@@ -4730,8 +4870,9 @@ fn build_document_start_script(
       var bootPolls = 0;
       var bootInt = setInterval(function() {{
         attachPlayerObserver();
+        if (window.__rhSbCheckDom) window.__rhSbCheckDom();
         bootPolls++;
-        if (observedPlayer || bootPolls >= 16) {{
+        if ((observedPlayer && observedPopup && bootPolls >= 8) || bootPolls >= 20) {{
           clearInterval(bootInt);
         }}
       }}, 250);
@@ -4752,12 +4893,13 @@ fn build_document_start_script(
       // SponsorBlock for YouTube (top-level document only: k-anonymity Rust IPC proxy + timeline markers + Undo toast)
       if (isTop) (function initSponsorBlock() {{
         var CAT_META = {{
-          sponsor:     {{ label: 'Tài trợ',         color: '#00d400' }},
-          selfpromo:   {{ label: 'Tự quảng bá',     color: '#ffff00' }},
-          interaction: {{ label: 'Nhắc tương tác',  color: '#cc00ff' }},
-          intro:       {{ label: 'Mở đầu',          color: '#00ffff' }},
-          outro:       {{ label: 'Kết thúc',        color: '#0202ed' }},
-          preview:     {{ label: 'Tóm tắt/Preview', color: '#008fd6' }}
+          sponsor:        {{ label: 'Tài trợ',         color: '#00d400' }},
+          selfpromo:      {{ label: 'Tự quảng bá',     color: '#ffff00' }},
+          interaction:    {{ label: 'Nhắc tương tác',  color: '#cc00ff' }},
+          intro:          {{ label: 'Mở đầu',          color: '#00ffff' }},
+          outro:          {{ label: 'Kết thúc',        color: '#0202ed' }},
+          preview:        {{ label: 'Tóm tắt/Preview', color: '#008fd6' }},
+          music_offtopic: {{ label: 'Đoạn ngoài nhạc', color: '#ff9900' }}
         }};
         var curVid = '';
         var lastHref = '';
@@ -4772,7 +4914,7 @@ fn build_document_start_script(
             var u = new URL(location.href);
             var v = u.searchParams.get('v');
             if (v && /^[A-Za-z0-9_-]{{8,16}}$/.test(v)) return v;
-            var m = u.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{{8,16}})/);
+            var m = u.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{{8,16}})/);
             if (m) return m[1];
           }} catch(e) {{}}
           return '';
@@ -4802,7 +4944,7 @@ fn build_document_start_script(
           try {{ if (getComputedStyle(plist).position === 'static') plist.style.position = 'relative'; }} catch(e) {{}}
           var wrap = document.createElement('div');
           wrap.id = '__rh_sb_bar';
-          wrap.style.cssText = 'position:absolute;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:35;';
+          wrap.style.cssText = 'position:absolute;left:0;right:0;top:0;bottom:0;height:100%;min-height:3px;pointer-events:none;z-index:35;';
           var dur = v.duration;
           for (var i = 0; i < segments.length; i++) {{
             var s = segments[i];
@@ -4866,6 +5008,26 @@ fn build_document_start_script(
           toastTimer = setTimeout(clearToast, 4500);
         }}
 
+        function trySkipSegment(v) {{
+          if (!v || v.paused || v.readyState < 1 || !isFinite(v.currentTime) || !segments.length) return;
+          var player = document.querySelector('.html5-video-player.ad-showing');
+          if (player) return;
+          var t = v.currentTime;
+          for (var i = 0; i < segments.length; i++) {{
+            var s = segments[i];
+            var key = s.uuid || (s.start + '-' + s.end);
+            if (!skipped[key] && t >= s.start && t < s.end - 0.35) {{
+              try {{
+                window.__rhLastSeekTs = Date.now();
+                v.currentTime = s.end;
+                skipped[key] = true;
+                showSkipToast(s, v);
+              }} catch(e) {{}}
+              break;
+            }}
+          }}
+        }}
+
         function onTimeUpdate(ev) {{
           if (!window.__RH_OPT || !window.__RH_OPT.sponsorblock) return;
           // Detect URL/video changes BEFORE `!segments.length` early-return (fixes 0-segment -> segmented video & Shorts swipes!)
@@ -4877,25 +5039,10 @@ fn build_document_start_script(
               return;
             }}
           }}
-          if (!segments.length) return;
-          var v = ev.target;
-          if (!v || v.paused || !isFinite(v.currentTime)) return;
-          var player = document.querySelector('.html5-video-player.ad-showing');
-          if (player) return;
-          var t = v.currentTime;
-          for (var i = 0; i < segments.length; i++) {{
-            var s = segments[i];
-            var key = s.uuid || (s.start + '-' + s.end);
-            if (!skipped[key] && t >= s.start && t < s.end - 0.35) {{
-              skipped[key] = true;
-              try {{
-                window.__rhLastSeekTs = Date.now();
-                v.currentTime = s.end;
-                showSkipToast(s, v);
-              }} catch(e) {{}}
-              break;
-            }}
+          if (segments.length && !document.getElementById('__rh_sb_bar') && location.pathname.indexOf('/shorts/') !== 0) {{
+            renderBarMarkers();
           }}
+          trySkipSegment(ev.target);
         }}
 
         function bindVideo() {{
@@ -4911,8 +5058,12 @@ fn build_document_start_script(
             v.addEventListener('loadedmetadata', renderBarMarkers);
             v.addEventListener('durationchange', renderBarMarkers);
             renderBarMarkers();
-          }} else if (v && segments.length && !document.getElementById('__rh_sb_bar') && location.pathname.indexOf('/shorts/') !== 0) {{
-            renderBarMarkers();
+            trySkipSegment(v);
+          }} else if (v) {{
+            if (segments.length && !document.getElementById('__rh_sb_bar') && location.pathname.indexOf('/shorts/') !== 0) {{
+              renderBarMarkers();
+            }}
+            trySkipSegment(v);
           }}
         }}
 
@@ -4979,6 +5130,13 @@ fn build_document_start_script(
           }});
         }}
 
+        document.addEventListener('loadedmetadata', function(ev) {{
+          if (ev && ev.target && ev.target.tagName === 'VIDEO' && ev.target.closest && ev.target.closest('#movie_player, #shorts-player')) {{
+            if (window.__rhSbCheckDom) window.__rhSbCheckDom();
+            bindVideo();
+            renderBarMarkers();
+          }}
+        }}, true);
         window.addEventListener('yt-navigate-start', function() {{
           curVid = '';
           lastHref = location.href;

@@ -1,6 +1,6 @@
 # RustHub v6.0
 
-Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.56 MB` stripped binary with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `~12.6 MB` Private / `~19.8 MB` Working Set RAM, `0 MB` host GPU VRAM).
+Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.56 MB` stripped binary with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `~13.1 MB` Private / `~20.0 MB` Working Set RAM, `0 MB` host GPU VRAM).
 
 RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube client, **YT Music (`ytm-rs`)**, **Spotifast**, or any attached desktop window) and **shared-process WebView2 web apps** (**YouTube (WebView2)**, **YT Music (WebView2)**, **Spotify (WebView2)**, **Messenger Desktop Mode**, `Facebook`, `Instagram`, `TikTok`, `Threads`, or custom URLs) inside one frameless, flush-top tabbed shell with categorized **Discover**, a full **Auto-Sleep Control Center**, and a **5-category Software Direct2D Settings UI**.
 

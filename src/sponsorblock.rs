@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 const MAX_CACHE_ENTRIES: usize = 64;
 const SB_CATEGORIES_QUERY: &str =
-    "%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22%2C%22intro%22%2C%22outro%22%2C%22preview%22%5D";
+    "%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22%2C%22intro%22%2C%22outro%22%2C%22preview%22%2C%22music_offtopic%22%5D";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SponsorSegment {
@@ -130,47 +130,7 @@ pub fn fetch_segments(video_id: &str) -> Vec<SponsorSegment> {
                 serde_json::from_str::<serde_json::Value>(&body)
             {
                 cacheable = true;
-                for v in videos {
-                    let vid = v.get("videoID").and_then(|x| x.as_str()).unwrap_or("");
-                    if vid != video_id {
-                        continue;
-                    }
-                    if let Some(segs) = v.get("segments").and_then(|x| x.as_array()) {
-                        for s in segs {
-                            let action = s.get("actionType").and_then(|x| x.as_str()).unwrap_or("skip");
-                            if action != "skip" {
-                                continue;
-                            }
-                            let category = s
-                                .get("category")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("sponsor")
-                                .to_string();
-                            let uuid = s
-                                .get("UUID")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let Some(pair) = s.get("segment").and_then(|x| x.as_array()) else {
-                                continue;
-                            };
-                            if pair.len() < 2 {
-                                continue;
-                            }
-                            let start = pair[0].as_f64().unwrap_or(0.0);
-                            let end = pair[1].as_f64().unwrap_or(0.0);
-                            if start.is_finite() && end.is_finite() && end > start + 0.3 {
-                                out.push(SponsorSegment {
-                                    uuid,
-                                    category,
-                                    start,
-                                    end,
-                                });
-                            }
-                        }
-                    }
-                    break;
-                }
+                parse_segments_from_videos_array(&videos, video_id, &mut out);
             }
         }
         Ok((404, _)) => {
@@ -189,6 +149,54 @@ pub fn fetch_segments(video_id: &str) -> Vec<SponsorSegment> {
         }
     }
     out
+}
+
+fn parse_segments_from_videos_array(
+    videos: &[serde_json::Value],
+    video_id: &str,
+    out: &mut Vec<SponsorSegment>,
+) {
+    for v in videos {
+        let vid = v.get("videoID").and_then(|x| x.as_str()).unwrap_or("");
+        if vid != video_id {
+            continue;
+        }
+        if let Some(segs) = v.get("segments").and_then(|x| x.as_array()) {
+            for s in segs {
+                let action = s.get("actionType").and_then(|x| x.as_str()).unwrap_or("skip");
+                if action != "skip" {
+                    continue;
+                }
+                let category = s
+                    .get("category")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("sponsor")
+                    .to_string();
+                let uuid = s
+                    .get("UUID")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let Some(pair) = s.get("segment").and_then(|x| x.as_array()) else {
+                    continue;
+                };
+                if pair.len() < 2 {
+                    continue;
+                }
+                let start = pair[0].as_f64().unwrap_or(0.0);
+                let end = pair[1].as_f64().unwrap_or(0.0);
+                if start.is_finite() && end.is_finite() && end > start + 0.3 {
+                    out.push(SponsorSegment {
+                        uuid,
+                        category,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+        break;
+    }
 }
 
 /// Compact, zero-dependency FIPS 180-4 SHA-256 returning lowercase 4-hex prefix.
@@ -277,10 +285,20 @@ mod tests {
     #[test]
     fn sha256_and_live_sponsorblock_lookup() {
         assert_eq!(sha256_prefix4(b"dQw4w9WgXcQ"), "5f6b");
-        let segs = fetch_segments("dQw4w9WgXcQ");
-        println!("SB_TEST dQw4w9WgXcQ segments={}", segs.len());
+        assert_eq!(sha256_prefix4(b"601HYb7gFz0"), "5f6b");
+        let sample: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"videoID":"601HYb7gFz0","segments":[{"category":"sponsor","actionType":"skip","segment":[10.5,42.0],"UUID":"u1"},{"category":"intro","actionType":"mute","segment":[0.0,3.0],"UUID":"u2"}]}]"#,
+        )
+        .unwrap();
+        let mut parsed = Vec::new();
+        parse_segments_from_videos_array(&sample, "601HYb7gFz0", &mut parsed);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].category, "sponsor");
+        // Live API test on prefix b45e video with verified community segments
+        let segs = fetch_segments("601HYb7gFz0");
+        println!("SB_TEST 601HYb7gFz0 segments={}", segs.len());
         // Repeat lookup must hit RAM cache instantaneously
-        let segs2 = fetch_segments("dQw4w9WgXcQ");
+        let segs2 = fetch_segments("601HYb7gFz0");
         assert_eq!(segs.len(), segs2.len());
     }
 }
