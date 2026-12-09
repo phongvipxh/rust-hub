@@ -42,13 +42,13 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 ---
 
-## Module Structure (`build.rs` + `src/` — 18 Files, 36,396 LOC)
+## Module Structure (`build.rs` + `src/` — 18 Files, 36,377 LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
 | `build.rs` | 635 | Pure-Rust multi-res logo renderer (`16..256px`), fixed-Huffman LZ77 PNG encoder, `RT_MANIFEST` + x86-64 COFF `.rsrc` linker, auto-copy `WebView2Loader.dll` |
 | `src/main.rs` | 97 | Single-instance mutex (`--multi` + `--udf=<dir>` override), `WM_COPYDATA` handoff, Per-Monitor DPI v2, `OleInitialize` |
-| `src/app.rs` | 7,472 | Main Win32 event loop with non-spinning COM STA deferred queue, unified `HWND_TOP` monitor fullscreen for WebView2 + native apps & `F11` hotkey, 8s-debounced non-blocking **Game-Mode** (`leave_game_mode_if_active` deferred across `WM_ACTIVATE`), collapsible right omnibox (`EDIT` subclass), flush-top tab bar, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB`, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal |
+| `src/app.rs` | 7,453 | Main Win32 event loop with non-spinning COM STA deferred queue, unified `HWND_TOP` monitor fullscreen for WebView2 + native apps & `F11` hotkey, 8s-debounced Alt-Tab-friendly **Game-Mode** (silent `EcoQoS` + trim without sleeping/hiding active tabs), collapsible right omnibox (`EDIT` subclass), flush-top tab bar, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB`, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal |
 | `src/webview.rs` | 6,039 | Shared WebView2 environment (64 MB media / 128 MB disk / 256 MB V8 / 3 renderers + `--process-per-site`), OS Win32 Raw Input middle-click/`Ctrl+Click` new-tab routing, YouTube anti-adblock bypass + hardened SponsorBlock (`music_offtopic`), `navigator.connection` network-adaptive Auto-HD & general-web lazy-load/preload optimizer, `TrySuspend` guard, dynamic `FastTargeted` filter diffing |
 | `src/dialogs.rs` | 4,947 | **5-category Software Direct2D Settings UI** (left navigation rail, full Auto-Sleep Center with per-app exceptions/presets, AdBlock whitelist & custom filter chaining, full Messenger suite, touchpad wheel accumulator, full keyboard focus stops), **AdBlock Shield Control Panel**, **Custom AdBlock Filter Manager**, and PerMonitorV2 dark Win32 form modals |
 | `src/messenger.rs` | 2,554 | Built-in lightweight Messenger Desktop Mode engine (`facebook.com/messages/`, Pinned Chats, Photo Zoom/Pan, dblclick Reply, isolated Web Audio chimes, Live Privacy Suite, non-muted unread counter, RFC 3986 & `l.messenger.com` outbound-shim isolation) |

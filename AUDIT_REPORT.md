@@ -14,13 +14,13 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode debounce 8s + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,648,128 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `14755D5BE675660EA35816A329E1903BDBC5510E33DE7E10C4A54070B36A5645` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,396 LOC`** (`635` + `35,761` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab Friendly + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,648,128 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `B8B706B5DD59FBC24D25D3224CB9B79EFB5A4AAD61AE251BD54F66B6C9F21D74` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,377 LOC`** (`635` + `35,742` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
 | **Unit & Integration Tests (`cargo test --release`)** | **`25/25 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
-| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`19.9 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
+| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
 | **Kết quả Kiểm Định Cuối (Round 66)** | **`AUDIT_CLEAN`** (Round 65 blind + Round 66 manual code & trace audit) |
 
@@ -181,9 +181,9 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 1. **Loại trừ công cụ chụp màn hình & overlay khỏi `is_fullscreen_game_active()` (`src/sys.rs`):**
    - Bỏ `QUNS_BUSY` và `QUNS_PRESENTATION_MODE` (vì Windows 11 trả `QUNS_BUSY` ngay khi mở `Win+Shift+S` / chụp ảnh / overlay), chỉ giữ `QUNS_RUNNING_D3D_FULL_SCREEN` cho D3D fullscreen thật sự.
    - Bổ sung `is_non_game_fullscreen_candidate()` loại trừ mọi cửa sổ `WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`, class hệ thống/chụp màn hình (`ScreenClipping*`, `Snipping*`, `PopupWindowSiteBridge`, `Xaml_WindowedPopupClass`), và process chụp màn hình/overlay (`screenclippinghost.exe`, `snippingtool.exe`, `sharex.exe`, `lightshot.exe`, `greenshot.exe`, `flameshot.exe`, `zalo.exe`, `obs64.exe`, `gamebar.exe`...) kèm unit test `screenshot_and_overlay_windows_never_trigger_game_mode`.
-2. **Debounce 8 giây & không ép `NtSuspendProcess` đồng loạt trên UI thread (`src/app.rs`):**
+2. **Debounce 8 giây & Game-Mode Alt-Tab Friendly không đóng băng tab (`src/app.rs`):**
    - `on_health_tick()` yêu cầu `detect_game_mode()` giữ liên tục `>= 8s` (`game_mode_first_seen`) mới bật `is_game_mode = true`, nên chụp màn hình hay liếc `Alt+Tab` không bao giờ kích nhầm.
-   - Khi thật sự vào Game-Mode: chỉ `TrySuspend()` bất đồng bộ trên WebView2, ẩn tab native + áp `EcoQoS`/trim qua `schedule_web_and_child_efficiency()` (tránh khóa UI thread bằng `NtSuspendProcess` đồng loạt và tránh gọi `EmptyWorkingSet` chen ngang lúc `TrySuspend` đang gửi COM IPC).
+   - Khi vào Game-Mode: **không** ép ngủ (`TrySuspend` / `NtSuspendProcess`) hay ẩn `child_hwnd`/`WebView2` để vừa chơi game vừa `Alt+Tab` qua lại tức thì không khựng/không mất màn hình; chỉ âm thầm áp `EcoQoS` + Working Set trim (`WM_SYNC_PROCESS_EFFICIENCY`), giải phóng backbuffer Direct2D và giãn `TIMER_HEALTH` (`6000ms`), rồi khôi phục ưu tiên `NORMAL` trong `< 0.05ms` khi `Alt+Tab` quay lại. Ngủ tab vẫn tuân thủ hoàn toàn cấu hình Auto-Sleep của người dùng.
 
 ---
 

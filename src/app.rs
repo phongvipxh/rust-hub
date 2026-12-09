@@ -2804,21 +2804,21 @@ impl HubApp {
         crate::sys::is_fullscreen_game_active(self.hwnd, &own_pids)
     }
 
-    fn leave_game_mode_if_active(&mut self, defer_sync: bool) {
+    fn leave_game_mode_if_active(&mut self, _defer_sync: bool) {
         self.game_mode_first_seen = None;
         if !self.is_game_mode {
             return;
         }
         self.is_game_mode = false;
         restore_pid_normal_fast(self.web_engine.browser_pid());
-        self.update_health_timer();
-        if !self.tabs.is_empty() {
-            if defer_sync {
-                defer_reentrant_msg(self.hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
-            } else {
-                self.sync_all_tabs_visibility_and_bounds();
+        if let Some(i) = self.active_tab {
+            if let Some(t) = self.tabs.get(i) {
+                if !t.is_web() && t.child_pid != 0 {
+                    restore_pid_normal_fast(t.child_pid);
+                }
             }
         }
+        self.update_health_timer();
         self.schedule_web_and_child_efficiency();
         self.invalidate();
     }
@@ -2859,7 +2859,7 @@ impl HubApp {
             self.leave_game_mode_if_active(false);
         }
         self.update_health_timer();
-        let eff_vis = vis && !self.is_game_mode;
+        let eff_vis = vis;
 
         // Offload WASAPI audio enumeration & Toolhelp32 snapshot to ONE persistent parked worker thread
         // (zero per-tick OS thread creation / DLL_THREAD_ATTACH churn and zero UI-thread audio endpoint stalls!)
@@ -2905,20 +2905,6 @@ impl HubApp {
                 shared_wv2_audio,
                 sleep_cfg,
             );
-            if entered_game
-                && allow_auto_sleep
-                && t.is_web()
-                && !t.is_sleeping
-                && t.state == TabState::Embedded
-                && !t.app.is_sleep_exempt()
-            {
-                let protect_media = t.app.should_protect_media(sleep_cfg.never_with_media);
-                if !(protect_media && t.is_audible_for_sleep(shared_wv2_audio))
-                    && t.sleep_now_internal(true, false, protect_media)
-                {
-                    changed = true;
-                }
-            }
             if t.uses_shared_child_wv2 && t.is_sleeping != was_sleeping {
                 shared_child_sleep_changed = true;
             }
@@ -2929,15 +2915,10 @@ impl HubApp {
                 newly_audio_idx = Some(i);
             }
         }
+        // Game-Mode sheds CPU/RAM silently via EcoQoS + Working Set trim + 6s health cadence
+        // WITHOUT suspending or hiding tabs so Alt+Tabbing back & forth while gaming stays instant!
         if entered_game {
-            let cc = self.content_client_rect();
-            let cs_now = self.content_screen_rect();
-            for t in &mut self.tabs {
-                if !t.is_web() && t.is_active {
-                    t.sync_visibility_and_bounds(cc, cs_now, false);
-                }
-            }
-            self.schedule_web_and_child_efficiency();
+            self.schedule_web_and_child_efficiency_now();
         } else if shared_child_sleep_changed {
             self.schedule_web_and_child_efficiency();
         }
@@ -5155,7 +5136,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         }
                         let cc = app.content_client_rect();
                         let cs = app.content_screen_rect();
-                        let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                        let vis = app.is_hub_visible_and_unminimized();
                         let share = app.config.share_child_webview2_data;
                         let a = &mut *app;
                         a.tabs[ti].launch_or_attach(hub_hwnd, cc, cs, vis, share, &a.web_engine);
@@ -5195,7 +5176,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     });
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
-                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                let vis = app.is_hub_visible_and_unminimized();
                 // Select target tab active BEFORE attaching so attach_native_window skips background throttle/trim/hide flicker!
                 let idx = if let Some(existing_i) = app.tabs.iter().position(|t| t.app.id == entry.id) {
                     app.tabs[existing_i].detach(true);
@@ -6563,7 +6544,7 @@ unsafe fn hub_wnd_proc_inner(
                 let msg_box = Box::from_raw(lparam.0 as *mut LaunchResultMsg);
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
-                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                let vis = app.is_hub_visible_and_unminimized();
                 let hub_fg = app.is_hub_or_child_foreground();
                 let modal_open = app.modal_open;
                 let dialog_open = app.dialog_open;
@@ -7013,7 +6994,7 @@ unsafe fn hub_wnd_proc_inner(
                 if snap.gen < app.audio_scan_gen {
                     return LRESULT(0);
                 }
-                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                let vis = app.is_hub_visible_and_unminimized();
                 let a = &mut *app;
                 a.cached_audio_snap = snap.sessions;
                 a.cached_proc_map = snap.proc_map;
@@ -7230,7 +7211,7 @@ unsafe fn hub_wnd_proc_inner(
                         }
                     }
                     MONITOR_ACT_SLEEP_BG => {
-                        let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                        let vis = app.is_hub_visible_and_unminimized();
                         let global_protect_media = app.config.sleep_never_with_media;
                         let allow_hidden_active = app.config.sleep_when_hub_hidden;
                         let shared_wv2_audio = app.shared_wv2_audio_active;
