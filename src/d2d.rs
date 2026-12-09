@@ -50,6 +50,15 @@ pub struct D2dTheme;
 impl D2dTheme {
     pub const BORDER_BGR: u32 = 0x0033_2C2C;
     pub const TAB_BAR_H: i32 = 38;
+    pub const ADDR_BAR_H: i32 = 40;
+
+    pub const fn chrome_top_h(addr_open: bool) -> i32 {
+        if addr_open {
+            Self::TAB_BAR_H + Self::ADDR_BAR_H
+        } else {
+            Self::TAB_BAR_H
+        }
+    }
 
     pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
@@ -131,6 +140,14 @@ pub struct HubLayoutRects {
     pub home_rect: RECT,
     pub nav_back_rect: RECT,
     pub nav_reload_rect: RECT,
+    pub addr_toggle_rect: RECT,
+    pub addr_fwd_rect: RECT,
+    pub addr_bar_rect: RECT,
+    pub addr_input_rect: RECT,
+    pub addr_clear_rect: RECT,
+    pub addr_go_rect: RECT,
+    pub addr_newtab_rect: RECT,
+    pub addr_collapse_rect: RECT,
     pub new_tab_rect: RECT,
     pub tab_rects: Vec<RECT>,
     pub tab_close_rects: Vec<RECT>,
@@ -174,6 +191,14 @@ pub struct HubRenderState<'a> {
     pub hover_home: bool,
     pub hover_nav_back: bool,
     pub hover_nav_reload: bool,
+    pub hover_addr_toggle: bool,
+    pub hover_addr_fwd: bool,
+    pub hover_addr_clear: bool,
+    pub hover_addr_go: bool,
+    pub hover_addr_newtab: bool,
+    pub hover_addr_collapse: bool,
+    pub address_bar_open: bool,
+    pub address_bar_text: &'a str,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -739,13 +764,33 @@ impl Renderer {
             rx -= 2;
         }
 
-        // Left browser-style chrome controls: [Home] [Back] [Reload] | [Tabs...] [+]
+        // Left browser-style chrome controls: [Home] [Back] [Reload] [Address/Search Pill] | [Tabs...] [+]
         lo.home_rect = mk_rect(8, 5, 32, 28);
         let nav_w = 28;
         lo.nav_back_rect = mk_rect(lo.home_rect.right + 4, uy, nav_w, 26);
         lo.nav_reload_rect = mk_rect(lo.nav_back_rect.right + 2, uy, nav_w, 26);
-        let mut x = lo.nav_reload_rect.right + 10;
         let new_btn_w = 28;
+        let pill_x = lo.nav_reload_rect.right + 6;
+        let max_tab_right_pre = (rx - new_btn_w - 8).max(pill_x);
+        let left_budget = (max_tab_right_pre - pill_x).max(0);
+        let tabs_reserve = if state.tabs.is_empty() {
+            0
+        } else {
+            ((state.tabs.len() as i32).min(4)) * 96
+        };
+        let pill_w = if left_budget >= 40 {
+            (left_budget - tabs_reserve).clamp(36, 184).min(left_budget - 8)
+        } else {
+            0
+        };
+        if pill_w >= 28 {
+            lo.addr_toggle_rect = mk_rect(pill_x, uy, pill_w, 26);
+        }
+        let mut x = if lo.addr_toggle_rect.right > lo.addr_toggle_rect.left {
+            lo.addr_toggle_rect.right + 8
+        } else {
+            lo.nav_reload_rect.right + 10
+        };
         let max_tab_right = (rx - new_btn_w - 8).max(x);
         let avail = (max_tab_right - x).max(0);
         let n = state.tabs.len();
@@ -796,11 +841,26 @@ impl Renderer {
         }
         lo.new_tab_rect = mk_rect((x + 2).min(rx - new_btn_w - 4).max(lo.nav_reload_rect.right + 6), 6, new_btn_w, 26);
 
+        // Collapsible Browser Address + Google Search bar directly beneath the tab strip (0 px when collapsed)
+        if state.address_bar_open {
+            let (fwd, bar, clear, go, newtab, collapse, edit_r) =
+                Self::compute_addr_bar_rects(w);
+            lo.addr_fwd_rect = fwd;
+            lo.addr_bar_rect = bar;
+            lo.addr_clear_rect = clear;
+            lo.addr_go_rect = go;
+            lo.addr_newtab_rect = newtab;
+            lo.addr_collapse_rect = collapse;
+            lo.addr_input_rect = edit_r;
+        }
+
+        let chrome_h = D2dTheme::chrome_top_h(state.address_bar_open);
+
         // If active tab has no overlay (embedded app is showing), canvas layout doesn't need cards
         if state.active_tab_idx.is_some() {
             if state.overlay_show_retry {
                 let cx = w / 2;
-                let cy = bar_h + (state.height - bar_h) / 2;
+                let cy = chrome_h + (state.height - chrome_h) / 2;
                 lo.retry_btn_rect = mk_rect(cx - 56, cy + 28, 112, 32);
             }
             return lo;
@@ -809,7 +869,7 @@ impl Renderer {
         // Home / Discover Dashboard Layout
         let pad_x = ((w - 1040) / 2).max(36);
         let content_w = (w - pad_x * 2).max(400);
-        let mut y = bar_h + 28 - state.scroll_y;
+        let mut y = chrome_h + 28 - state.scroll_y;
 
         // Segmented switcher (top-left under title) & action buttons (top-right)
         let header_y = y;
@@ -938,6 +998,44 @@ impl Renderer {
         lo
     }
 
+    /// Single source of truth for the expanded Address + Google Search bar DIP rectangles.
+    pub fn compute_addr_bar_rects(w: i32) -> (RECT, RECT, RECT, RECT, RECT, RECT, RECT) {
+        let ay = D2dTheme::TAB_BAR_H;
+        let ah = D2dTheme::ADDR_BAR_H;
+        let pad = 10;
+        let fwd = mk_rect(pad, ay + (ah - 28) / 2, 28, 28);
+        let mut bx = (w - pad).max(fwd.right + 180);
+        let collapse = mk_rect(bx - 28, ay + (ah - 28) / 2, 28, 28);
+        bx = collapse.left - 6;
+        let newtab_btn_w = if w >= 920 { 80 } else { 64 };
+        let newtab = mk_rect(bx - newtab_btn_w, ay + (ah - 28) / 2, newtab_btn_w, 28);
+        bx = newtab.left - 6;
+        let go_btn_w = if w >= 920 { 88 } else { 72 };
+        let go = mk_rect(bx - go_btn_w, ay + (ah - 28) / 2, go_btn_w, 28);
+        let cap_l = fwd.right + 8;
+        let cap_r = (go.left - 8).max(cap_l + 80);
+        let bar = mk_rect(cap_l, ay + 5, cap_r - cap_l, ah - 10);
+        let has_clear = bar.right - bar.left >= 140;
+        let clear = if has_clear {
+            mk_rect(bar.right - 26, ay + 8, 20, ah - 16)
+        } else {
+            RECT::default()
+        };
+        let edit_l = bar.left + 30;
+        let edit_r = if has_clear {
+            (clear.left - 4).max(edit_l + 24)
+        } else {
+            (bar.right - 8).max(edit_l + 24)
+        };
+        let edit_r = RECT {
+            left: edit_l,
+            top: ay + 9,
+            right: edit_r,
+            bottom: bar.bottom - 5,
+        };
+        (fwd, bar, clear, go, newtab, collapse, edit_r)
+    }
+
     pub fn render_hub(
         &mut self,
         state: &HubRenderState,
@@ -963,8 +1061,9 @@ impl Renderer {
         let scale = dpi / 96.0;
         let wi = phys_w.max(1);
         let hi = phys_h.max(1);
-        // When an embedded child covers the canvas (no Home and no overlay), shrink backbuffer to TabBar strip only (saves ~8 MB!)
-        let phys_bar_h = ((D2dTheme::TAB_BAR_H as f32) * scale).ceil() as i32;
+        // When an embedded child covers the canvas (no Home and no overlay), shrink backbuffer to top chrome strip only (saves ~8 MB!)
+        let chrome_top_dip = D2dTheme::chrome_top_h(state.address_bar_open);
+        let phys_bar_h = ((chrome_top_dip as f32) * scale).ceil() as i32;
         let paint_h = if state.active_tab_idx.is_some() && state.overlay_title.is_none() {
             phys_bar_h.min(hi)
         } else {
@@ -1056,8 +1155,13 @@ impl Renderer {
 
         // Subtle overflow indicators when more tabs exist left/right (mouse-wheel over tab bar scrolls smoothly)
         if lo.tab_start_idx > 0 {
+            let left_ind_x = if lo.addr_toggle_rect.right > lo.addr_toggle_rect.left {
+                lo.addr_toggle_rect.right as f32 + 3.5
+            } else {
+                lo.nav_reload_rect.right as f32 + 6.5
+            };
             self.fill_rrect(
-                frect(lo.nav_reload_rect.right as f32 + 6.5, 11.0, lo.nav_reload_rect.right as f32 + 9.0, (D2dTheme::TAB_BAR_H - 9) as f32),
+                frect(left_ind_x, 11.0, left_ind_x + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
                 1.2,
                 D2dTheme::PRIMARY_BG,
             );
@@ -1362,18 +1466,227 @@ impl Renderer {
             self.draw_right_btn_glyph(idx, r, col, bg_col, state.is_maximized, active_is_web);
         }
 
+        // Compact collapsible Address/Google Search toggle pill inside top tab chrome
+        let atr = lo.addr_toggle_rect;
+        if atr.right > atr.left {
+            let open = state.address_bar_open;
+            let hov = state.hover_addr_toggle;
+            let fill = if open {
+                D2dTheme::rgba(112, 168, 245, if hov { 0.24 } else { 0.17 })
+            } else if hov {
+                D2dTheme::BG_SURFACE_HOVER
+            } else {
+                D2dTheme::rgb(28, 29, 36)
+            };
+            let border = if open {
+                D2dTheme::rgba(112, 168, 245, 0.60)
+            } else if hov {
+                D2dTheme::BORDER_HOVER
+            } else {
+                D2dTheme::rgb(54, 55, 66)
+            };
+            self.fill_rrect(r2f(atr), 6.0, fill);
+            self.draw_rrect(r2f(atr), 6.0, border, 1.0, false);
+
+            let icon_col = if open {
+                D2dTheme::DOT_WEB
+            } else if hov {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let gx = atr.left as f32 + 12.0;
+            let gy = (atr.top + atr.bottom) as f32 * 0.5 - 0.5;
+            self.draw_rrect(frect(gx - 4.0, gy - 4.0, gx + 4.0, gy + 4.0), 4.0, icon_col, 1.35, false);
+            self.draw_line(gx + 3.0, gy + 3.0, gx + 5.6, gy + 5.6, icon_col, 1.45);
+
+            let pw = atr.right - atr.left;
+            if pw >= 68 {
+                let mut label = state.address_bar_text.trim().to_string();
+                if label.is_empty() {
+                    label = "Tìm Google · URL".into();
+                } else {
+                    if let Some(rest) = label.strip_prefix("https://") {
+                        label = rest.to_string();
+                    } else if let Some(rest) = label.strip_prefix("http://") {
+                        label = rest.to_string();
+                    }
+                    if let Some(stripped) = label.strip_prefix("www.") {
+                        label = stripped.to_string();
+                    }
+                    if let Some((host_only, _)) = label.split_once('/') {
+                        if !host_only.is_empty() {
+                            label = host_only.to_string();
+                        }
+                    }
+                }
+                self.draw_text(
+                    &label,
+                    &self.fmt_small,
+                    frect(
+                        atr.left as f32 + 22.0,
+                        atr.top as f32,
+                        atr.right as f32 - 16.0,
+                        atr.bottom as f32,
+                    ),
+                    if open || hov {
+                        D2dTheme::TEXT_PRIMARY
+                    } else {
+                        D2dTheme::TEXT_SECONDARY
+                    },
+                );
+            }
+            let cx = atr.right as f32 - 9.5;
+            let cy = (atr.top + atr.bottom) as f32 * 0.5;
+            if open {
+                self.draw_line(cx - 3.0, cy + 1.5, cx, cy - 1.8, icon_col, 1.3);
+                self.draw_line(cx, cy - 1.8, cx + 3.0, cy + 1.5, icon_col, 1.3);
+            } else {
+                self.draw_line(cx - 3.0, cy - 1.5, cx, cy + 1.8, icon_col, 1.3);
+                self.draw_line(cx, cy + 1.8, cx + 3.0, cy - 1.5, icon_col, 1.3);
+            }
+        }
+
+        // Expanded Collapsible Browser Address + Google Search Bar (y = TAB_BAR_H .. TAB_BAR_H + ADDR_BAR_H)
+        if state.address_bar_open {
+            let ay = bar_h;
+            let ab = ay + D2dTheme::ADDR_BAR_H as f32;
+            self.fill_rect(frect(0.0, ay, w, ab), D2dTheme::BG_CHROME);
+            self.draw_line(0.0, ay, w, ay, D2dTheme::BORDER_HAIRLINE, 1.0);
+            self.draw_line(0.0, ab - 0.5, w, ab - 0.5, D2dTheme::BORDER_HAIRLINE, 1.0);
+
+            // Forward [→] button
+            let fr = lo.addr_fwd_rect;
+            if fr.right > fr.left {
+                if active_is_web && state.hover_addr_fwd {
+                    self.fill_rrect(r2f(fr), 6.0, D2dTheme::BG_SURFACE_HOVER);
+                }
+                let fcol = if !active_is_web {
+                    D2dTheme::rgb(64, 64, 72)
+                } else if state.hover_addr_fwd {
+                    D2dTheme::TEXT_PRIMARY
+                } else {
+                    D2dTheme::TEXT_SECONDARY
+                };
+                let cx = (fr.left + fr.right) as f32 * 0.5;
+                let cy = (fr.top + fr.bottom) as f32 * 0.5;
+                self.draw_line(cx - 5.0, cy, cx + 5.0, cy, fcol, 1.6);
+                self.draw_line(cx + 1.0, cy - 4.0, cx + 5.0, cy, fcol, 1.6);
+                self.draw_line(cx + 1.0, cy + 4.0, cx + 5.0, cy, fcol, 1.6);
+            }
+
+            // Rounded Omnibox capsule (exact #141418 dark well matching WM_CTLCOLOREDIT)
+            let cr = lo.addr_bar_rect;
+            if cr.right > cr.left {
+                self.fill_rrect(r2f(cr), 8.0, D2dTheme::rgb(20, 20, 24));
+                self.draw_rrect(r2f(cr), 8.0, D2dTheme::rgba(112, 168, 245, 0.55), 1.0, false);
+
+                // Magnifying glass badge inside left of omnibox
+                let gx = cr.left as f32 + 13.0;
+                let gy = (cr.top + cr.bottom) as f32 * 0.5 - 0.5;
+                self.draw_rrect(frect(gx - 4.4, gy - 4.4, gx + 4.4, gy + 4.4), 4.4, D2dTheme::DOT_WEB, 1.45, false);
+                self.draw_line(gx + 3.2, gy + 3.2, gx + 6.0, gy + 6.0, D2dTheme::DOT_WEB, 1.55);
+
+                // Clear (×) button inside right of capsule
+                let xr = lo.addr_clear_rect;
+                if xr.right > xr.left {
+                    if state.hover_addr_clear {
+                        self.fill_rrect(r2f(xr), 5.0, D2dTheme::BG_SURFACE_HOVER);
+                    }
+                    let xcol = if state.hover_addr_clear {
+                        D2dTheme::TEXT_PRIMARY
+                    } else {
+                        D2dTheme::TEXT_MUTED
+                    };
+                    let cx = (xr.left + xr.right) as f32 * 0.5;
+                    let cy = (xr.top + xr.bottom) as f32 * 0.5;
+                    self.draw_line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, xcol, 1.35);
+                    self.draw_line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, xcol, 1.35);
+                }
+            }
+
+            // [Tìm / Đi] primary CTA button
+            let gr = lo.addr_go_rect;
+            if gr.right > gr.left {
+                self.fill_rrect(
+                    r2f(gr),
+                    7.0,
+                    if state.hover_addr_go {
+                        D2dTheme::PRIMARY_BG_HOVER
+                    } else {
+                        D2dTheme::PRIMARY_BG
+                    },
+                );
+                self.draw_text("Tìm / Đi", &self.fmt_small_center, r2f(gr), D2dTheme::PRIMARY_FG);
+            }
+
+            // [+ Tab mới] secondary button
+            let nr = lo.addr_newtab_rect;
+            if nr.right > nr.left {
+                self.fill_rrect(
+                    r2f(nr),
+                    7.0,
+                    if state.hover_addr_newtab {
+                        D2dTheme::BG_SURFACE_HOVER
+                    } else {
+                        D2dTheme::BG_SURFACE
+                    },
+                );
+                self.draw_rrect(
+                    r2f(nr),
+                    7.0,
+                    if state.hover_addr_newtab {
+                        D2dTheme::BORDER_HOVER
+                    } else {
+                        D2dTheme::BORDER_HAIRLINE
+                    },
+                    1.0,
+                    false,
+                );
+                self.draw_text(
+                    "+ Tab",
+                    &self.fmt_small_center,
+                    r2f(nr),
+                    if state.hover_addr_newtab {
+                        D2dTheme::TEXT_PRIMARY
+                    } else {
+                        D2dTheme::TEXT_SECONDARY
+                    },
+                );
+            }
+
+            // [▲] collapse button
+            let kr = lo.addr_collapse_rect;
+            if kr.right > kr.left {
+                if state.hover_addr_collapse {
+                    self.fill_rrect(r2f(kr), 6.0, D2dTheme::BG_SURFACE_HOVER);
+                }
+                let kcol = if state.hover_addr_collapse {
+                    D2dTheme::TEXT_PRIMARY
+                } else {
+                    D2dTheme::TEXT_SECONDARY
+                };
+                let cx = (kr.left + kr.right) as f32 * 0.5;
+                let cy = (kr.top + kr.bottom) as f32 * 0.5;
+                self.draw_line(cx - 4.0, cy + 2.0, cx, cy - 2.5, kcol, 1.5);
+                self.draw_line(cx, cy - 2.5, cx + 4.0, cy + 2.0, kcol, 1.5);
+            }
+        }
+
+        let chrome_h = chrome_top_dip as f32;
+
         // 2. Workspace area (either Home/Discover OR Active Tab Overlay)
         if state.active_tab_idx.is_none() {
             unsafe {
                 self.rt
-                    .PushAxisAlignedClip(&frect(0.0, bar_h, w, h), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    .PushAxisAlignedClip(&frect(0.0, chrome_h, w, h), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             self.render_dashboard(state, lo);
             unsafe {
                 self.rt.PopAxisAlignedClip();
             }
         } else if let Some(title) = state.overlay_title {
-            let cy = bar_h + (h - bar_h) * 0.5;
+            let cy = chrome_h + (h - chrome_h) * 0.5;
             self.draw_text(
                 title,
                 &self.fmt_overlay_title,
@@ -1427,7 +1740,7 @@ impl Renderer {
         let w = state.width;
         let pad_x = ((w - 1040) / 2).max(36);
         let content_w = (w - pad_x * 2).max(400);
-        let header_y = (D2dTheme::TAB_BAR_H + 28 - state.scroll_y) as f32;
+        let header_y = (D2dTheme::chrome_top_h(state.address_bar_open) + 28 - state.scroll_y) as f32;
 
         // Title + Subtitle (clamped strictly before right-aligned action buttons -> 0px overlap at 860px!)
         self.draw_text(

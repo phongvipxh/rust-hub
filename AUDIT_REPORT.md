@@ -1,27 +1,27 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 59 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 63 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,747 dòng code** (`35,049` trong `src/` + `698` trong `build.rs`) · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **59 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 59).
+- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,640 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Phương pháp kiểm định:** **63 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 63).
 
 ---
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-Qua 8 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7:** Round 51–56 · `33` lỗi -> `AUDIT_CLEAN`; **Đợt 8 — Triệt Tiêu Treo/Đơ Khi Alt+Tab & Chuyển Tab (COM STA Livelock, `WM_ACTIVATE` Focus & Efficiency Throttling):** Round 57–59 · `14` lỗi -> **`AUDIT_CLEAN`** tại Round 59), tổng cộng **367 lỗi / nút thắt đồng bộ, bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**22/22 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
+Qua 9 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140` lỗi; **Đợt 2:** Round 11–22 · `91` lỗi -> `AUDIT_CLEAN`; **Đợt 3:** Round 23–33 · `47` lỗi -> `AUDIT_CLEAN`; **Đợt 4:** Round 34–43 · `20` lỗi -> `AUDIT_CLEAN`; **Đợt 5:** Round 45–47 · `12` lỗi -> `AUDIT_CLEAN`; **Đợt 6:** Round 48–50 · `10` lỗi -> `AUDIT_CLEAN`; **Đợt 7:** Round 51–56 · `33` lỗi -> `AUDIT_CLEAN`; **Đợt 8:** Round 57–59 · `14` lỗi -> `AUDIT_CLEAN`; **Đợt 9 — Thanh Địa Chỉ & Tìm Google Thu Gọn + Tối Ưu Web Chung + Siết WebView2 Theo Kiến Trúc Obscura:** Round 60–63 · `12` lỗi -> **`AUDIT_CLEAN`** tại Round 63), tổng cộng **379 lỗi / nút thắt đồng bộ, bảo mật & hiệu năng thực tế** đã được phát hiện, vá triệt để và kiểm chứng bằng `node --check`, `cargo test --release` (**23/23 pass**), `cargo build --release` (**0 warnings · 0 errors**), `--multi` smoke test và Windows Defender deep scan (**0 threats**).
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,597,952 bytes` (`1.52 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `F7C059DD4D5E6A9742C3CE9CF15DDB61D8EABBDFF941EBB36B57CDD45130C49A` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,630,720 bytes` (`1.56 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `D231747A70A0C2BA044C5B1707810C877D53B6487264A51E911AD1B01B228097` |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`22/22 passed`** (bao gồm `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.38 MB` Working Set / `12.07 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** (bao gồm `omnibox_resolves_urls_local_hosts_and_google_searches_safely`, `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock) |
+| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.82 MB` Working Set / `12.59 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
 | **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.36 µs / check`** (`59,447` network + `18,710` cosmetic = `78,157` rules) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
-| **Kết quả Blind Audit Vòng 59 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Blind Audit Vòng 63 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
 
 ---
 
@@ -136,4 +136,22 @@ Qua 8 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140`
 | **Round 58** | **5** | Bỏ cờ `SMTO_BLOCK` trong `is_window_responsive_fast` tránh tự khóa chéo owner/child, bỏ probe 1.6s khi ổn định trong `poll_health`, gộp probe 1 lần giữa `sync_visibility_and_bounds` & `sync_native_bounds` và dùng `IsHungAppWindow` cho `SetForegroundWindow`; thêm `crop_region_needs_apply` tự hồi phục `SetWindowRgn` sau stall 50 ms; thêm `WM_DEFERRED_LAYOUT_SYNC` tránh rơi `WM_SIZE`/`WM_DPICHANGED`/`WM_WINDOWPOSCHANGED`/`WM_EXITSIZEMOVE` lúc COM re-entrant; đồng bộ hiện cửa sổ cho tab native ngủ & hậu kiểm foreground/visibility sau COM resume trong `WM_DEFERRED_FOCUS_ACTIVE`; thả `RefMut<HubApp>` trước `ReleaseCapture()` trong `WM_LBUTTONUP` + kiểm tra `GetCapture() != hwnd` trong `WM_CAPTURECHANGED` |
 | **Round 59** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ 4 file (`sys.rs`, `dock.rs`, `webview.rs`, `app.rs`) và mọi tương tác `Alt+Tab` / chuyển tab / COM STA / modal / Raw Input |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` = **367 lỗi thực tế đã vá** qua 59 vòng Blind Audit độc lập).*
+---
+
+## 8. Đợt 9: Thanh Địa Chỉ + Tìm Google Thu Gọn, Tối Ưu Web Chung & Siết Tài Nguyên WebView2 (Round 60 → Round 63 · 12 Lỗi Đã Vá)
+
+1. **Thanh Địa Chỉ + Tìm kiếm Google thu gọn ngay dưới thanh tab (`src/d2d.rs`, `src/app.rs`, `src/webview.rs`, `src/dock.rs`):**
+   - Mặc định thu gọn (`0 px` chiều cao lãng phí) thành pill `[🔍 Tìm Google · URL]` gọn ngay cạnh `[Home] [←] [↻]` (`Ctrl+L` hoặc bấm vào pill), tự hiển thị host trang WebView2 hiện tại và tự đồng bộ URL sống qua `NavigationStarting` / `SourceChanged` / `NavigationCompleted` (`WebTabSlot::live_url_rc`, `WM_WEBVIEW_TAB_STATE` `kind = 4`).
+   - Khi mở rộng, thả thanh `40 DIP` ngay dưới `TAB_BAR_H` đẩy vùng nội dung xuống đồng bộ (nút Tiến `→`, ô nhập `WS_CHILD` Win32 `EDIT` nền tối `#141418` qua `ADDR_EDIT_COLOR` thread-local hỗ trợ Unikey/IME đầy đủ không giật trắng, nút xóa `×`, nút `Tìm / Đi` (`Enter`), nút `+ Tab` (`Alt+Enter`/`Ctrl+Enter`), nút thu gọn `▲` / `Esc`), tự nhận diện URL/localhost/IPv4 vs từ khóa Google Search tiếng Việt UTF-8 và vô hiệu hóa mọi scheme nguy hiểm (`javascript:`, `data:`, `file:`) về Google Search an toàn.
+2. **Tối ưu sâu cho mọi website chung (`isGeneralWeb`) & đối chiếu Obscura (`src/webview.rs`, `src/app.rs`):**
+   - Học tập kiến trúc nhẹ của **Obscura (`h4ckf0r0day/obscura`)**: giữ nguyên Shared WebView2 để bảo toàn giải mã video cứng, Widevine DRM và WebRTC cho người dùng thực, đồng thời siết `--renderer-process-limit=3`, `--disk-cache-size=134217728`, `--media-cache-size=67108864`, `--js-flags=--max-old-space-size=256`, tắt ML model download nền (`OptimizationGuideModelDownloading`, `OptimizationTargetPrediction`, `msEdgeVisualSearch`), và rút nhịp `TIMER_WEB_EFF` ép EcoQoS + `MEMORY_USAGE_TARGET_LEVEL_LOW` xuống **4 giây** cho tab nền tĩnh (chừa nguyên tab đang phát âm thanh).
+   - Trên `isGeneralWeb` (`!isYT && !isMusicWeb && !isSocial && !isMessengerLive`): chặn `sendBeacon` analytics bên thứ ba, gỡ `<script type="speculationrules">` / `<link rel="prerender|prefetch">`, giải mã `img.decoding="async"` + lazy-load ảnh/iframe sâu ngoài màn hình (`!getAttribute('loading')`), `IntersectionObserver` + `WeakSet` tạm dừng video tắt tiếng ngoài khung nhìn & hạ `preload="metadata"`, đóng băng 0% GPU animation nền (`__rh_gen_hidden`), và tự hủy sau 3s video tắt tiếng khi tab ẩn (giữ 100% âm thanh và PiP).
+
+| Vòng | Tổng lỗi | Trọng tâm các lỗi thực tế đã phát hiện & vá triệt để |
+| :---: | :---: | --- |
+| **Round 60** | **4** | Sửa panic cắt chuỗi UTF-8 `trimmed[..2]` với chữ cái Việt/emoji 3–4 byte trong `resolve_omnibox_input`; hỗ trợ `WM_SYSKEYDOWN`/`WM_SYSCHAR` cho `Alt+Enter` mở tab mới không phát tiếng bíp (giữ nguyên `Alt+F4`); gỡ đăng ký `HK_ADDR_BAR` trong `suspend_all_hotkeys`; tự khởi tạo lại tab WebView2 đang `Error`/`Idle` khi điều hướng qua thanh địa chỉ |
+| **Round 61** | **5** | Chống gửi trùng khi giữ phím `Enter`/`Esc` hoặc mở hai lần bằng `is_first_press` + `!self.address_bar_open`; dời vạch tràn tab trái `left_ind_x` ra sau `addr_toggle_rect`; xử lý trực tiếp phần tử gốc trong `pruneSpeculation`/`optimizeGeneralNode` khi `genObs` chèn node trực tiếp; dùng `isMessengerLive` từ URL sống cho `isGeneralWeb`; lưu `ADDR_EDIT_COLOR` thread-local tránh `WM_CTLCOLOREDIT` nháy nền trắng dưới mutable borrow `RefCell<HubApp>` |
+| **Round 62** | **3** | Sửa `optGenImg`/`optGenFrame` dùng `!getAttribute('loading')` & `!img.complete` (vì thuộc tính DOM `.loading` mặc định trả `"eager"` truthy trên Chromium); gọi `register_document_start_script` (`PostScriptAction::Navigate`) trong `WebTabSlot::navigate_rc` khi chuyển qua lại Messenger ↔ Web thường (cập nhật cả `EditApp`); đóng thanh địa chỉ sạch khi đóng tab active không phải tab cuối trong `close_tab_at` + xóa nhánh trùng thừa trong `on_right_up` |
+| **Round 63** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ Round 60–62 + cấu hình siết tài nguyên WebView2 (`renderer-process-limit=3`, V8 `256 MB`, `TIMER_WEB_EFF = 4s`, `!t.has_active_audio`, pill `184`) |
+
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` = **379 lỗi thực tế đã vá** qua 63 vòng Blind Audit độc lập).*

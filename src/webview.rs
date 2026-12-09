@@ -333,7 +333,7 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=6 --disk-cache-size=268435456 --media-cache-size=134217728 --enable-gpu-rasterization --process-per-site --js-flags=--max-old-space-size=512";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,OptimizationTargetPrediction,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msEdgeVisualSearch,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=3 --disk-cache-size=134217728 --media-cache-size=67108864 --enable-gpu-rasterization --process-per-site --js-flags=--max-old-space-size=256";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
@@ -696,6 +696,7 @@ pub struct WebTabSlot {
     filter_mode: Rc<RefCell<AdblockFilterState>>,
     pub app_origin_host: Rc<RefCell<String>>,
     pub current_host: Rc<RefCell<String>>,
+    pub live_url: Rc<RefCell<String>>,
     pub is_messenger_tab: Rc<RefCell<bool>>,
     /// Authoritative non-muted Messenger unread count (`-1` = unset, `>= 0` = live count from Messenger).
     pub messenger_unread_override: Arc<AtomicI32>,
@@ -1147,21 +1148,50 @@ impl WebTabSlot {
         }
     }
 
-    pub fn navigate_rc(slot: &Rc<RefCell<WebTabSlot>>, url: &str) {
-        let wv = {
+    pub fn navigate_rc(slot: &Rc<RefCell<WebTabSlot>>, url: &str, opt: &WebOptConfig) {
+        let new_msgr = messenger::is_messenger_url(url);
+        let (wv, doc_ids, doc_gen, msgr_changed, is_ephemeral, skip_bg_defer) = {
             let mut b = slot.borrow_mut();
             b.url = url.to_string();
+            *b.live_url.borrow_mut() = url.to_string();
             *b.app_origin_host.borrow_mut() = extract_http_host(url);
-            *b.is_messenger_tab.borrow_mut() = messenger::is_messenger_url(url);
+            let old_msgr = *b.is_messenger_tab.borrow();
+            *b.is_messenger_tab.borrow_mut() = new_msgr;
             b.messenger_unread_override.store(-1, Ordering::Relaxed);
-            b.webview.clone()
+            (
+                b.webview.clone(),
+                b.doc_script_ids.clone(),
+                b.doc_script_gen.clone(),
+                old_msgr != new_msgr,
+                b.is_ephemeral,
+                b.was_ever_visible.load(Ordering::Relaxed),
+            )
         };
         if let Some(wv) = wv {
-            let w = to_wide(url);
-            unsafe {
-                let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+            if msgr_changed {
+                unsafe {
+                    register_document_start_script(
+                        &wv,
+                        opt,
+                        new_msgr,
+                        is_ephemeral,
+                        skip_bg_defer,
+                        doc_ids,
+                        doc_gen,
+                        PostScriptAction::Navigate(slot.clone()),
+                    );
+                }
+            } else {
+                let w = to_wide(url);
+                unsafe {
+                    let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+                }
             }
         }
+    }
+
+    pub fn live_url_rc(slot: &Rc<RefCell<WebTabSlot>>) -> String {
+        slot.borrow().live_url.borrow().clone()
     }
 
     pub fn exit_dom_fullscreen_rc(slot: &Rc<RefCell<WebTabSlot>>) {
@@ -2112,6 +2142,7 @@ impl SharedWebEngine {
             filter_mode: Rc::new(RefCell::new(AdblockFilterState::default())),
             app_origin_host: Rc::new(RefCell::new(init_host.clone())),
             current_host: Rc::new(RefCell::new(init_host)),
+            live_url: Rc::new(RefCell::new(url.to_string())),
             is_messenger_tab: Rc::new(RefCell::new(messenger::is_messenger_url(url))),
             messenger_unread_override: Arc::new(AtomicI32::new(-1)),
             blocked_count: Arc::new(AtomicU32::new(0)),
@@ -2334,6 +2365,7 @@ impl SharedWebEngine {
                         b.filter_mode.clone(),
                         b.app_origin_host.clone(),
                         b.current_host.clone(),
+                        b.live_url.clone(),
                         b.is_messenger_tab.clone(),
                         b.messenger_unread_override.clone(),
                         b.blocked_count.clone(),
@@ -2372,15 +2404,16 @@ impl SharedWebEngine {
                     let filter_mode = snap.5;
                     let origin_host_cell = snap.6;
                     let cached_host = snap.7;
-                    let is_messenger_cell = snap.8;
-                    let msgr_unread = snap.9;
-                    let blocked_count = snap.10;
-                    let recent_blocked = snap.11;
-                    let last_block_notify_ms = snap.12;
-                    let picker_armed = snap.13;
-                    let was_ever_visible = snap.14;
-                    let is_ephemeral = snap.15;
-                    let visible_atomic = snap.16;
+                    let live_url_cell = snap.8;
+                    let is_messenger_cell = snap.9;
+                    let msgr_unread = snap.10;
+                    let blocked_count = snap.11;
+                    let recent_blocked = snap.12;
+                    let last_block_notify_ms = snap.13;
+                    let picker_armed = snap.14;
+                    let was_ever_visible = snap.15;
+                    let is_ephemeral = snap.16;
+                    let visible_atomic = snap.17;
                     let mut attached_wv: Option<ICoreWebView2> = None;
                     let mut attach_err: Option<String> = None;
                     unsafe {
@@ -2422,7 +2455,8 @@ impl SharedWebEngine {
 
                             let init_host = extract_http_host(&init_url);
                             *cached_host.borrow_mut() = init_host.clone();
-                            let top_nav_url = Rc::new(RefCell::new(init_url.clone()));
+                            *live_url_cell.borrow_mut() = init_url.clone();
+                            let top_nav_url = live_url_cell;
 
                             // 1. Layer-1 Native Rust Network AdBlock (dual-mode: FastTargeted on YT/Meta = 0 IPC on video chunks; FullAbp on other sites!)
                             let cur_opt = opts_cb.borrow().clone();
@@ -2901,7 +2935,15 @@ unsafe fn attach_cosmetic_and_source_tracker(
                         if h.is_empty() {
                             return Ok(());
                         }
-                        *nav_start_url.borrow_mut() = u;
+                        let url_changed = {
+                            let mut prev_u = nav_start_url.borrow_mut();
+                            if *prev_u != u {
+                                *prev_u = u;
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         // Reset per-page counter on top-level document navigation so badge reflects current page cleanly!
                         let had = nav_start_cnt.swap(0, Ordering::Relaxed);
                         if let Ok(mut q) = nav_start_rec.lock() {
@@ -2928,12 +2970,20 @@ unsafe fn attach_cosmetic_and_source_tracker(
                                 LPARAM(0),
                             );
                         }
-                        if had > 0 {
+                        if had > 0 || host_changed {
                             let _ = PostMessageW(
                                 hub_hwnd,
                                 WM_WEBVIEW_TAB_STATE,
                                 WPARAM(slot_id as usize),
                                 LPARAM(3),
+                            );
+                        }
+                        if url_changed {
+                            let _ = PostMessageW(
+                                hub_hwnd,
+                                WM_WEBVIEW_TAB_STATE,
+                                WPARAM(slot_id as usize),
+                                LPARAM(4),
                             );
                         }
                     }
@@ -2966,13 +3016,38 @@ unsafe fn attach_cosmetic_and_source_tracker(
     // Track SPA URL/host changes without polling or per-request COM IPC
     let opts_src = opts.clone();
     let host_src = cached_host.clone();
+    let url_src = top_nav_url.clone();
     let mode_src = filter_mode.clone();
     let src_handler: ICoreWebView2SourceChangedEventHandler =
         SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
                 return Ok(());
             };
-            let new_host = current_webview_host(&wv);
+            let live_src = current_webview_url(&wv);
+            let new_host = if !live_src.is_empty() {
+                extract_http_host(&live_src)
+            } else {
+                String::new()
+            };
+            if !live_src.is_empty() && !new_host.is_empty() {
+                let url_changed = {
+                    let mut u = url_src.borrow_mut();
+                    if *u != live_src {
+                        *u = live_src;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if url_changed {
+                    let _ = PostMessageW(
+                        hub_hwnd,
+                        WM_WEBVIEW_TAB_STATE,
+                        WPARAM(slot_id as usize),
+                        LPARAM(4),
+                    );
+                }
+            }
             if !new_host.is_empty() {
                 let changed = {
                     let mut h = host_src.borrow_mut();
@@ -3035,13 +3110,38 @@ unsafe fn attach_cosmetic_and_source_tracker(
 
     // Apply per-host ABPVN + uBO + EasyList + custom cosmetic stylesheet AND re-sync filter mode (heals canceled/download navigations!)
     let mode_nav = filter_mode;
+    let url_nav = top_nav_url;
     let nav_handler: ICoreWebView2NavigationCompletedEventHandler =
         NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
             let Some(wv) = sender else {
                 return Ok(());
             };
             let cur_opt = opts.borrow().clone();
-            let host = current_webview_host(&wv);
+            let live_src = current_webview_url(&wv);
+            let host = if !live_src.is_empty() {
+                extract_http_host(&live_src)
+            } else {
+                String::new()
+            };
+            if !live_src.is_empty() && !host.is_empty() {
+                let url_changed = {
+                    let mut prev_u = url_nav.borrow_mut();
+                    if *prev_u != live_src {
+                        *prev_u = live_src;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if url_changed {
+                    let _ = PostMessageW(
+                        hub_hwnd,
+                        WM_WEBVIEW_TAB_STATE,
+                        WPARAM(slot_id as usize),
+                        LPARAM(4),
+                    );
+                }
+            }
             if !host.is_empty() {
                 let host_changed = {
                     let mut prev = cached_host.borrow_mut();
@@ -4232,19 +4332,38 @@ fn build_document_start_script(
   var isTikTok = host === 'tiktok.com' || host.endsWith('.tiktok.com');
   var isMeta = host === 'facebook.com' || host.endsWith('.facebook.com') || isIG || isThreads;
   var isSocial = isMeta || isTikTok;
+  var isMessengerLive = host === 'messenger.com' || host.endsWith('.messenger.com')
+    || (isMeta && (path === '/messages' || path.indexOf('/messages/') === 0));
+  var isGeneralWeb = !isYT && !isMusicWeb && !isSocial && !isMessengerLive;
   // Never run YouTube DOM observers / SponsorBlock inside /live_chat iframes!
   if (isYT && path.indexOf('/live_chat') === 0) return;
   var isTop = (window === window.top);
   var isYtEmbed = isYT && path.indexOf('/embed/') === 0;
 
-  // Drop Instagram / Threads / TikTok / YouTube Music / Spotify pure telemetry beacons BEFORE network serialization (0 quality or feature impact!)
-  if ((isIG || isThreads || isTikTok || isMusicWeb) && navigator && typeof navigator.sendBeacon === 'function') {{
+  // Drop Instagram / Threads / TikTok / YouTube Music / Spotify / general third-party analytics beacons BEFORE network serialization!
+  if ((isIG || isThreads || isTikTok || isMusicWeb || isGeneralWeb) && navigator && typeof navigator.sendBeacon === 'function') {{
     try {{
       var origBeacon = navigator.sendBeacon.bind(navigator);
       navigator.sendBeacon = function(url, data) {{
         if (window.__RH_OPT && window.__RH_OPT.adblock) {{
           var u = String(url || '').toLowerCase();
-          if (u.indexOf('/logging/falco') !== -1
+          if (isGeneralWeb) {{
+            if (u.indexOf('google-analytics.com/') !== -1
+                || u.indexOf('analytics.google.com/') !== -1
+                || u.indexOf('googletagmanager.com/') !== -1
+                || u.indexOf('doubleclick.net/') !== -1
+                || u.indexOf('googlesyndication.com/') !== -1
+                || u.indexOf('clarity.ms/') !== -1
+                || u.indexOf('static.cloudflareinsights.com/') !== -1
+                || u.indexOf('/cdn-cgi/rum') !== -1
+                || u.indexOf('connect.facebook.net/') !== -1
+                || u.indexOf('analytics.tiktok.com/') !== -1
+                || u.indexOf('hotjar.com/') !== -1
+                || u.indexOf('mixpanel.com/') !== -1
+                || u.indexOf('amplitude.com/') !== -1) {{
+              return true;
+            }}
+          }} else if (u.indexOf('/logging/falco') !== -1
               || u.indexOf('logging_client_events') !== -1
               || u.indexOf('/ajax/bz') !== -1
               || u.indexOf('/api/v1/loom/') !== -1
@@ -4466,6 +4585,13 @@ fn build_document_start_script(
     }} else if (isSocial && document.documentElement) {{
       document.documentElement.classList.remove('__rh_social_hidden');
     }}
+    if (isGeneralWeb && opt.optMedia) {{
+      rules.push('html {{ scrollbar-width: thin; }}');
+      rules.push('html.__rh_gen_hidden *, html.__rh_gen_hidden *::before, html.__rh_gen_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      if (document.documentElement) document.documentElement.classList.toggle('__rh_gen_hidden', Boolean(document.hidden));
+    }} else if (isGeneralWeb && document.documentElement) {{
+      document.documentElement.classList.remove('__rh_gen_hidden');
+    }}
     if (rules.length) {{
       if (!st) {{
         st = document.createElement('style');
@@ -4481,6 +4607,7 @@ fn build_document_start_script(
     if (window.__rhMetaRefresh) window.__rhMetaRefresh();
     if (window.__rhMusicRefresh) window.__rhMusicRefresh();
     if (window.__rhAutoHdRefresh) window.__rhAutoHdRefresh();
+    if (window.__rhGenRefresh) window.__rhGenRefresh();
   }};
 
   window.__rhFlushHiddenVideos = function(forceAll) {{
@@ -5459,6 +5586,185 @@ fn build_document_start_script(
       }});
       var musicEl = document.body || document.documentElement;
       if (musicEl) musicObs.observe(musicEl, {{ subtree: true, childList: true }});
+    }}
+
+    // General websites deep optimization: strip prerender/speculationrules bloat, async image decode,
+    // far-below-fold lazy images/iframes, off-screen muted video pause, and 0%-GPU hidden animation freeze.
+    if (isGeneralWeb) {{
+      var genVideoIo = null;
+      var genObservedVids = typeof WeakSet === 'function' ? new WeakSet() : null;
+      var genPausedTimer = 0;
+      function pruneSpeculationEl(el) {{
+        var rel = String((el.getAttribute && el.getAttribute('rel')) || '').toLowerCase();
+        if (el.tagName === 'SCRIPT' || rel === 'prerender' || rel === 'prefetch') {{
+          try {{ el.remove(); }} catch(e) {{}}
+        }} else if (rel.indexOf('prerender') !== -1 || rel.indexOf('prefetch') !== -1) {{
+          var kept = rel.split(/\s+/).filter(function(tok) {{ return tok && tok !== 'prerender' && tok !== 'prefetch'; }});
+          if (kept.length) {{
+            try {{ el.setAttribute('rel', kept.join(' ')); }} catch(e) {{}}
+          }} else {{
+            try {{ el.remove(); }} catch(e) {{}}
+          }}
+        }}
+      }}
+      function pruneSpeculation(root) {{
+        if (!isTop || !root || !window.__RH_OPT || !window.__RH_OPT.adblock) return;
+        if (root.matches && root.matches('script[type="speculationrules"], link[rel~="prerender"], link[rel~="prefetch"]')) {{
+          pruneSpeculationEl(root);
+        }}
+        if (!root.querySelectorAll) return;
+        var specs = root.querySelectorAll('script[type="speculationrules"], link[rel~="prerender"], link[rel~="prefetch"]');
+        for (var i = 0; i < specs.length; i++) pruneSpeculationEl(specs[i]);
+      }}
+      function ensureGenVideoIo() {{
+        if (genVideoIo || typeof IntersectionObserver !== 'function') return;
+        genVideoIo = new IntersectionObserver(function(entries) {{
+          if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+          var pipEl = document.pictureInPictureElement || null;
+          for (var i = 0; i < entries.length; i++) {{
+            var ent = entries[i];
+            var v = ent.target;
+            if (!v || (pipEl && v === pipEl)) continue;
+            if (!ent.isIntersecting) {{
+              if (!v.paused && !v.srcObject && (v.muted || v.volume === 0)) {{
+                try {{
+                  if (v.dataset) v.dataset.__rhGenAutoPaused = '1';
+                  v.pause();
+                }} catch(e) {{}}
+              }}
+              if (v.paused && (!v.preload || v.preload === 'auto')) {{
+                try {{ v.preload = 'metadata'; }} catch(e) {{}}
+              }}
+            }} else if (v.dataset && v.dataset.__rhGenAutoPaused === '1') {{
+              delete v.dataset.__rhGenAutoPaused;
+              if (!document.hidden && (v.muted || v.volume === 0) && v.autoplay && v.paused) {{
+                try {{ var p = v.play(); if (p && p.catch) p.catch(function(){{}}); }} catch(e) {{}}
+              }}
+            }}
+          }}
+        }}, {{ rootMargin: '250px 0px' }});
+      }}
+      function optGenImg(img, vh) {{
+        if (!img.hasAttribute('decoding')) img.decoding = 'async';
+        if (!img.complete && (!img.getAttribute || !img.getAttribute('loading')) && img.getAttribute('fetchpriority') !== 'high') {{
+          var rect = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+          if (rect && rect.height > 0 && rect.top > vh * 1.4 && (!img.closest || !img.closest('header, nav'))) {{
+            img.loading = 'lazy';
+          }}
+        }}
+      }}
+      function optGenFrame(fr, vh) {{
+        if (!fr.getAttribute || !fr.getAttribute('loading')) {{
+          var frect = fr.getBoundingClientRect ? fr.getBoundingClientRect() : null;
+          if (frect && frect.height > 0 && frect.top > vh * 1.5) {{
+            fr.loading = 'lazy';
+          }}
+        }}
+      }}
+      function optGenVid(v, vh, pipEl) {{
+        if (!v || (pipEl && v === pipEl)) return;
+        if (v.paused && !v.preload) {{
+          var vrect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+          if (vrect && (vrect.top > vh * 1.35 || vrect.bottom < -300)) {{
+            try {{ v.preload = 'metadata'; }} catch(e) {{}}
+          }}
+        }}
+        if (genVideoIo && (!genObservedVids || !genObservedVids.has(v))) {{
+          if (genObservedVids) genObservedVids.add(v);
+          genVideoIo.observe(v);
+        }}
+      }}
+      function optimizeGeneralNode(root) {{
+        if (!root) return;
+        pruneSpeculation(root);
+        if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+        var vh = window.innerHeight || 900;
+        var tag = root.tagName || '';
+        if (tag === 'IMG') {{ optGenImg(root, vh); }}
+        else if (tag === 'IFRAME') {{ optGenFrame(root, vh); }}
+        else if (tag === 'VIDEO') {{
+          ensureGenVideoIo();
+          optGenVid(root, vh, document.pictureInPictureElement || null);
+        }}
+        if (!root.querySelectorAll) return;
+        var imgs = root.querySelectorAll('img');
+        for (var i = 0; i < imgs.length; i++) optGenImg(imgs[i], vh);
+        var frames = root.querySelectorAll('iframe');
+        for (var f = 0; f < frames.length; f++) optGenFrame(frames[f], vh);
+        var vids = root.querySelectorAll('video');
+        if (vids.length) {{
+          ensureGenVideoIo();
+          var pipEl = document.pictureInPictureElement || null;
+          for (var j = 0; j < vids.length; j++) optGenVid(vids[j], vh, pipEl);
+        }}
+      }}
+      window.__rhGenRefresh = function() {{
+        var opt = window.__RH_OPT || {{}};
+        if (document.documentElement) {{
+          document.documentElement.classList.toggle('__rh_gen_hidden', Boolean(document.hidden && opt.optMedia));
+        }}
+        if (!opt.optMedia) {{
+          if (genPausedTimer) {{ clearTimeout(genPausedTimer); genPausedTimer = 0; }}
+          if (genVideoIo) {{ try {{ genVideoIo.disconnect(); }} catch(e) {{}} genVideoIo = null; }}
+          genObservedVids = typeof WeakSet === 'function' ? new WeakSet() : null;
+        }}
+        if (!document.hidden && (opt.optMedia || opt.adblock)) {{
+          optimizeGeneralNode(document);
+        }}
+      }};
+      document.addEventListener('visibilitychange', function() {{
+        if (genPausedTimer) {{ clearTimeout(genPausedTimer); genPausedTimer = 0; }}
+        var optOn = Boolean(window.__RH_OPT && window.__RH_OPT.optMedia);
+        if (document.documentElement) {{
+          document.documentElement.classList.toggle('__rh_gen_hidden', Boolean(document.hidden && optOn));
+        }}
+        if (document.hidden && optOn) {{
+          genPausedTimer = setTimeout(function() {{
+            genPausedTimer = 0;
+            if (!document.hidden || !window.__RH_OPT || !window.__RH_OPT.optMedia) return;
+            var pipEl = document.pictureInPictureElement || null;
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {{
+              var v = vids[i];
+              if (!v || v.paused || v.srcObject || (pipEl && v === pipEl)) continue;
+              if (v.muted || v.volume === 0) {{
+                try {{ v.pause(); }} catch(e) {{}}
+              }}
+            }}
+          }}, 3000);
+        }} else if (!document.hidden && (optOn || (window.__RH_OPT && window.__RH_OPT.adblock))) {{
+          optimizeGeneralNode(document);
+        }}
+      }});
+      optimizeGeneralNode(document);
+      var genTimer = 0;
+      var genRoots = new Set();
+      var genObs = new MutationObserver(function(mutations) {{
+        if (document.hidden || !window.__RH_OPT || (!window.__RH_OPT.optMedia && !window.__RH_OPT.adblock)) return;
+        for (var m = 0; m < mutations.length; m++) {{
+          var nodes = mutations[m].addedNodes;
+          for (var k = 0; k < nodes.length; k++) {{
+            if (nodes[k] && nodes[k].nodeType === 1) genRoots.add(nodes[k]);
+          }}
+        }}
+        if (!genRoots.size || genTimer) return;
+        genTimer = setTimeout(function() {{
+          genTimer = 0;
+          if (document.hidden || !window.__RH_OPT || (!window.__RH_OPT.optMedia && !window.__RH_OPT.adblock)) {{ genRoots.clear(); return; }}
+          if (genRoots.size > 24) {{
+            genRoots.clear();
+            optimizeGeneralNode(document);
+          }} else {{
+            var arr = Array.from(genRoots);
+            genRoots.clear();
+            for (var r = 0; r < arr.length; r++) {{
+              if (arr[r].isConnected) optimizeGeneralNode(arr[r]);
+            }}
+          }}
+        }}, 650);
+      }});
+      var genEl = document.body || document.documentElement;
+      if (genEl) genObs.observe(genEl, {{ subtree: true, childList: true }});
     }}
   }});
 }})();"#,

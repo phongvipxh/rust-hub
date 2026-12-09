@@ -356,6 +356,32 @@ impl TabInstance {
         (active, count, host)
     }
 
+    pub fn live_web_url(&self) -> String {
+        if !self.is_web() {
+            return String::new();
+        }
+        if let Some(ref slot) = self.web_slot {
+            let live = WebTabSlot::live_url_rc(slot);
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        self.app.web_url.clone()
+    }
+
+    pub fn navigate_web_url(&mut self, url: &str, opt: &crate::webview::WebOptConfig) -> bool {
+        if !self.is_web() {
+            return false;
+        }
+        self.wake_now();
+        if let Some(ref slot) = self.web_slot {
+            WebTabSlot::navigate_rc(slot, url, opt);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_close_children_on_quit(&mut self, enable: bool) {
         self.close_children_on_quit = enable;
         if let Some(ref mut job) = self.tab_cpu_job {

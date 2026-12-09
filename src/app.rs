@@ -48,45 +48,49 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromRect, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
+    GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    SetBkColor, SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+    FW_NORMAL, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, RegisterHotKey, ReleaseCapture,
-    SetCapture, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, RegisterHotKey,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    VK_LBUTTON, VK_RBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
-    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsChild, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetAncestor, GetClientRect, GetForegroundWindow, GetLastActivePopup, GetMessageW, GetParent,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA,
-    GWL_STYLE, GW_OWNER, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE,
+    GW_OWNER, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    WINDOWPLACEMENT, WINDOWPOS,
-    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER,
+    WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 pub const HUB_CLASS_NAME: &str = "RustHubMainWindowV6";
@@ -109,6 +113,19 @@ const WM_SYNC_PROCESS_EFFICIENCY: u32 = WM_USER + 237;
 const WM_DEFERRED_FOCUS_ACTIVE: u32 = WM_USER + 245;
 const WM_DRAIN_DEFERRED: u32 = WM_USER + 246;
 const WM_DEFERRED_LAYOUT_SYNC: u32 = WM_USER + 247;
+const WM_ADDR_BAR_ACTION: u32 = WM_USER + 248;
+
+const IDC_ADDR_EDIT: isize = 3101;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EN_CHANGE_CODE: u32 = 0x0300;
+const ADDR_EDIT_BG_BGR: u32 = 0x0018_1414; // #141418
+const ADDR_EDIT_FG_BGR: u32 = 0x00F4_F2F2; // #F2F2F4
+
+thread_local! {
+    /// Cached `(addr_edit_hwnd, addr_edit_bg_brush)` so synchronous `WM_CTLCOLOREDIT` during
+    /// `SetWindowTextW` under an active `RefCell<HubApp>` mutable borrow never flashes white!
+    static ADDR_EDIT_COLOR: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
 const MAX_OPEN_TABS: usize = 40;
 static FG_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 /// `0` = idle, `1` = focus only if `GetFocus() == hub_hwnd` (WA_CLICKACTIVE), `2` = force focus active tab.
@@ -270,6 +287,8 @@ fn friendly_web_tab_label_and_category(url: &str, apps: &[HubAppEntry]) -> (Stri
             "threads.net" | "threads.com" => Some(("Threads", "Social")),
             "tiktok.com" => Some(("TikTok", "Media")),
             "github.com" => Some(("GitHub", "Tools")),
+            "google.com" | "google.com.vn" => Some(("Google", "Tools")),
+            "chatgpt.com" => Some(("ChatGPT", "Tools")),
             _ => None,
         };
         if let Some((n, c)) = known {
@@ -407,6 +426,7 @@ const HK_NEXT_TAB: i32 = 101;
 const HK_PREV_TAB: i32 = 102;
 const HK_DETACH: i32 = 103;
 const HK_CLOSE_TAB: i32 = 104;
+const HK_ADDR_BAR: i32 = 105;
 const HK_WEB_BACK: i32 = 106;
 const HK_WEB_FWD: i32 = 107;
 const HK_WEB_RELOAD: i32 = 108;
@@ -493,6 +513,19 @@ pub struct HubApp {
     pub hover_home: bool,
     pub hover_nav_back: bool,
     pub hover_nav_reload: bool,
+    pub hover_addr_toggle: bool,
+    pub hover_addr_fwd: bool,
+    pub hover_addr_clear: bool,
+    pub hover_addr_go: bool,
+    pub hover_addr_newtab: bool,
+    pub hover_addr_collapse: bool,
+    pub address_bar_open: bool,
+    pub address_bar_text: String,
+    addr_edit_hwnd: HWND,
+    addr_edit_font: HFONT,
+    addr_edit_font_dpi: f32,
+    addr_edit_bg_brush: HBRUSH,
+    addr_edit_syncing: bool,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -697,6 +730,19 @@ impl HubApp {
                 hover_home: false,
                 hover_nav_back: false,
                 hover_nav_reload: false,
+                hover_addr_toggle: false,
+                hover_addr_fwd: false,
+                hover_addr_clear: false,
+                hover_addr_go: false,
+                hover_addr_newtab: false,
+                hover_addr_collapse: false,
+                address_bar_open: false,
+                address_bar_text: String::new(),
+                addr_edit_hwnd: HWND::default(),
+                addr_edit_font: HFONT::default(),
+                addr_edit_font_dpi: 0.0,
+                addr_edit_bg_brush: HBRUSH::default(),
+                addr_edit_syncing: false,
                 hover_new_tab: false,
                 hover_tab: None,
                 hover_tab_close: None,
@@ -812,11 +858,20 @@ impl HubApp {
         window_dpi_scale(self.hwnd)
     }
 
-    fn tab_bar_phys_h(&self) -> i32 {
+    fn chrome_top_dip(&self) -> i32 {
         if self.is_web_fullscreen {
             0
         } else {
-            ((D2dTheme::TAB_BAR_H as f32) * self.dpi_scale()).round() as i32
+            D2dTheme::chrome_top_h(self.address_bar_open)
+        }
+    }
+
+    fn chrome_top_phys_h(&self) -> i32 {
+        if self.is_web_fullscreen {
+            0
+        } else {
+            ((D2dTheme::chrome_top_h(self.address_bar_open) as f32) * self.dpi_scale()).round()
+                as i32
         }
     }
 
@@ -872,7 +927,7 @@ impl HubApp {
                 bottom: h.max(1),
             };
         }
-        let bar_h = self.tab_bar_phys_h();
+        let bar_h = self.chrome_top_phys_h();
         let pad = self.content_border_pad();
         RECT {
             left: pad,
@@ -903,6 +958,9 @@ impl HubApp {
             if self.is_web_fullscreen {
                 self.fs_slot_id = slot_id.or(active_sid);
                 return;
+            }
+            if self.address_bar_open {
+                self.collapse_address_bar(false);
             }
             self.hide_tab_preview();
             self.tooltip.hide();
@@ -1001,6 +1059,9 @@ impl HubApp {
     }
 
     fn schedule_modal(&mut self, action: PendingModal) {
+        if self.address_bar_open {
+            self.collapse_address_bar(false);
+        }
         self.hide_tab_preview();
         self.tooltip.hide();
         self.pending_modal = Some(action);
@@ -1023,6 +1084,7 @@ impl HubApp {
             for id in [
                 HK_NEW_TAB,
                 HK_CLOSE_TAB,
+                HK_ADDR_BAR,
                 HK_NEXT_TAB,
                 HK_PREV_TAB,
                 HK_DETACH,
@@ -1423,6 +1485,13 @@ impl HubApp {
             })
             .unwrap_or((false, 0));
 
+        let pill_url_buf: String;
+        let addr_display_text: &str = if self.address_bar_open {
+            &self.address_bar_text
+        } else {
+            pill_url_buf = self.active_web_url();
+            &pill_url_buf
+        };
         let mut state = HubRenderState {
             width: w,
             height: h,
@@ -1434,6 +1503,14 @@ impl HubApp {
             hover_home: self.hover_home,
             hover_nav_back: self.hover_nav_back,
             hover_nav_reload: self.hover_nav_reload,
+            hover_addr_toggle: self.hover_addr_toggle,
+            hover_addr_fwd: self.hover_addr_fwd,
+            hover_addr_clear: self.hover_addr_clear,
+            hover_addr_go: self.hover_addr_go,
+            hover_addr_newtab: self.hover_addr_newtab,
+            hover_addr_collapse: self.hover_addr_collapse,
+            address_bar_open: self.address_bar_open,
+            address_bar_text: addr_display_text,
             hover_new_tab: self.hover_new_tab,
             hover_tab: self.hover_tab,
             hover_tab_close: self.hover_tab_close,
@@ -1734,8 +1811,15 @@ impl HubApp {
             self.hide_tab_preview();
             self.tooltip.hide();
             self.tooltip_text = None;
+            if self.address_bar_open {
+                self.address_bar_open = false;
+                self.sync_addr_edit_bounds();
+            }
         }
         self.active_tab = index;
+        if !self.address_bar_open {
+            self.address_bar_text = self.active_web_url();
+        }
         if index.is_some() {
             self.tab_scroll_follow_active = true;
         }
@@ -1802,15 +1886,15 @@ impl HubApp {
     }
 
     /// Immediately restores NORMAL priority for any newly active WebView2 / ChildSharedWebView2 tab,
-    /// then arms a 15s debounced background EcoQoS + Working Set trim for inactive renderers / background native apps
-    /// (zero Working Set thrashing on rapid tab switches!).
+    /// then arms a 4s debounced background EcoQoS + Working Set trim for inactive renderers / background native apps
+    /// (fast RAM release without Working Set thrashing on rapid tab switches!).
     fn schedule_web_and_child_efficiency(&self) {
         if self.torn_down {
             return;
         }
         unsafe {
             let _ = PostMessageW(self.hwnd, WM_SYNC_PROCESS_EFFICIENCY, WPARAM(0), LPARAM(0));
-            let _ = SetTimer(self.hwnd, TIMER_WEB_EFF, 15_000, None);
+            let _ = SetTimer(self.hwnd, TIMER_WEB_EFF, 4_000, None);
         }
     }
 
@@ -1910,6 +1994,15 @@ impl HubApp {
             self.schedule_web_env_idle_release();
         }
 
+        if self.active_tab == Some(idx) && self.address_bar_open {
+            self.address_bar_open = false;
+            self.hover_addr_fwd = false;
+            self.hover_addr_clear = false;
+            self.hover_addr_go = false;
+            self.hover_addr_newtab = false;
+            self.hover_addr_collapse = false;
+            self.sync_addr_edit_bounds();
+        }
         let next = if self.tabs.is_empty() {
             None
         } else if let Some(cur) = self.active_tab {
@@ -1923,7 +2016,13 @@ impl HubApp {
         } else {
             None
         };
+        if !self.address_bar_open && self.active_tab == Some(idx) {
+            self.address_bar_text.clear();
+        }
         self.select_tab_internal(next, was_fg);
+        if !self.address_bar_open {
+            self.address_bar_text = self.active_web_url();
+        }
         self.sync_unread_tray_and_flash(false);
         self.update_health_timer();
         self.schedule_trim();
@@ -1957,6 +2056,7 @@ impl HubApp {
     }
 
     pub fn sync_all_tabs_visibility_and_bounds(&mut self) {
+        self.sync_addr_edit_bounds();
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
@@ -1966,6 +2066,7 @@ impl HubApp {
     }
 
     pub fn sync_active_tab_bounds(&mut self) {
+        self.sync_addr_edit_bounds();
         let cc = self.content_client_rect();
         let cs = self.content_screen_rect();
         for t in &mut self.tabs {
@@ -1995,7 +2096,7 @@ impl HubApp {
         } else {
             outer
         };
-        let bar_h = self.tab_bar_phys_h();
+        let bar_h = self.chrome_top_phys_h();
         let pad = self.content_border_pad();
         let cs = RECT {
             left: eff.left + pad,
@@ -2025,6 +2126,7 @@ impl HubApp {
         if pt_in_rect(lo.home_rect, x, y)
             || pt_in_rect(lo.nav_back_rect, x, y)
             || pt_in_rect(lo.nav_reload_rect, x, y)
+            || pt_in_rect(lo.addr_toggle_rect, x, y)
             || pt_in_rect(lo.new_tab_rect, x, y)
             || pt_in_rect(lo.adblock_btn_rect, x, y)
             || pt_in_rect(lo.monitor_btn_rect, x, y)
@@ -2773,10 +2875,320 @@ impl HubApp {
         }
     }
 
+    fn active_web_url(&self) -> String {
+        self.active_tab
+            .and_then(|i| self.tabs.get(i))
+            .filter(|t| t.is_web())
+            .map(|t| t.live_web_url())
+            .unwrap_or_default()
+    }
+
+    fn make_addr_font_for_dpi(scale: f32) -> HFONT {
+        let face = to_wide("Segoe UI");
+        let h = -((13.0 * scale).round() as i32).max(11);
+        unsafe {
+            CreateFontW(
+                h,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR(face.as_ptr()),
+            )
+        }
+    }
+
+    fn ensure_addr_edit(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        let scale = self.dpi_scale();
+        unsafe {
+            if self.addr_edit_bg_brush.0.is_null() {
+                self.addr_edit_bg_brush = CreateSolidBrush(COLORREF(ADDR_EDIT_BG_BGR));
+            }
+            if !self.addr_edit_hwnd.0.is_null() && IsWindow(self.addr_edit_hwnd).as_bool() {
+                if (self.addr_edit_font_dpi - scale).abs() > 0.01 {
+                    self.refresh_addr_edit_font();
+                }
+                return;
+            }
+            let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else {
+                return;
+            };
+            let cls = to_wide("EDIT");
+            let empty = to_wide("");
+            let style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                WS_CHILD.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            );
+            let Ok(edit) = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                style,
+                0,
+                0,
+                120,
+                22,
+                self.hwnd,
+                HMENU(IDC_ADDR_EDIT as *mut _),
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            if self.addr_edit_font.0.is_null() {
+                self.addr_edit_font = Self::make_addr_font_for_dpi(scale);
+                self.addr_edit_font_dpi = scale;
+            }
+            if !self.addr_edit_font.0.is_null() {
+                let _ = SendMessageW(
+                    edit,
+                    WM_SETFONT,
+                    WPARAM(self.addr_edit_font.0 as usize),
+                    LPARAM(0),
+                );
+            }
+            let orig_proc = SetWindowLongPtrW(
+                edit,
+                GWLP_WNDPROC,
+                addr_edit_subclass_proc as *const () as isize,
+            );
+            SetWindowLongPtrW(edit, GWLP_USERDATA, orig_proc);
+            self.addr_edit_hwnd = edit;
+            ADDR_EDIT_COLOR.with(|c| {
+                c.set((edit.0 as isize, self.addr_edit_bg_brush.0 as isize));
+            });
+        }
+    }
+
+    fn refresh_addr_edit_font(&mut self) {
+        let scale = self.dpi_scale();
+        if self.addr_edit_hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let new_f = Self::make_addr_font_for_dpi(scale);
+            if !new_f.0.is_null() {
+                let _ = SendMessageW(
+                    self.addr_edit_hwnd,
+                    WM_SETFONT,
+                    WPARAM(new_f.0 as usize),
+                    LPARAM(1),
+                );
+                if !self.addr_edit_font.0.is_null() {
+                    let _ = DeleteObject(self.addr_edit_font);
+                }
+                self.addr_edit_font = new_f;
+                self.addr_edit_font_dpi = scale;
+            }
+        }
+    }
+
+    fn set_addr_edit_text(&mut self, text: &str) {
+        if self.addr_edit_hwnd.0.is_null() {
+            return;
+        }
+        self.addr_edit_syncing = true;
+        let w = to_wide(text);
+        unsafe {
+            let _ = SetWindowTextW(self.addr_edit_hwnd, PCWSTR(w.as_ptr()));
+        }
+        self.addr_edit_syncing = false;
+    }
+
+    fn read_addr_edit_text(&self) -> String {
+        if self.addr_edit_hwnd.0.is_null() {
+            return self.address_bar_text.clone();
+        }
+        unsafe {
+            let len = GetWindowTextLengthW(self.addr_edit_hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let got = GetWindowTextW(self.addr_edit_hwnd, &mut buf);
+            if got > 0 {
+                String::from_utf16_lossy(&buf[..got as usize])
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    fn sync_addr_edit_bounds(&mut self) {
+        if self.addr_edit_hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.address_bar_open
+                || self.is_web_fullscreen
+                || !self.is_hub_visible_and_unminimized()
+            {
+                let _ = ShowWindow(self.addr_edit_hwnd, SW_HIDE);
+                return;
+            }
+            let (w_dip, _) = self.client_size_dip();
+            let (_, _, _, _, _, _, er) = Renderer::compute_addr_bar_rects(w_dip);
+            let s = self.dpi_scale();
+            let pl = (er.left as f32 * s).round() as i32;
+            let pt = (er.top as f32 * s).round() as i32;
+            let pw = ((er.right - er.left) as f32 * s).round().max(16.0) as i32;
+            let ph = ((er.bottom - er.top) as f32 * s).round().max(14.0) as i32;
+            let _ = SetWindowPos(
+                self.addr_edit_hwnd,
+                HWND_TOP,
+                pl,
+                pt,
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn open_address_bar(&mut self) {
+        if self.torn_down || self.modal_open {
+            return;
+        }
+        if self.is_web_fullscreen {
+            self.set_web_fullscreen(None, false, true);
+        }
+        let was_open = self.address_bar_open;
+        if !was_open {
+            self.address_bar_open = true;
+            self.address_bar_text = self.active_web_url();
+        }
+        self.ensure_addr_edit();
+        if !was_open {
+            let txt = self.address_bar_text.clone();
+            self.set_addr_edit_text(&txt);
+        }
+        self.sync_all_tabs_visibility_and_bounds();
+        if !self.addr_edit_hwnd.0.is_null() {
+            unsafe {
+                if GetForegroundWindow() != self.hwnd {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+                let _ = SetFocus(self.addr_edit_hwnd);
+                let _ = SendMessageW(self.addr_edit_hwnd, EM_SETSEL_MSG, WPARAM(0), LPARAM(-1));
+            }
+        }
+        self.invalidate();
+    }
+
+    fn collapse_address_bar(&mut self, restore_focus: bool) {
+        if !self.address_bar_open {
+            return;
+        }
+        self.address_bar_open = false;
+        self.hover_addr_fwd = false;
+        self.hover_addr_clear = false;
+        self.hover_addr_go = false;
+        self.hover_addr_newtab = false;
+        self.hover_addr_collapse = false;
+        self.sync_all_tabs_visibility_and_bounds();
+        self.invalidate();
+        if restore_focus && !self.modal_open {
+            if self.active_tab.is_some() {
+                self.request_deferred_focus();
+            } else {
+                unsafe {
+                    if GetForegroundWindow() == self.hwnd {
+                        let _ = SetFocus(self.hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    fn submit_address_bar(&mut self, force_new_tab: bool) {
+        if !self.address_bar_open {
+            return;
+        }
+        let raw = self.read_addr_edit_text();
+        let Some(target_url) = resolve_omnibox_input(&raw) else {
+            self.collapse_address_bar(true);
+            return;
+        };
+        self.address_bar_text = target_url.clone();
+        self.collapse_address_bar(false);
+
+        if !force_new_tab {
+            if let Some(ti) = self.active_tab {
+                if ti < self.tabs.len() && self.tabs[ti].is_web() {
+                    let needs_recreate = matches!(self.tabs[ti].state, TabState::Error | TabState::Idle)
+                        || self.tabs[ti]
+                            .web_slot
+                            .as_ref()
+                            .map(|s| s.borrow().error.is_some() || s.borrow().closed)
+                            .unwrap_or(true);
+                    if needs_recreate {
+                        self.tabs[ti].app.web_url = target_url.clone();
+                        let cc = self.content_client_rect();
+                        let cs = self.content_screen_rect();
+                        let vis = self.is_hub_visible_and_unminimized();
+                        let share = self.config.share_child_webview2_data;
+                        self.tabs[ti].launch_or_attach(
+                            self.hwnd,
+                            cc,
+                            cs,
+                            vis,
+                            share,
+                            &self.web_engine,
+                        );
+                    } else {
+                        let web_opt = self.web_engine.current_options();
+                        self.tabs[ti].navigate_web_url(&target_url, &web_opt);
+                    }
+                    self.request_deferred_focus();
+                    self.invalidate();
+                    return;
+                }
+            }
+        }
+        let source_sid = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .and_then(|t| t.web_slot_id())
+            .unwrap_or(0);
+        self.open_web_tab_from_request(NewWebTabRequest {
+            source_slot_id: source_sid,
+            url: target_url,
+            activate: true,
+        });
+    }
+
     fn on_web_tab_state_event(&mut self, slot_id: u32, kind: isize) {
         let Some(idx) = self.tabs.iter().position(|t| t.web_slot_id() == Some(slot_id)) else {
             return;
         };
+        if kind == 4 {
+            if self.active_tab == Some(idx) {
+                let live = self.tabs[idx].live_web_url();
+                if !live.is_empty() && live != self.address_bar_text {
+                    let user_typing = self.address_bar_open
+                        && !self.addr_edit_hwnd.0.is_null()
+                        && unsafe { GetFocus() == self.addr_edit_hwnd };
+                    if !user_typing {
+                        self.address_bar_text = live.clone();
+                        if self.address_bar_open {
+                            self.set_addr_edit_text(&live);
+                        }
+                    }
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         if kind == 3 {
             // AdBlock counter or site host changed -> repaint Shield badge immediately AND arm a short trailing-edge
             // repaint timer (280 ms) so burst ad blocks coalesced inside WebView2's 250 ms notify window always flush
@@ -2853,6 +3265,7 @@ impl HubApp {
                         HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
                     let _ = RegisterHotKey(self.hwnd, HK_NEW_TAB, ctrl_nr, 'T' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_CLOSE_TAB, ctrl_nr, 'W' as u32);
+                    let _ = RegisterHotKey(self.hwnd, HK_ADDR_BAR, ctrl_nr, 'L' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_NEXT_TAB, MOD_CONTROL, 0x09); // VK_TAB
                     let _ = RegisterHotKey(
                         self.hwnd,
@@ -2869,6 +3282,7 @@ impl HubApp {
                     for id in [
                         HK_NEW_TAB,
                         HK_CLOSE_TAB,
+                        HK_ADDR_BAR,
                         HK_NEXT_TAB,
                         HK_PREV_TAB,
                         HK_DETACH,
@@ -2912,6 +3326,9 @@ impl HubApp {
                 if let Some(i) = target_idx {
                     self.close_tab_at(i, false);
                 }
+            }
+            HK_ADDR_BAR => {
+                self.open_address_bar();
             }
             HK_NEXT_TAB => {
                 if !self.tabs.is_empty() {
@@ -3033,6 +3450,10 @@ impl HubApp {
         // Exit HTML5 fullscreen cleanly BEFORE hiding so Chromium's fullscreen exit callback never pops the window back!
         if self.is_web_fullscreen {
             self.set_web_fullscreen(None, false, true);
+        }
+        if self.address_bar_open {
+            self.address_bar_open = false;
+            self.sync_addr_edit_bounds();
         }
         self.hide_tab_preview();
         self.tooltip.hide();
@@ -3222,6 +3643,7 @@ impl HubApp {
                 for id in [
                     HK_NEW_TAB,
                     HK_CLOSE_TAB,
+                    HK_ADDR_BAR,
                     HK_NEXT_TAB,
                     HK_PREV_TAB,
                     HK_DETACH,
@@ -3239,6 +3661,21 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        unsafe {
+            ADDR_EDIT_COLOR.with(|c| c.set((0, 0)));
+            if !self.addr_edit_hwnd.0.is_null() {
+                let _ = DestroyWindow(self.addr_edit_hwnd);
+                self.addr_edit_hwnd = HWND::default();
+            }
+            if !self.addr_edit_font.0.is_null() {
+                let _ = DeleteObject(self.addr_edit_font);
+                self.addr_edit_font = HFONT::default();
+            }
+            if !self.addr_edit_bg_brush.0.is_null() {
+                let _ = DeleteObject(self.addr_edit_bg_brush);
+                self.addr_edit_bg_brush = HBRUSH::default();
+            }
+        }
         self.audio_worker = None;
         let web_bpid = self.web_engine.browser_pid();
         let close_kids = self.config.close_children_on_quit;
@@ -3350,6 +3787,12 @@ impl HubApp {
             home: bool,
             nav_back: bool,
             nav_reload: bool,
+            addr_toggle: bool,
+            addr_fwd: bool,
+            addr_clear: bool,
+            addr_go: bool,
+            addr_newtab: bool,
+            addr_collapse: bool,
             new_tab: bool,
             tab: Option<usize>,
             tab_close: Option<usize>,
@@ -3371,6 +3814,12 @@ impl HubApp {
             home: s.hover_home,
             nav_back: s.hover_nav_back,
             nav_reload: s.hover_nav_reload,
+            addr_toggle: s.hover_addr_toggle,
+            addr_fwd: s.hover_addr_fwd,
+            addr_clear: s.hover_addr_clear,
+            addr_go: s.hover_addr_go,
+            addr_newtab: s.hover_addr_newtab,
+            addr_collapse: s.hover_addr_collapse,
             new_tab: s.hover_new_tab,
             tab: s.hover_tab,
             tab_close: s.hover_tab_close,
@@ -3393,6 +3842,12 @@ impl HubApp {
         self.hover_home = pt_in_rect(lo.home_rect, x, y);
         self.hover_nav_back = false;
         self.hover_nav_reload = false;
+        self.hover_addr_toggle = pt_in_rect(lo.addr_toggle_rect, x, y);
+        self.hover_addr_fwd = self.address_bar_open && pt_in_rect(lo.addr_fwd_rect, x, y);
+        self.hover_addr_clear = self.address_bar_open && pt_in_rect(lo.addr_clear_rect, x, y);
+        self.hover_addr_go = self.address_bar_open && pt_in_rect(lo.addr_go_rect, x, y);
+        self.hover_addr_newtab = self.address_bar_open && pt_in_rect(lo.addr_newtab_rect, x, y);
+        self.hover_addr_collapse = self.address_bar_open && pt_in_rect(lo.addr_collapse_rect, x, y);
         self.hover_new_tab = pt_in_rect(lo.new_tab_rect, x, y);
         self.hover_tab = None;
         self.hover_tab_close = None;
@@ -3418,6 +3873,22 @@ impl HubApp {
                 self.refresh_ram_text();
             }
             tip = Some(self.build_home_tooltip());
+        } else if self.hover_addr_toggle {
+            tip = Some(if self.address_bar_open {
+                "Thu gọn thanh địa chỉ & Tìm Google (Ctrl+L)".into()
+            } else {
+                "Mở thanh địa chỉ & Tìm Google (Ctrl+L)".into()
+            });
+        } else if self.hover_addr_fwd {
+            tip = Some("Tiến tới (Alt+→)".into());
+        } else if self.hover_addr_clear {
+            tip = Some("Xóa nội dung ô nhập".into());
+        } else if self.hover_addr_go {
+            tip = Some("Tìm kiếm Google hoặc truy cập URL (Enter)".into());
+        } else if self.hover_addr_newtab {
+            tip = Some("Mở ở tab mới (Alt+Enter)".into());
+        } else if self.hover_addr_collapse {
+            tip = Some("Thu gọn thanh địa chỉ (Esc)".into());
         } else if self.hover_new_tab {
             tip = Some("Mở trang chủ (Chuột phải để thêm nhanh)".into());
         }
@@ -3488,7 +3959,7 @@ impl HubApp {
             }
         }
 
-        if self.active_tab.is_none() && y >= D2dTheme::TAB_BAR_H {
+        if self.active_tab.is_none() && y >= self.chrome_top_dip() {
             if pt_in_rect(lo.seg_my_apps, x, y) {
                 self.hover_seg = Some(0);
             } else if pt_in_rect(lo.seg_discover, x, y) {
@@ -3578,7 +4049,7 @@ impl HubApp {
             let s = self.dpi_scale();
             let mut pt = POINT {
                 x: (x as f32 * s).round() as i32,
-                y: self.tab_bar_phys_h() + 4,
+                y: self.chrome_top_phys_h() + 4,
             };
             unsafe {
                 let _ = ClientToScreen(self.hwnd, &mut pt);
@@ -3616,6 +4087,55 @@ impl HubApp {
                 if ti < self.tabs.len() && self.tabs[ti].is_web() {
                     self.reload_web_tab(ti);
                     self.request_deferred_focus();
+                }
+            }
+            return;
+        }
+        if pt_in_rect(lo.addr_toggle_rect, x, y) {
+            if self.address_bar_open {
+                self.collapse_address_bar(true);
+            } else {
+                self.open_address_bar();
+            }
+            return;
+        }
+        if self.address_bar_open && y >= D2dTheme::TAB_BAR_H && y < self.chrome_top_dip() {
+            if pt_in_rect(lo.addr_fwd_rect, x, y) {
+                if let Some(ti) = self.active_tab {
+                    if ti < self.tabs.len() && self.tabs[ti].is_web() {
+                        if let Some(ref s) = self.tabs[ti].web_slot {
+                            WebTabSlot::go_forward_rc(s);
+                        }
+                    }
+                }
+                return;
+            }
+            if pt_in_rect(lo.addr_clear_rect, x, y) {
+                self.address_bar_text.clear();
+                self.set_addr_edit_text("");
+                if !self.addr_edit_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetFocus(self.addr_edit_hwnd);
+                    }
+                }
+                self.invalidate();
+                return;
+            }
+            if pt_in_rect(lo.addr_go_rect, x, y) {
+                self.submit_address_bar(false);
+                return;
+            }
+            if pt_in_rect(lo.addr_newtab_rect, x, y) {
+                self.submit_address_bar(true);
+                return;
+            }
+            if pt_in_rect(lo.addr_collapse_rect, x, y) {
+                self.collapse_address_bar(true);
+                return;
+            }
+            if pt_in_rect(lo.addr_bar_rect, x, y) && !self.addr_edit_hwnd.0.is_null() {
+                unsafe {
+                    let _ = SetFocus(self.addr_edit_hwnd);
                 }
             }
             return;
@@ -3732,8 +4252,8 @@ impl HubApp {
             }
         }
 
-        // Empty top bar space -> handled natively by WM_NCHITTEST HTCAPTION (zero RefCell lock during drag!)
-        if y < D2dTheme::TAB_BAR_H {
+        // Empty top chrome space -> handled natively by WM_NCHITTEST HTCAPTION (zero RefCell lock during drag!)
+        if y < self.chrome_top_dip() {
             return;
         }
 
@@ -4366,8 +4886,9 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                 } else {
                                     app.tabs[ti].wake_now();
                                     let new_url = app.tabs[ti].app.web_url.clone();
+                                    let web_opt = app.web_engine.current_options();
                                     if let Some(ref slot) = app.tabs[ti].web_slot {
-                                        WebTabSlot::navigate_rc(slot, &new_url);
+                                        WebTabSlot::navigate_rc(slot, &new_url, &web_opt);
                                     }
                                 }
                             } else if !app.tabs[ti].is_web() {
@@ -4999,6 +5520,7 @@ unsafe fn hub_wnd_proc_inner(
                 );
             }
             if let Ok(mut app) = cell.try_borrow_mut() {
+                app.refresh_addr_edit_font();
                 app.sync_all_tabs_visibility_and_bounds();
                 app.invalidate();
             } else {
@@ -5343,8 +5865,12 @@ unsafe fn hub_wnd_proc_inner(
             }
             let target = match cell.try_borrow_mut() {
                 Ok(mut app) => {
+                    let typing_in_addr = app.address_bar_open
+                        && !app.addr_edit_hwnd.0.is_null()
+                        && GetFocus() == app.addr_edit_hwnd;
                     if app.torn_down
                         || app.modal_open
+                        || typing_in_addr
                         || app.drag_tab_idx.is_some()
                         || !app.is_hub_visible_and_unminimized()
                         || !app.is_hub_or_child_foreground()
@@ -5486,6 +6012,12 @@ unsafe fn hub_wnd_proc_inner(
                 app.hover_home = false;
                 app.hover_nav_back = false;
                 app.hover_nav_reload = false;
+                app.hover_addr_toggle = false;
+                app.hover_addr_fwd = false;
+                app.hover_addr_clear = false;
+                app.hover_addr_go = false;
+                app.hover_addr_newtab = false;
+                app.hover_addr_collapse = false;
                 app.hover_new_tab = false;
                 app.hover_tab = None;
                 app.hover_tab_close = None;
@@ -5586,7 +6118,7 @@ unsafe fn hub_wnd_proc_inner(
                     app.close_tab_at(i, false);
                 } else if app.active_tab.is_none()
                     && app.page_index == 0
-                    && y >= D2dTheme::TAB_BAR_H
+                    && y >= app.chrome_top_dip()
                 {
                     let lo = app.layout.clone();
                     for i in 0..lo.app_card_rects.len() {
@@ -6101,7 +6633,12 @@ unsafe fn hub_wnd_proc_inner(
                 let bg_low_mem_slots: Vec<Rc<RefCell<WebTabSlot>>> = if trim_bg_now {
                     app.tabs
                         .iter()
-                        .filter(|t| t.is_web() && !t.is_sleeping && !(t.is_active && vis))
+                        .filter(|t| {
+                            t.is_web()
+                                && !t.is_sleeping
+                                && !t.has_active_audio
+                                && !(t.is_active && vis)
+                        })
                         .filter_map(|t| t.web_slot.clone())
                         .collect()
                 } else {
@@ -6484,6 +7021,42 @@ unsafe fn hub_wnd_proc_inner(
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        WM_CTLCOLOREDIT => {
+            let edit_hwnd = HWND(lparam.0 as *mut _);
+            let (cached_hwnd, cached_brush) = ADDR_EDIT_COLOR.with(|c| c.get());
+            if cached_hwnd != 0 && edit_hwnd.0 as isize == cached_hwnd {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, COLORREF(ADDR_EDIT_FG_BGR));
+                SetBkColor(hdc, COLORREF(ADDR_EDIT_BG_BGR));
+                if cached_brush != 0 {
+                    return LRESULT(cached_brush);
+                }
+            }
+        }
+        WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let ctrl = HWND(lparam.0 as *mut _);
+            if code == EN_CHANGE_CODE && !ctrl.0.is_null() {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    if ctrl == app.addr_edit_hwnd && !app.addr_edit_syncing {
+                        app.address_bar_text = app.read_addr_edit_text();
+                    }
+                }
+            }
+        }
+        WM_ADDR_BAR_ACTION => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                match wparam.0 {
+                    0 => app.submit_address_bar(false),
+                    1 => app.submit_address_bar(true),
+                    2 => app.collapse_address_bar(true),
+                    _ => {}
+                }
+            } else {
+                defer_reentrant_msg(hwnd, WM_ADDR_BAR_ACTION, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -6544,9 +7117,249 @@ fn same_catalog_web_url(a: &str, b: &str) -> bool {
     !na.is_empty() && na == norm(b)
 }
 
+unsafe extern "system" fn addr_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            let is_first_press = (lparam.0 & (1isize << 30)) == 0;
+            if vk == VK_RETURN.0 {
+                if is_first_press {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        if !parent.0.is_null() {
+                            let new_tab = (msg == WM_SYSKEYDOWN)
+                                || (GetKeyState(0x12) < 0)
+                                || (GetKeyState(0x11) < 0);
+                            let _ = PostMessageW(
+                                parent,
+                                WM_ADDR_BAR_ACTION,
+                                WPARAM(if new_tab { 1 } else { 0 }),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_KEYDOWN && vk == VK_ESCAPE.0 {
+                if is_first_press {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        if !parent.0.is_null() {
+                            let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(2), LPARAM(0));
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_KEYDOWN
+                && wparam.0 == ('A' as usize)
+                && GetKeyState(0x11) < 0
+                && GetKeyState(0x12) >= 0
+                && GetKeyState(0x10) >= 0
+            {
+                let _ = SendMessageW(hwnd, EM_SETSEL_MSG, WPARAM(0), LPARAM(-1isize));
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR | WM_SYSCHAR => {
+            if msg == WM_SYSCHAR {
+                if matches!(wparam.0, 0x0D | 0x0A) {
+                    return LRESULT(0);
+                }
+            } else if matches!(wparam.0, 0x0D | 0x0A | 0x1B | 0x01) {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    let orig = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if orig != 0 {
+        let orig_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(orig);
+        CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn percent_encode_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() * 2);
+    for &b in q.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || host.contains('@')
+    {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    (2..=12).contains(&last_label.len()) && last_label.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// Resolves browser omnibox input into either a normalized `http://`/`https://` URL
+/// or a safe Google Search URL (`https://www.google.com/search?q=...`).
+/// Unknown or dangerous schemes (`javascript:`, `data:`, `file:`) always fall back to Google Search.
+pub fn resolve_omnibox_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let google = |q: &str| -> String {
+        format!("https://www.google.com/search?q={}", percent_encode_query(q.trim()))
+    };
+    if trimmed.starts_with("? ") {
+        let q = trimmed[2..].trim();
+        return if q.is_empty() { None } else { Some(google(q)) };
+    }
+    if trimmed.as_bytes().len() > 2 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"g ") {
+        let q = trimmed[2..].trim();
+        return if q.is_empty() { None } else { Some(google(q)) };
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Some(google(trimmed));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed[8..]
+        } else {
+            &trimmed[7..]
+        };
+        let auth = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+        return if !auth.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            Some(google(trimmed))
+        };
+    }
+
+    let authority = trimmed.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if let Some((left, right)) = authority.split_once(':') {
+        // Reject explicit non-HTTP(S) schemes (javascript:, data:, file:, edge:, etc.) into Google Search,
+        // while still accepting host:port (localhost:3000, 127.0.0.1:8080, example.com:8443).
+        if right.is_empty() || right.parse::<u16>().ok().filter(|&p| p >= 1).is_none() {
+            return Some(google(trimmed));
+        }
+        if left.eq_ignore_ascii_case("localhost") || left.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Some(format!("http://{trimmed}"));
+        }
+        if is_valid_domain_host(left) {
+            return Some(format!("https://{trimmed}"));
+        }
+        return Some(google(trimmed));
+    }
+
+    if authority.eq_ignore_ascii_case("localhost")
+        || authority.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return Some(format!("http://{trimmed}"));
+    }
+    if is_valid_domain_host(authority) {
+        return Some(format!("https://{trimmed}"));
+    }
+    Some(google(trimmed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omnibox_resolves_urls_local_hosts_and_google_searches_safely() {
+        assert_eq!(resolve_omnibox_input("   "), None);
+        assert_eq!(
+            resolve_omnibox_input("https://github.com/rust-lang/rust"),
+            Some("https://github.com/rust-lang/rust".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("https://youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("localhost:3000/api"),
+            Some("http://localhost:3000/api".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("192.168.1.1:8080"),
+            Some("http://192.168.1.1:8080".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("tin tức công nghệ"),
+            Some("https://www.google.com/search?q=tin%20t%E1%BB%A9c%20c%C3%B4ng%20ngh%E1%BB%87".to_string())
+        );
+        // Multi-byte UTF-8 leading characters must never panic on char boundary checks!
+        assert_eq!(
+            resolve_omnibox_input("ảnh đẹp"),
+            Some("https://www.google.com/search?q=%E1%BA%A3nh%20%C4%91%E1%BA%B9p".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("ở"),
+            Some("https://www.google.com/search?q=%E1%BB%9F".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("🔥rust"),
+            Some("https://www.google.com/search?q=%F0%9F%94%A5rust".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("g github.com"),
+            Some("https://www.google.com/search?q=github.com".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("? rust webview2"),
+            Some("https://www.google.com/search?q=rust%20webview2".to_string())
+        );
+        // Dangerous/unknown schemes & decimal numbers must become safe Google Search queries!
+        assert_eq!(
+            resolve_omnibox_input("javascript:alert(1)"),
+            Some("https://www.google.com/search?q=javascript%3Aalert%281%29".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("file:///C:/Windows/System32"),
+            Some("https://www.google.com/search?q=file%3A%2F%2F%2FC%3A%2FWindows%2FSystem32".to_string())
+        );
+        assert_eq!(
+            resolve_omnibox_input("3.14"),
+            Some("https://www.google.com/search?q=3.14".to_string())
+        );
+    }
 
     #[test]
     fn friendly_web_tab_label_does_not_mislabel_facebook_as_messenger() {
