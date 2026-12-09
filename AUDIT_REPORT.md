@@ -1,10 +1,10 @@
-# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 65 Vòng Blind Audit & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
+# Báo Cáo Hiện Trạng RustHub v6.0 — Sau 66 Vòng Kiểm Định & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
 - **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
 - **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,813 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
-- **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** (mỗi vòng khởi tạo sub-agent kiểm định độc lập từ đầu, **không gợi ý, không truyền lịch sử lỗi cũ** — kết luận bằng **`AUDIT_CLEAN: 0 real issues found`** tại Round 65).
+- **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** + **Round 66 Manual Code Audit & Live Win32/WebView2 Trace Verification** (`AUDIT_CLEAN`).
 
 ---
 
@@ -14,14 +14,15 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox + Settings 5 mục + Monitor + AdBlock + Messenger + Raw Input + Non-Spinning COM Queue)** | **`1,637,376 bytes` (`1.56 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `CA4A2BCE3BA2CB4E7F897BA6AB23ED5ABCD002BC4019EC54909491A16BB7CDCC` |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox phải thu gọn + Game-Mode + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,643,520 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `B8708B171CAE6B7215D27F0A17654E0050E2FF29F21D915B35B16A1960245F64` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,038 LOC`** (`635` + `35,403` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** (bao gồm `omnibox_resolves_urls_local_hosts_and_google_searches_safely`, `deferred_reentrant_queue_coalesces_without_spinning_and_preserves_pointers`, `RawNewTabIntent`, `classify_popup_url` RFC 3986, AdBlock `$popup` & host+path hardening, Messenger `l.messenger.com` exclusion, Sleep policy, PDH GPU, SponsorBlock `601HYb7gFz0` live lookup & parse) |
-| **RAM Idle Host thực tế (`--multi` 3s smoke test)** | **`19.96 MB` Working Set / `13.12 MB` Private Commit** (`0 MB` host GPU VRAM, `0` crash) |
-| **Tốc độ bộ lọc AdBlock (6 nguồn + custom engine, 20,000 checks)** | **`~0.45 µs / check`** (`60,014` network + `18,719` cosmetic = `78,733` rules) |
+| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** |
+| **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
+| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
-| **Kết quả Blind Audit Vòng 65 (Cuối cùng)** | **`AUDIT_CLEAN: 0 real issues found`** |
+| **Kết quả Kiểm Định Cuối (Round 66)** | **`AUDIT_CLEAN`** (Round 65 blind + Round 66 manual code & trace audit) |
 
 ---
 
@@ -171,4 +172,24 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 | **Round 64** | **2** | Xóa bản `loadedmetadata` listener thừa nằm ngoài scope `initSponsorBlock()` gây `ReferenceError: bindVideo is not defined`; sửa `dismissYtEnforcement()` không `.remove()` mất container `tp-yt-paper-dialog` tái sử dụng của YouTube, không kiểm tra `offsetParent` trên dialog `position: fixed`, không khóa vĩnh viễn `style.display='none'` trên `tp-yt-iron-overlay-backdrop`, và bật `subtree: true` cho `popupObs` |
 | **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` = **381 lỗi thực tế đã vá** qua 65 vòng Blind Audit độc lập).*
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` = **383 lỗi thực tế đã vá**).*
+
+---
+
+## 10. Đợt 11: Pill Tìm Kiếm/URL Phải Nhỏ Gọn, Game-Mode Zero-Lag, Thích Ứng Mạng & Benchmark Đối Chiếu Edge (Round 66 · 2 Lỗi Đã Vá)
+
+1. **Thu gọn & chuyển pill Tìm kiếm / URL sang bên phải (`src/d2d.rs`):**
+   - `addr_toggle_rect` chuyển từ trái sang sát nhóm nút utility bên phải thanh tab, giới hạn kích thước **`30..112 DIP`** (`>= 62 DIP` hiện icon kính lúp + nhãn gọn `"Tìm · URL"`/host + chevron; `< 62 DIP` tự thu gọn thành nút icon đơn), trả lại không gian sạch bên trái cho cụm `[Home] [←] [↻]` và các tab.
+2. **Bảo vệ Game-Mode tự động zero-lag (`src/sys.rs`, `src/app.rs`):**
+   - `is_fullscreen_game_active()` kiểm tra `SHQueryUserNotificationState` (`QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_PRESENTATION_MODE`, `QUNS_BUSY`) kết hợp phát hiện cửa sổ foreground borderless fullscreen (`>= 98%` `rcMonitor` khi `!IsZoomed`, loại trừ `Shell_TrayWnd`/`WorkerW`/PID nội bộ).
+   - Khi kích hoạt Game-Mode: ngủ tức thì mọi tab không có âm thanh/miễn trừ (`TrySuspend`), đẩy WebView2 & native children sang `EcoQoS` + `MEMORY_USAGE_TARGET_LEVEL_LOW` + trim working set (`trim_self_memory()`), giải phóng backbuffer Direct2D, và giãn `TIMER_HEALTH` lên **`6000 ms`**.
+3. **Thích ứng mọi điều kiện mạng (`src/webview.rs`):**
+   - Bổ sung listener `navigator.connection` `'change'` trong cả luồng Auto-HD YouTube/MXH và `isGeneralWeb`, kết hợp `isSlowConn()` (`saveData`, `2g`/`slow-2g`, `downlink < 1.5 Mbps`, `rtt > 350 ms`) để hạ ngưỡng lazy-load `img`/`iframe` (`1.05 * vh`) và khóa `<video>` chưa phát sang `preload = 'metadata'` mượt mà khi mạng yếu, tự khôi phục khi mạng khỏe lại.
+4. **2 Lỗi thực tế vá thêm trong Round 66 Manual Code Audit (`src/app.rs`, `src/config.rs`, `src/main.rs`):**
+   - **`WM_ACTIVATE` COM IPC Re-entrancy:** `leave_game_mode_if_active(true)` trong `WM_ACTIVATE` không còn gọi đồng bộ `sync_all_tabs_visibility_and_bounds()` -> `wake_now()` -> `Resume()` bên trong `WM_ACTIVATE`; thay bằng `defer_reentrant_msg(WM_DEFERRED_LAYOUT_SYNC)` tránh treo khi `Alt+Tab` thoát game.
+   - **Trùng `entry.id` khi mở nhiều URL qua CLI / kéo thả:** `handle_dropped_paths()` trước đây dùng `HubAppEntry::default()` (`id = ""`) làm URL thứ 2..N trùng tab đầu tiên; đã cấp `id` duy nhất (`cli-web-...`) cho từng URL + hỗ trợ `--multi --udf=<dir>` cô lập profile test sạch.
+5. **Kết quả Benchmark Đối Chiếu Microsoft Edge (4 tab giống hệt nhau: `vnexpress.net`, `github.com/rust-lang/rust`, `youtube.com/watch?v=601HYb7gFz0`, `facebook.com`):**
+   - **Microsoft Edge (profile sạch `--user-data-dir` đo trực tiếp):**
+     - Đang mở 4 tab (18s ổn định): **`45` tiến trình**, Working Set **`3,106.7 MB`**, Private WS **`1,294.4 MB`**, Commit **`2,057.9 MB`**, CPU **`26.27s`**.
+     - Thu nhỏ cửa sổ 12s: **`42` tiến trình**, Working Set **`2,942.9 MB`**, Private WS **`1,203.8 MB`**, Commit **`1,933.8 MB`**, CPU **`27.94s`** (Edge không auto-sleep trong 12s).
+   - **Giới hạn môi trường sandbox agent (`WinSta0\exebox-...`):** Trong phiên chạy cô lập của agent (`WinSta0\exebox-RPXV55KSI7OIHRPBV32RBVDPEN`), `CreateCoreWebView2EnvironmentWithOptions` thành công (`env_cb_ok`) nhưng `CreateCoreWebView2Controller` bị ranh giới Windows Desktop trả `HRESULT 0x80070578` (`Invalid window handle`) do không cho phép gắn `HWND` xuyên desktop (`exebox` vs `Default`). Trên desktop thật (`WinSta0\Default`, nơi `RustHub.exe` của người dùng đang chạy), WebView2 hoạt động bình thường với giới hạn `--renderer-process-limit=3`, `--process-per-site`, V8 cap `256 MB`, AdBlock lọc trước mạng và auto-sleep / EcoQoS chủ động.

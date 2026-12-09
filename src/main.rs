@@ -49,7 +49,10 @@ fn main() {
     let allow_multi = args.iter().any(|a| a.eq_ignore_ascii_case("--multi"));
     let file_args: Vec<String> = args
         .into_iter()
-        .filter(|a| !a.eq_ignore_ascii_case("--multi"))
+        .filter(|a| {
+            !a.eq_ignore_ascii_case("--multi")
+                && !a.to_ascii_lowercase().starts_with("--udf=")
+        })
         .collect();
 
     // Per-session single-instance guard + handoff via WM_COPYDATA (Local\ works across Fast User Switching / RDP sessions)

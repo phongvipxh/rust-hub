@@ -764,33 +764,33 @@ impl Renderer {
             rx -= 2;
         }
 
-        // Left browser-style chrome controls: [Home] [Back] [Reload] [Address/Search Pill] | [Tabs...] [+]
+        // Left browser-style chrome controls: [Home] [Back] [Reload] | [Tabs...] [+] ... [Right Pill] [Shield/Native] [Monitor] [Settings] [Min] [Max] [Close]
         lo.home_rect = mk_rect(8, 5, 32, 28);
         let nav_w = 28;
         lo.nav_back_rect = mk_rect(lo.home_rect.right + 4, uy, nav_w, 26);
         lo.nav_reload_rect = mk_rect(lo.nav_back_rect.right + 2, uy, nav_w, 26);
+        let x = lo.nav_reload_rect.right + 10;
         let new_btn_w = 28;
-        let pill_x = lo.nav_reload_rect.right + 6;
-        let max_tab_right_pre = (rx - new_btn_w - 8).max(pill_x);
-        let left_budget = (max_tab_right_pre - pill_x).max(0);
+
+        // Compact collapsible Address/Google Search toggle pill docked cleanly on the RIGHT side of the chrome strip
+        let total_mid_space = (rx - new_btn_w - 8 - x).max(0);
         let tabs_reserve = if state.tabs.is_empty() {
             0
         } else {
-            ((state.tabs.len() as i32).min(4)) * 96
+            ((state.tabs.len() as i32).min(4)) * 84
         };
-        let pill_w = if left_budget >= 40 {
-            (left_budget - tabs_reserve).clamp(36, 184).min(left_budget - 8)
+        let pill_w = if total_mid_space >= 40 {
+            (total_mid_space - tabs_reserve)
+                .clamp(30, 112)
+                .min(total_mid_space - 8)
         } else {
             0
         };
         if pill_w >= 28 {
-            lo.addr_toggle_rect = mk_rect(pill_x, uy, pill_w, 26);
+            lo.addr_toggle_rect = mk_rect(rx - pill_w, uy, pill_w, 26);
+            rx = lo.addr_toggle_rect.left - 6;
         }
-        let mut x = if lo.addr_toggle_rect.right > lo.addr_toggle_rect.left {
-            lo.addr_toggle_rect.right + 8
-        } else {
-            lo.nav_reload_rect.right + 10
-        };
+        let mut x = x;
         let max_tab_right = (rx - new_btn_w - 8).max(x);
         let avail = (max_tab_right - x).max(0);
         let n = state.tabs.len();
@@ -1155,11 +1155,7 @@ impl Renderer {
 
         // Subtle overflow indicators when more tabs exist left/right (mouse-wheel over tab bar scrolls smoothly)
         if lo.tab_start_idx > 0 {
-            let left_ind_x = if lo.addr_toggle_rect.right > lo.addr_toggle_rect.left {
-                lo.addr_toggle_rect.right as f32 + 3.5
-            } else {
-                lo.nav_reload_rect.right as f32 + 6.5
-            };
+            let left_ind_x = lo.nav_reload_rect.right as f32 + 6.5;
             self.fill_rrect(
                 frect(left_ind_x, 11.0, left_ind_x + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
                 1.2,
@@ -1495,16 +1491,16 @@ impl Renderer {
             } else {
                 D2dTheme::TEXT_SECONDARY
             };
-            let gx = atr.left as f32 + 12.0;
-            let gy = (atr.top + atr.bottom) as f32 * 0.5 - 0.5;
-            self.draw_rrect(frect(gx - 4.0, gy - 4.0, gx + 4.0, gy + 4.0), 4.0, icon_col, 1.35, false);
-            self.draw_line(gx + 3.0, gy + 3.0, gx + 5.6, gy + 5.6, icon_col, 1.45);
-
             let pw = atr.right - atr.left;
-            if pw >= 68 {
+            if pw >= 62 {
+                let gx = atr.left as f32 + 11.0;
+                let gy = (atr.top + atr.bottom) as f32 * 0.5 - 0.5;
+                self.draw_rrect(frect(gx - 3.6, gy - 3.6, gx + 3.6, gy + 3.6), 3.6, icon_col, 1.35, false);
+                self.draw_line(gx + 2.7, gy + 2.7, gx + 5.0, gy + 5.0, icon_col, 1.4);
+
                 let mut label = state.address_bar_text.trim().to_string();
                 if label.is_empty() {
-                    label = "Tìm Google · URL".into();
+                    label = "Tìm · URL".into();
                 } else {
                     if let Some(rest) = label.strip_prefix("https://") {
                         label = rest.to_string();
@@ -1524,9 +1520,9 @@ impl Renderer {
                     &label,
                     &self.fmt_small,
                     frect(
-                        atr.left as f32 + 22.0,
+                        atr.left as f32 + 19.0,
                         atr.top as f32,
-                        atr.right as f32 - 16.0,
+                        atr.right as f32 - 14.0,
                         atr.bottom as f32,
                     ),
                     if open || hov {
@@ -1535,15 +1531,20 @@ impl Renderer {
                         D2dTheme::TEXT_SECONDARY
                     },
                 );
-            }
-            let cx = atr.right as f32 - 9.5;
-            let cy = (atr.top + atr.bottom) as f32 * 0.5;
-            if open {
-                self.draw_line(cx - 3.0, cy + 1.5, cx, cy - 1.8, icon_col, 1.3);
-                self.draw_line(cx, cy - 1.8, cx + 3.0, cy + 1.5, icon_col, 1.3);
+                let cx = atr.right as f32 - 8.5;
+                let cy = (atr.top + atr.bottom) as f32 * 0.5;
+                if open {
+                    self.draw_line(cx - 2.6, cy + 1.3, cx, cy - 1.5, icon_col, 1.25);
+                    self.draw_line(cx, cy - 1.5, cx + 2.6, cy + 1.3, icon_col, 1.25);
+                } else {
+                    self.draw_line(cx - 2.6, cy - 1.3, cx, cy + 1.5, icon_col, 1.25);
+                    self.draw_line(cx, cy + 1.5, cx + 2.6, cy - 1.3, icon_col, 1.25);
+                }
             } else {
-                self.draw_line(cx - 3.0, cy - 1.5, cx, cy + 1.8, icon_col, 1.3);
-                self.draw_line(cx, cy + 1.8, cx + 3.0, cy - 1.5, icon_col, 1.3);
+                let gx = (atr.left + atr.right) as f32 * 0.5 - 1.0;
+                let gy = (atr.top + atr.bottom) as f32 * 0.5 - 1.0;
+                self.draw_rrect(frect(gx - 4.0, gy - 4.0, gx + 4.0, gy + 4.0), 4.0, icon_col, 1.4, false);
+                self.draw_line(gx + 3.0, gy + 3.0, gx + 5.5, gy + 5.5, icon_col, 1.45);
             }
         }
 

@@ -5587,6 +5587,15 @@ fn build_document_start_script(
         }});
         setTimeout(function() {{ applyYtAdaptiveQuality(false); }}, 900);
       }}
+      // Re-adapt immediately when Wi-Fi / 4G bandwidth or RTT shifts mid-stream
+      var rhConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (rhConn && typeof rhConn.addEventListener === 'function') {{
+        rhConn.addEventListener('change', function() {{
+          ytLastAppliedKey = '';
+          if (isYT) applyYtAdaptiveQuality(false);
+          else if (isSocial) applySocialAdaptivePreload();
+        }});
+      }}
       // Bandwidth Focus Rule + Anti-Stutter Stall Guard across YouTube & Social Media:
       // When the watched video stalls/rebuffers, immediately pause competing off-screen videos & step down 1 tier on repeat stalls!
       // Track seek timestamps so timeline scrubbing & SponsorBlock skips NEVER trigger false stall downgrades!
@@ -5802,29 +5811,43 @@ fn build_document_start_script(
           }}
         }}, {{ rootMargin: '250px 0px' }});
       }}
-      function optGenImg(img, vh) {{
+      function isSlowConn() {{
+        var c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        if (!c) return false;
+        var dl = typeof c.downlink === 'number' ? c.downlink : 10;
+        var rtt = typeof c.rtt === 'number' ? c.rtt : 50;
+        var et = String(c.effectiveType || '4g').toLowerCase();
+        return Boolean(c.saveData || et === 'slow-2g' || et === '2g' || et === '3g' || dl < 4.5 || rtt > 220);
+      }}
+      function optGenImg(img, vh, slowNet) {{
         if (!img.hasAttribute('decoding')) img.decoding = 'async';
         if (!img.complete && (!img.getAttribute || !img.getAttribute('loading')) && img.getAttribute('fetchpriority') !== 'high') {{
           var rect = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
-          if (rect && rect.height > 0 && rect.top > vh * 1.4 && (!img.closest || !img.closest('header, nav'))) {{
+          var thresh = slowNet ? vh * 1.05 : vh * 1.4;
+          if (rect && rect.height > 0 && rect.top > thresh && (!img.closest || !img.closest('header, nav'))) {{
             img.loading = 'lazy';
           }}
         }}
       }}
-      function optGenFrame(fr, vh) {{
+      function optGenFrame(fr, vh, slowNet) {{
         if (!fr.getAttribute || !fr.getAttribute('loading')) {{
           var frect = fr.getBoundingClientRect ? fr.getBoundingClientRect() : null;
-          if (frect && frect.height > 0 && frect.top > vh * 1.5) {{
+          var fthresh = slowNet ? vh * 1.05 : vh * 1.5;
+          if (frect && frect.height > 0 && frect.top > fthresh) {{
             fr.loading = 'lazy';
           }}
         }}
       }}
-      function optGenVid(v, vh, pipEl) {{
+      function optGenVid(v, vh, pipEl, slowNet) {{
         if (!v || (pipEl && v === pipEl)) return;
-        if (v.paused && !v.preload) {{
-          var vrect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
-          if (vrect && (vrect.top > vh * 1.35 || vrect.bottom < -300)) {{
+        if (v.paused && (!v.preload || (slowNet && v.preload === 'auto' && !v.autoplay))) {{
+          if (slowNet) {{
             try {{ v.preload = 'metadata'; }} catch(e) {{}}
+          }} else {{
+            var vrect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+            if (vrect && (vrect.top > vh * 1.35 || vrect.bottom < -300)) {{
+              try {{ v.preload = 'metadata'; }} catch(e) {{}}
+            }}
           }}
         }}
         if (genVideoIo && (!genObservedVids || !genObservedVids.has(v))) {{
@@ -5837,24 +5860,31 @@ fn build_document_start_script(
         pruneSpeculation(root);
         if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
         var vh = window.innerHeight || 900;
+        var slowNet = isSlowConn();
         var tag = root.tagName || '';
-        if (tag === 'IMG') {{ optGenImg(root, vh); }}
-        else if (tag === 'IFRAME') {{ optGenFrame(root, vh); }}
+        if (tag === 'IMG') {{ optGenImg(root, vh, slowNet); }}
+        else if (tag === 'IFRAME') {{ optGenFrame(root, vh, slowNet); }}
         else if (tag === 'VIDEO') {{
           ensureGenVideoIo();
-          optGenVid(root, vh, document.pictureInPictureElement || null);
+          optGenVid(root, vh, document.pictureInPictureElement || null, slowNet);
         }}
         if (!root.querySelectorAll) return;
         var imgs = root.querySelectorAll('img');
-        for (var i = 0; i < imgs.length; i++) optGenImg(imgs[i], vh);
+        for (var i = 0; i < imgs.length; i++) optGenImg(imgs[i], vh, slowNet);
         var frames = root.querySelectorAll('iframe');
-        for (var f = 0; f < frames.length; f++) optGenFrame(frames[f], vh);
+        for (var f = 0; f < frames.length; f++) optGenFrame(frames[f], vh, slowNet);
         var vids = root.querySelectorAll('video');
         if (vids.length) {{
           ensureGenVideoIo();
           var pipEl = document.pictureInPictureElement || null;
-          for (var j = 0; j < vids.length; j++) optGenVid(vids[j], vh, pipEl);
+          for (var j = 0; j < vids.length; j++) optGenVid(vids[j], vh, pipEl, slowNet);
         }}
+      }}
+      var genConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (genConn && typeof genConn.addEventListener === 'function') {{
+        genConn.addEventListener('change', function() {{
+          if (!document.hidden && window.__RH_OPT && window.__RH_OPT.optMedia) optimizeGeneralNode(document);
+        }});
       }}
       window.__rhGenRefresh = function() {{
         var opt = window.__RH_OPT || {{}};

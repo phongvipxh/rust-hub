@@ -60,16 +60,18 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHAppBarMessage, SetCurrentProcessExplicitAppUserModelID, ShellLink, ABE_BOTTOM,
-    ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA,
-    SLGP_UNCPRIORITY,
+    IShellLinkW, SHAppBarMessage, SHQueryUserNotificationState,
+    SetCurrentProcessExplicitAppUserModelID, ShellLink, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP,
+    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SLGP_UNCPRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetClassNameW, GetClientRect,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsWindow, PostMessageW, SendMessageTimeoutW, SetWindowLongPtrW, FLASHWINFO,
-    FLASHW_TIMERNOFG, FLASHW_TRAY, GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE,
-    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE, WM_NULL,
+    EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetAncestor, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetWindowLongPtrW, FLASHWINFO,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG,
+    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CLOSE, WM_MOUSEMOVE, WM_NULL,
 };
 
 pub const DWMWCP_DEFAULT: u32 = 0;
@@ -1696,6 +1698,92 @@ pub fn flash_taskbar_subtle(hwnd: HWND) {
 #[allow(unused_variables)]
 pub fn lresult_zero() -> LRESULT {
     LRESULT(0)
+}
+
+/// Detects whether a third-party fullscreen or borderless-fullscreen game/application currently occupies
+/// the user's screen so RustHub can immediately yield GPU VRAM, CPU, and RAM during gaming.
+/// Explicitly ignores RustHub itself, docked/owned windows, and standard Windows desktop/shell hosts.
+pub fn is_fullscreen_game_active(hub_hwnd: HWND, own_pids: &[u32]) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindow(fg).as_bool() || IsIconic(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        if !hub_hwnd.0.is_null()
+            && (fg == hub_hwnd
+                || IsChild(hub_hwnd, fg).as_bool()
+                || GetAncestor(fg, GA_ROOTOWNER) == hub_hwnd)
+        {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid != 0 && (fg_pid == GetCurrentProcessId() || own_pids.contains(&fg_pid)) {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(fg, &mut cls_buf);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "NotifyIconOverflowWindow"
+                    | "MultitaskingViewFrame"
+            ) {
+                return false;
+            }
+        }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
+            if state == QUNS_BUSY {
+                return true;
+            }
+        }
+
+        // Borderless-fullscreen games often leave QUNS_ACCEPTS_NOTIFICATIONS while covering >=98% of rcMonitor.
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if hmon.0.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+        let ww = wr.right - wr.left;
+        let wh = wr.bottom - wr.top;
+        if ww >= (mw * 98) / 100
+            && wh >= (mh * 98) / 100
+            && wr.left <= mi.rcMonitor.left + 8
+            && wr.top <= mi.rcMonitor.top + 8
+            && !IsZoomed(fg).as_bool()
+        {
+            // Exclude normal maximized desktop windows that have a standard caption bar
+            let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            const WS_CAPTION_BITS: u32 = 0x00C0_0000; // WS_BORDER | WS_DLGFRAME
+            if (style & WS_CAPTION_BITS) != WS_CAPTION_BITS {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

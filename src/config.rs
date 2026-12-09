@@ -342,7 +342,29 @@ impl HubConfig {
         Self::config_dir().join("config.json")
     }
 
+    pub fn multi_udf_override() -> Option<PathBuf> {
+        if !std::env::args().any(|a| a.eq_ignore_ascii_case("--multi")) {
+            return None;
+        }
+        if let Some(arg) = std::env::args().find(|a| a.to_ascii_lowercase().starts_with("--udf=")) {
+            let trimmed = arg[6..].trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(udf) = std::env::var("RUSTHUB_MULTI_UDF") {
+            let trimmed = udf.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        None
+    }
+
     pub fn shared_webview_data_dir() -> PathBuf {
+        if let Some(p) = Self::multi_udf_override() {
+            return p;
+        }
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(local).join("RustHub").join("SharedWebView2")
     }

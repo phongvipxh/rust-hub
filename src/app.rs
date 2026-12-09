@@ -555,6 +555,7 @@ pub struct HubApp {
     last_unread_total: u32,
     last_hide_or_switch: Option<Instant>,
     was_minimized: bool,
+    is_game_mode: bool,
 
     // Worker events
     tx: Sender<StoreEvent>,
@@ -772,6 +773,7 @@ impl HubApp {
                 last_unread_total: 0,
                 last_hide_or_switch: None,
                 was_minimized: false,
+                is_game_mode: false,
                 tx,
                 rx,
                 fg_hook,
@@ -816,15 +818,18 @@ impl HubApp {
                     );
                 }
                 a.refresh_ram_text();
-                let startup_apps: Vec<HubAppEntry> = a
-                    .config
-                    .apps
-                    .iter()
-                    .filter(|x| x.open_on_startup)
-                    .cloned()
-                    .collect();
-                for entry in startup_apps {
-                    a.open_or_focus_app(&entry);
+                let isolated_multi_udf = HubConfig::multi_udf_override().is_some();
+                if !isolated_multi_udf {
+                    let startup_apps: Vec<HubAppEntry> = a
+                        .config
+                        .apps
+                        .iter()
+                        .filter(|x| x.open_on_startup)
+                        .cloned()
+                        .collect();
+                    for entry in startup_apps {
+                        a.open_or_focus_app(&entry);
+                    }
                 }
                 if !startup_args.is_empty() {
                     a.handle_dropped_paths(&startup_args);
@@ -1148,6 +1153,9 @@ impl HubApp {
     fn update_health_timer(&mut self) {
         let want_ms = if self.tabs.is_empty() {
             0u32
+        } else if self.is_game_mode {
+            // Game-Mode ultra-low wakeup cadence -> near-zero Hub overhead while gaming!
+            6000u32
         } else if self.is_hub_visible_and_unminimized() {
             1600u32
         } else {
@@ -2151,6 +2159,14 @@ impl HubApp {
         for p in paths {
             if p.starts_with("http://") || p.starts_with("https://") {
                 let mut entry = HubAppEntry::default();
+                entry.id = format!(
+                    "cli-web-{}-{}",
+                    self.tabs.len(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                );
                 entry.name = p.replace("https://", "").replace("http://", "").replace("www.", "");
                 entry.web_url = p.clone();
                 entry.category = "Social".into();
@@ -2667,11 +2683,62 @@ impl HubApp {
         }
     }
 
+    fn detect_game_mode(&self) -> bool {
+        let mut own_pids: Vec<u32> = Vec::with_capacity(self.tabs.len() + 2);
+        let bpid = self.web_engine.browser_pid();
+        if bpid != 0 {
+            own_pids.push(bpid);
+        }
+        for t in &self.tabs {
+            if !t.is_web() && t.child_pid != 0 {
+                own_pids.push(t.child_pid);
+            }
+        }
+        crate::sys::is_fullscreen_game_active(self.hwnd, &own_pids)
+    }
+
+    fn leave_game_mode_if_active(&mut self, defer_sync: bool) {
+        if !self.is_game_mode {
+            return;
+        }
+        self.is_game_mode = false;
+        restore_pid_normal_fast(self.web_engine.browser_pid());
+        self.update_health_timer();
+        if !self.tabs.is_empty() {
+            if defer_sync {
+                defer_reentrant_msg(self.hwnd, WM_DEFERRED_LAYOUT_SYNC, WPARAM(0), LPARAM(0));
+            } else {
+                self.sync_all_tabs_visibility_and_bounds();
+            }
+        }
+        self.schedule_web_and_child_efficiency();
+        self.invalidate();
+    }
+
     fn on_health_tick(&mut self) {
         self.health_tick_count = self.health_tick_count.wrapping_add(1);
-        self.update_health_timer();
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
+        let game_now = if self.modal_open || (vis && self.is_hub_or_child_foreground()) {
+            false
+        } else {
+            self.detect_game_mode()
+        };
+        let entered_game = !self.is_game_mode && game_now;
+        if entered_game {
+            self.is_game_mode = true;
+            if self.address_bar_open {
+                self.collapse_address_bar(false);
+            }
+            if let Some(ref mut r) = self.renderer {
+                r.release_backbuffer();
+            }
+            trim_self_memory();
+        } else if self.is_game_mode && !game_now {
+            self.leave_game_mode_if_active(false);
+        }
+        self.update_health_timer();
+        let eff_vis = vis && !self.is_game_mode;
 
         // Offload WASAPI audio enumeration & Toolhelp32 snapshot to ONE persistent parked worker thread
         // (zero per-tick OS thread creation / DLL_THREAD_ATTACH churn and zero UI-thread audio endpoint stalls!)
@@ -2703,7 +2770,7 @@ impl HubApp {
             if unhidden_tab_idx.is_none() && t.check_self_unhidden(vis) {
                 unhidden_tab_idx = Some(i);
             }
-            if t.poll_health(cs, vis) {
+            if t.poll_health(cs, eff_vis) {
                 changed = true;
             }
             let was_sleeping = t.is_sleeping;
@@ -2712,11 +2779,24 @@ impl HubApp {
                 self.cached_proc_map.as_ref(),
                 false,
                 allow_auto_sleep,
-                vis,
+                eff_vis,
                 &[],
                 shared_wv2_audio,
                 sleep_cfg,
             );
+            if entered_game
+                && allow_auto_sleep
+                && !t.is_sleeping
+                && t.state == TabState::Embedded
+                && !t.app.is_sleep_exempt()
+            {
+                let protect_media = t.app.should_protect_media(sleep_cfg.never_with_media);
+                if !(protect_media && t.is_audible_for_sleep(shared_wv2_audio))
+                    && t.sleep_now_internal(true, false, protect_media)
+                {
+                    changed = true;
+                }
+            }
             if t.uses_shared_child_wv2 && t.is_sleeping != was_sleeping {
                 shared_child_sleep_changed = true;
             }
@@ -2727,7 +2807,9 @@ impl HubApp {
                 newly_audio_idx = Some(i);
             }
         }
-        if shared_child_sleep_changed {
+        if entered_game {
+            self.schedule_web_and_child_efficiency_now();
+        } else if shared_child_sleep_changed {
             self.schedule_web_and_child_efficiency();
         }
 
@@ -4907,7 +4989,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         }
                         let cc = app.content_client_rect();
                         let cs = app.content_screen_rect();
-                        let vis = app.is_hub_visible_and_unminimized();
+                        let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                         let share = app.config.share_child_webview2_data;
                         let a = &mut *app;
                         a.tabs[ti].launch_or_attach(hub_hwnd, cc, cs, vis, share, &a.web_engine);
@@ -4947,7 +5029,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     });
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
-                let vis = app.is_hub_visible_and_unminimized();
+                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                 // Select target tab active BEFORE attaching so attach_native_window skips background throttle/trim/hide flicker!
                 let idx = if let Some(existing_i) = app.tabs.iter().position(|t| t.app.id == entry.id) {
                     app.tabs[existing_i].detach(true);
@@ -5766,24 +5848,29 @@ unsafe fn hub_wnd_proc_inner(
                 if act == 0 {
                     app.hide_tab_preview();
                     app.tooltip.hide();
-                } else if !minimized
-                    && !app.modal_open
-                    && app.is_hub_visible_and_unminimized()
-                    && app.active_tab.is_some()
-                {
-                    if act == 1 {
-                        // Alt+Tab / taskbar / keyboard activation (WA_ACTIVE == 1): force unborrowed focus handoff!
-                        app.request_deferred_focus();
-                    } else if act == 2
-                        && app
-                            .active_tab
-                            .and_then(|i| app.tabs.get(i))
-                            .map(|t| t.is_web())
-                            .unwrap_or(false)
+                } else {
+                    if !minimized {
+                        app.leave_game_mode_if_active(true);
+                    }
+                    if !minimized
+                        && !app.modal_open
+                        && app.is_hub_visible_and_unminimized()
+                        && app.active_tab.is_some()
                     {
-                        // WA_CLICKACTIVE == 2 on WebView2: restore focus ONLY if keyboard focus ended up stranded on
-                        // hub_hwnd (titlebar/border/chrome click), never stomping direct clicks into WebView2 or tab drags!
-                        app.request_deferred_focus_if_hub_focused();
+                        if act == 1 {
+                            // Alt+Tab / taskbar / keyboard activation (WA_ACTIVE == 1): force unborrowed focus handoff!
+                            app.request_deferred_focus();
+                        } else if act == 2
+                            && app
+                                .active_tab
+                                .and_then(|i| app.tabs.get(i))
+                                .map(|t| t.is_web())
+                                .unwrap_or(false)
+                        {
+                            // WA_CLICKACTIVE == 2 on WebView2: restore focus ONLY if keyboard focus ended up stranded on
+                            // hub_hwnd (titlebar/border/chrome click), never stomping direct clicks into WebView2 or tab drags!
+                            app.request_deferred_focus_if_hub_focused();
+                        }
                     }
                 }
                 if !app.modal_open {
@@ -5833,6 +5920,8 @@ unsafe fn hub_wnd_proc_inner(
                     // Dismiss TopMost tooltip & tab preview immediately on Alt+Tab / focus loss
                     app.hide_tab_preview();
                     app.tooltip.hide();
+                } else {
+                    app.leave_game_mode_if_active(false);
                 }
                 if !app.modal_open {
                     app.sync_hotkeys_for_foreground();
@@ -6307,7 +6396,7 @@ unsafe fn hub_wnd_proc_inner(
                 let msg_box = Box::from_raw(lparam.0 as *mut LaunchResultMsg);
                 let cc = app.content_client_rect();
                 let cs = app.content_screen_rect();
-                let vis = app.is_hub_visible_and_unminimized();
+                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                 let hub_fg = app.is_hub_or_child_foreground();
                 let modal_open = app.modal_open;
                 let dialog_open = app.dialog_open;
@@ -6600,7 +6689,7 @@ unsafe fn hub_wnd_proc_inner(
                 if app.torn_down {
                     return LRESULT(0);
                 }
-                let vis = app.is_hub_visible_and_unminimized();
+                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                 if trim_bg_now {
                     // Apply deferred background EcoQoS / Working Set trim to inactive native tabs after 15s idle (or minimize/tray)
                     for t in &mut app.tabs {
@@ -6757,7 +6846,7 @@ unsafe fn hub_wnd_proc_inner(
                 if snap.gen < app.audio_scan_gen {
                     return LRESULT(0);
                 }
-                let vis = app.is_hub_visible_and_unminimized();
+                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                 let a = &mut *app;
                 a.cached_audio_snap = snap.sessions;
                 a.cached_proc_map = snap.proc_map;
@@ -6974,7 +7063,7 @@ unsafe fn hub_wnd_proc_inner(
                         }
                     }
                     MONITOR_ACT_SLEEP_BG => {
-                        let vis = app.is_hub_visible_and_unminimized();
+                        let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
                         let global_protect_media = app.config.sleep_never_with_media;
                         let allow_hidden_active = app.config.sleep_when_hub_hidden;
                         let shared_wv2_audio = app.shared_wv2_audio_active;
