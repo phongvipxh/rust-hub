@@ -79,7 +79,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
     HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE,
     SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
@@ -432,6 +433,7 @@ const HK_WEB_FWD: i32 = 107;
 const HK_WEB_RELOAD: i32 = 108;
 const HK_MONITOR: i32 = 109;
 const HK_TAB_BASE: i32 = 110;
+const HK_FULLSCREEN: i32 = 120;
 
 pub enum StoreEvent {
     UpdateCheckDone {
@@ -488,8 +490,9 @@ pub struct HubApp {
     modal_open: bool,
     dialog_open: bool,
 
-    // HTML5 WebView2 Fullscreen state
+    // HTML5 WebView2 & Native App Fullscreen state
     is_web_fullscreen: bool,
+    is_native_fullscreen: bool,
     fs_slot_id: Option<u32>,
     pre_fs_style: isize,
     pre_fs_wp: WINDOWPLACEMENT,
@@ -712,6 +715,7 @@ impl HubApp {
                 modal_open: false,
                 dialog_open: false,
                 is_web_fullscreen: false,
+                is_native_fullscreen: false,
                 fs_slot_id: None,
                 pre_fs_style: 0,
                 pre_fs_wp: WINDOWPLACEMENT::default(),
@@ -863,8 +867,12 @@ impl HubApp {
         window_dpi_scale(self.hwnd)
     }
 
+    fn is_any_fullscreen(&self) -> bool {
+        self.is_web_fullscreen || self.is_native_fullscreen
+    }
+
     fn chrome_top_dip(&self) -> i32 {
-        if self.is_web_fullscreen {
+        if self.is_any_fullscreen() {
             0
         } else {
             D2dTheme::chrome_top_h(self.address_bar_open)
@@ -872,7 +880,7 @@ impl HubApp {
     }
 
     fn chrome_top_phys_h(&self) -> i32 {
-        if self.is_web_fullscreen {
+        if self.is_any_fullscreen() {
             0
         } else {
             ((D2dTheme::chrome_top_h(self.address_bar_open) as f32) * self.dpi_scale()).round()
@@ -914,7 +922,7 @@ impl HubApp {
     }
 
     fn content_border_pad(&self) -> i32 {
-        if self.is_maximized() || self.is_web_fullscreen {
+        if self.is_maximized() || self.is_any_fullscreen() {
             0
         } else {
             // DPI-scaled 4 DIP frame keeps left/right/bottom/corner frameless resize grips comfortable at 100-200% DPI
@@ -924,7 +932,7 @@ impl HubApp {
 
     fn content_client_rect(&self) -> RECT {
         let (w, h) = self.client_size();
-        if self.is_web_fullscreen {
+        if self.is_any_fullscreen() {
             return RECT {
                 left: 0,
                 top: 0,
@@ -939,6 +947,154 @@ impl HubApp {
             top: bar_h,
             right: (w - pad).max(pad + 1),
             bottom: (h - pad).max(bar_h + 1),
+        }
+    }
+
+    fn enter_fullscreen_chrome(&mut self) {
+        if self.address_bar_open {
+            self.collapse_address_bar(false);
+        }
+        self.hide_tab_preview();
+        self.tooltip.hide();
+        self.monitor.close_and_join();
+        unsafe {
+            if self.pre_fs_style == 0 {
+                self.pre_fs_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetWindowPlacement(self.hwnd, &mut wp);
+                self.pre_fs_wp = wp;
+            }
+            let mon = monitor_full_rect_for_window(self.hwnd);
+            set_dwm_corner_pref(self.hwnd, DWMWCP_DONOTROUND);
+            // Strip WS_OVERLAPPEDWINDOW / WS_MAXIMIZE so Windows Shell treats this popup as monitor fullscreen
+            // and raise to HWND_TOP (without SWP_NOZORDER) so it covers Shell_TrayWnd (Taskbar) cleanly.
+            let fs_style =
+                (WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize;
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, fs_style);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                mon.left,
+                mon.top,
+                (mon.right - mon.left).max(1),
+                (mon.bottom - mon.top).max(1),
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    fn exit_fullscreen_chrome(&mut self) {
+        self.hide_tab_preview();
+        self.tooltip.hide();
+        unsafe {
+            // Snapshot visibility/minimized state BEFORE restoring GWL_STYLE (which otherwise overwrites WS_VISIBLE/WS_MINIMIZE)!
+            let was_visible = IsWindowVisible(self.hwnd).as_bool();
+            let was_iconic = IsIconic(self.hwnd).as_bool();
+            let base_style = if self.pre_fs_style != 0 {
+                self.pre_fs_style
+            } else {
+                (WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize
+            };
+            // Strip WS_MAXIMIZE before SetWindowPlacement so Windows restores rcNormalPosition + maximize state cleanly!
+            let mut restore_style = base_style & !(WS_MAXIMIZE.0 as isize);
+            if !was_visible {
+                restore_style &= !(WS_VISIBLE.0 as isize);
+            }
+            if was_iconic {
+                restore_style |= WS_MINIMIZE.0 as isize;
+            }
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore_style);
+            if self.pre_fs_wp.length == std::mem::size_of::<WINDOWPLACEMENT>() as u32 {
+                let mut wp = self.pre_fs_wp;
+                // Never un-hide a tray-hidden or minimized window if fullscreen exits in background!
+                if !was_visible {
+                    if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                        wp.flags |= WPF_RESTORETOMAXIMIZED;
+                    }
+                    wp.showCmd = SW_HIDE.0 as u32;
+                } else if was_iconic {
+                    if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                        wp.flags |= WPF_RESTORETOMAXIMIZED;
+                    }
+                    wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                }
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+            }
+            let mut swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+            if !was_visible || was_iconic {
+                swp_flags |= SWP_NOACTIVATE;
+            }
+            let _ = SetWindowPos(self.hwnd, HWND::default(), 0, 0, 0, 0, swp_flags);
+            set_dwm_corner_pref(self.hwnd, DWMWCP_ROUND);
+            self.pre_fs_style = 0;
+            self.pre_fs_wp = WINDOWPLACEMENT::default();
+        }
+    }
+
+    fn set_native_fullscreen(&mut self, enter: bool, by_hotkey: bool) {
+        if enter {
+            if !self.is_hub_visible_and_unminimized() {
+                return;
+            }
+            let cs = self.content_screen_rect();
+            let Some(idx) = self.active_tab else {
+                return;
+            };
+            if idx >= self.tabs.len() || self.tabs[idx].is_web() {
+                return;
+            }
+            if self.is_web_fullscreen {
+                self.set_web_fullscreen(None, false, true);
+            }
+            self.is_native_fullscreen = true;
+            self.enter_fullscreen_chrome();
+            if by_hotkey {
+                self.tabs[idx].set_native_fullscreen_hotkey(true, cs);
+            } else {
+                let mon_cs = self.content_screen_rect();
+                self.tabs[idx].sync_bounds_only(mon_cs, mon_cs);
+            }
+            self.invalidate();
+        } else {
+            if !self.is_native_fullscreen {
+                return;
+            }
+            self.is_native_fullscreen = false;
+            self.exit_fullscreen_chrome();
+            let cs = self.content_screen_rect();
+            for t in &mut self.tabs {
+                if !t.is_web() && t.native_fullscreen {
+                    t.set_native_fullscreen_hotkey(false, cs);
+                }
+            }
+            self.sync_all_tabs_visibility_and_bounds();
+            self.invalidate();
+        }
+    }
+
+    fn toggle_active_fullscreen(&mut self) {
+        if self.is_web_fullscreen {
+            self.set_web_fullscreen(None, false, true);
+            return;
+        }
+        if self.is_native_fullscreen {
+            self.set_native_fullscreen(false, false);
+            return;
+        }
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].is_web() {
+            let sid = self.tabs[idx].web_slot_id();
+            self.set_web_fullscreen(sid, true, false);
+        } else {
+            self.set_native_fullscreen(true, true);
         }
     }
 
@@ -964,38 +1120,12 @@ impl HubApp {
                 self.fs_slot_id = slot_id.or(active_sid);
                 return;
             }
-            if self.address_bar_open {
-                self.collapse_address_bar(false);
+            if self.is_native_fullscreen {
+                self.is_native_fullscreen = false;
             }
-            self.hide_tab_preview();
-            self.tooltip.hide();
-            self.monitor.close_and_join();
-            unsafe {
-                self.pre_fs_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
-                let mut wp = WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                let _ = GetWindowPlacement(self.hwnd, &mut wp);
-                self.pre_fs_wp = wp;
-                let mon = monitor_full_rect_for_window(self.hwnd);
-                self.is_web_fullscreen = true;
-                self.fs_slot_id = slot_id.or(active_sid);
-                set_dwm_corner_pref(self.hwnd, DWMWCP_DONOTROUND);
-                // Keep WS_VISIBLE so SetWindowLongPtrW never triggers a DWM hide/show flash!
-                let fs_style =
-                    (WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize;
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, fs_style);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND::default(),
-                    mon.left,
-                    mon.top,
-                    (mon.right - mon.left).max(1),
-                    (mon.bottom - mon.top).max(1),
-                    SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
-            }
+            self.is_web_fullscreen = true;
+            self.fs_slot_id = slot_id.or(active_sid);
+            self.enter_fullscreen_chrome();
         } else {
             // Ignore exit signals emitted by non-fullscreen background tabs (e.g. background renderer crash)
             if slot_id.is_some() && self.fs_slot_id.is_some() && slot_id != self.fs_slot_id {
@@ -1006,49 +1136,7 @@ impl HubApp {
             }
             let prev_sid = self.fs_slot_id.take();
             self.is_web_fullscreen = false;
-            self.hide_tab_preview();
-            self.tooltip.hide();
-            unsafe {
-                // Snapshot visibility/minimized state BEFORE restoring GWL_STYLE (which otherwise overwrites WS_VISIBLE/WS_MINIMIZE)!
-                let was_visible = IsWindowVisible(self.hwnd).as_bool();
-                let was_iconic = IsIconic(self.hwnd).as_bool();
-                let base_style = if self.pre_fs_style != 0 {
-                    self.pre_fs_style
-                } else {
-                    (WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0) as isize
-                };
-                // Strip WS_MAXIMIZE before SetWindowPlacement so Windows restores rcNormalPosition + maximize state cleanly!
-                let mut restore_style = base_style & !(WS_MAXIMIZE.0 as isize);
-                if !was_visible {
-                    restore_style &= !(WS_VISIBLE.0 as isize);
-                }
-                if was_iconic {
-                    restore_style |= WS_MINIMIZE.0 as isize;
-                }
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore_style);
-                if self.pre_fs_wp.length == std::mem::size_of::<WINDOWPLACEMENT>() as u32 {
-                    let mut wp = self.pre_fs_wp;
-                    // Never un-hide a tray-hidden or minimized window if Chromium exits fullscreen in background!
-                    if !was_visible {
-                        if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                            wp.flags |= WPF_RESTORETOMAXIMIZED;
-                        }
-                        wp.showCmd = SW_HIDE.0 as u32;
-                    } else if was_iconic {
-                        if self.pre_fs_wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                            wp.flags |= WPF_RESTORETOMAXIMIZED;
-                        }
-                        wp.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
-                    }
-                    let _ = SetWindowPlacement(self.hwnd, &wp);
-                }
-                let mut swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
-                if !was_visible || was_iconic {
-                    swp_flags |= SWP_NOACTIVATE;
-                }
-                let _ = SetWindowPos(self.hwnd, HWND::default(), 0, 0, 0, 0, swp_flags);
-                set_dwm_corner_pref(self.hwnd, DWMWCP_ROUND);
-            }
+            self.exit_fullscreen_chrome();
             if notify_dom {
                 if let Some(sid) = prev_sid {
                     if let Some(t) = self.tabs.iter().find(|t| t.web_slot_id() == Some(sid)) {
@@ -1803,8 +1891,13 @@ impl HubApp {
     }
 
     fn select_tab_internal(&mut self, index: Option<usize>, focus_now: bool) {
-        if self.is_web_fullscreen && index != self.active_tab {
-            self.set_web_fullscreen(None, false, true);
+        if index != self.active_tab {
+            if self.is_web_fullscreen {
+                self.set_web_fullscreen(None, false, true);
+            }
+            if self.is_native_fullscreen {
+                self.set_native_fullscreen(false, false);
+            }
         }
         if let Some(idx) = index {
             if idx >= self.tabs.len() {
@@ -1988,8 +2081,13 @@ impl HubApp {
         self.hover_tab_audio = None;
         self.hide_tab_preview();
         self.tooltip.hide();
-        if self.is_web_fullscreen && self.active_tab == Some(idx) {
-            self.set_web_fullscreen(None, false, true);
+        if self.active_tab == Some(idx) {
+            if self.is_web_fullscreen {
+                self.set_web_fullscreen(None, false, true);
+            }
+            if self.is_native_fullscreen {
+                self.set_native_fullscreen(false, false);
+            }
         }
         let was_fg = self.is_hub_or_child_foreground();
         let mut tab = self.tabs.remove(idx);
@@ -2088,7 +2186,7 @@ impl HubApp {
     /// move on the exact same DWM compositor frame with 0-pixel trailing lag (0 IPC on pure WebView2 moves).
     pub fn sync_active_for_outer_rect(&mut self, outer: RECT) {
         // When maximized, WM_NCCALCSIZE clips the invisible WS_THICKFRAME overhang (-8..-16px) to rcWork!
-        let eff = if self.is_maximized() && !self.is_web_fullscreen {
+        let eff = if self.is_maximized() && !self.is_any_fullscreen() {
             unsafe {
                 let hmon = MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
@@ -2684,14 +2782,21 @@ impl HubApp {
     }
 
     fn detect_game_mode(&self) -> bool {
-        let mut own_pids: Vec<u32> = Vec::with_capacity(self.tabs.len() + 2);
+        if self.is_any_fullscreen() {
+            return false;
+        }
+        let mut own_pids: Vec<u32> = Vec::with_capacity(self.tabs.len() * 2 + 4);
         let bpid = self.web_engine.browser_pid();
         if bpid != 0 {
             own_pids.push(bpid);
         }
         for t in &self.tabs {
             if !t.is_web() && t.child_pid != 0 {
-                own_pids.push(t.child_pid);
+                if let Some(ref pmap) = self.cached_proc_map {
+                    own_pids.extend(pmap.pids_under(t.child_pid));
+                } else {
+                    own_pids.push(t.child_pid);
+                }
             }
         }
         crate::sys::is_fullscreen_game_active(self.hwnd, &own_pids)
@@ -2813,6 +2918,19 @@ impl HubApp {
             self.schedule_web_and_child_efficiency();
         }
 
+        let active_native_fs = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| !t.is_web() && t.native_fullscreen)
+            .unwrap_or(false);
+        if active_native_fs && !self.is_native_fullscreen && !entered_game {
+            self.set_native_fullscreen(true, false);
+            changed = true;
+        } else if !active_native_fs && self.is_native_fullscreen {
+            self.set_native_fullscreen(false, false);
+            changed = true;
+        }
+
         // If an inactive docked app (e.g. fMess) un-hid itself when user clicked a Windows Toast notification,
         // restore RustHub and switch cleanly to that tab!
         if let Some(wake_idx) = unhidden_tab_idx {
@@ -2881,8 +2999,13 @@ impl HubApp {
         if !self.is_hub_visible_and_unminimized() {
             // Update active_tab flags BEFORE restore_from_tray() WITHOUT calling sync_visibility_and_bounds(..., false)
             // so the waking native app (e.g. fMess) NEVER gets a spurious SW_HIDE or background EcoQoS!
-            if self.is_web_fullscreen && self.active_tab != Some(idx) {
-                self.set_web_fullscreen(None, false, true);
+            if self.active_tab != Some(idx) {
+                if self.is_web_fullscreen {
+                    self.set_web_fullscreen(None, false, true);
+                }
+                if self.is_native_fullscreen {
+                    self.set_native_fullscreen(false, false);
+                }
             }
             self.active_tab = Some(idx);
             self.tab_scroll_follow_active = true;
@@ -3112,7 +3235,7 @@ impl HubApp {
         }
         unsafe {
             if !self.address_bar_open
-                || self.is_web_fullscreen
+                || self.is_any_fullscreen()
                 || !self.is_hub_visible_and_unminimized()
             {
                 let _ = ShowWindow(self.addr_edit_hwnd, SW_HIDE);
@@ -3143,6 +3266,9 @@ impl HubApp {
         }
         if self.is_web_fullscreen {
             self.set_web_fullscreen(None, false, true);
+        }
+        if self.is_native_fullscreen {
+            self.set_native_fullscreen(false, false);
         }
         let was_open = self.address_bar_open;
         if !was_open {
@@ -3357,6 +3483,12 @@ impl HubApp {
                     );
                     let _ = RegisterHotKey(self.hwnd, HK_DETACH, ctrl_shift_nr, 'D' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_MONITOR, ctrl_shift_nr, 'M' as u32);
+                    let _ = RegisterHotKey(
+                        self.hwnd,
+                        HK_FULLSCREEN,
+                        HOT_KEY_MODIFIERS(MOD_NOREPEAT.0),
+                        0x7A, // VK_F11
+                    );
                     for n in 1..=9 {
                         let _ = RegisterHotKey(self.hwnd, HK_TAB_BASE + n, ctrl_nr, ('0' as u32) + (n as u32));
                     }
@@ -3369,6 +3501,7 @@ impl HubApp {
                         HK_PREV_TAB,
                         HK_DETACH,
                         HK_MONITOR,
+                        HK_FULLSCREEN,
                     ] {
                         let _ = UnregisterHotKey(self.hwnd, id);
                     }
@@ -3435,6 +3568,9 @@ impl HubApp {
             HK_DETACH => {
                 if let Some(i) = target_idx {
                     if i < self.tabs.len() && !self.tabs[i].is_web() {
+                        if self.is_native_fullscreen {
+                            self.set_native_fullscreen(false, false);
+                        }
                         self.tabs[i].detach(true);
                         self.sync_unread_tray_and_flash(false);
                         self.invalidate();
@@ -3462,6 +3598,9 @@ impl HubApp {
             }
             HK_MONITOR => {
                 self.toggle_resource_monitor();
+            }
+            HK_FULLSCREEN => {
+                self.toggle_active_fullscreen();
             }
             x if x >= HK_TAB_BASE + 1 && x <= HK_TAB_BASE + 9 => {
                 let idx = (x - HK_TAB_BASE - 1) as usize;
@@ -3529,9 +3668,12 @@ impl HubApp {
 
     fn hide_to_tray(&mut self) {
         self.last_hide_or_switch = Some(Instant::now());
-        // Exit HTML5 fullscreen cleanly BEFORE hiding so Chromium's fullscreen exit callback never pops the window back!
+        // Exit fullscreen cleanly BEFORE hiding so Chromium's fullscreen exit callback never pops the window back!
         if self.is_web_fullscreen {
             self.set_web_fullscreen(None, false, true);
+        }
+        if self.is_native_fullscreen {
+            self.set_native_fullscreen(false, false);
         }
         if self.address_bar_open {
             self.address_bar_open = false;
@@ -3627,7 +3769,7 @@ impl HubApp {
     }
 
     fn save_window_placement(&mut self) {
-        if self.is_web_fullscreen {
+        if self.is_any_fullscreen() {
             let r = self.pre_fs_wp.rcNormalPosition;
             if (r.right - r.left) >= MIN_WIN_W && (r.bottom - r.top) >= MIN_WIN_H {
                 let mon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -5550,7 +5692,7 @@ unsafe fn hub_wnd_proc_inner(
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
-            let is_fs = cell.try_borrow().map(|a| a.is_web_fullscreen).unwrap_or(false);
+            let is_fs = cell.try_borrow().map(|a| a.is_any_fullscreen()).unwrap_or(false);
             if is_fs {
                 // Keep HTML5 fullscreen spanning the target monitor's full rcMonitor across DPI changes
                 let mon = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
@@ -5621,7 +5763,8 @@ unsafe fn hub_wnd_proc_inner(
             let h = wr.bottom - wr.top;
             let border = (RESIZE_BORDER as f32 * window_dpi_scale(hwnd)).round().max(4.0) as i32;
             let top_border = (3.0 * window_dpi_scale(hwnd)).round().max(3.0) as i32;
-            if !IsZoomed(hwnd).as_bool() {
+            let in_fs = cell.try_borrow().map(|a| a.is_any_fullscreen()).unwrap_or(false);
+            if !in_fs && !IsZoomed(hwnd).as_bool() {
                 let l = x <= border;
                 let r = x >= w - border;
                 let t = y <= top_border;
@@ -5654,7 +5797,7 @@ unsafe fn hub_wnd_proc_inner(
             // Native HTCAPTION on empty tab-bar area -> convert screen coords via ScreenToClient so maximized
             // WS_THICKFRAME overhang (-8..-16px) NEVER shifts Fitts's Law top-right Close (×) or top-bar hit targets!
             if let Ok(app) = cell.try_borrow() {
-                if !app.is_web_fullscreen {
+                if !app.is_any_fullscreen() {
                     let mut cpt = POINT { x: sx, y: sy };
                     let _ = ScreenToClient(hwnd, &mut cpt);
                     let (dx, dy) = app.phys_to_dip(cpt.x, cpt.y);
@@ -6183,7 +6326,7 @@ unsafe fn hub_wnd_proc_inner(
                 .try_borrow()
                 .map(|app| {
                     let (x, y) = app.phys_to_dip(px, py);
-                    !app.is_web_fullscreen && app.is_caption_drag_area(x, y)
+                    !app.is_any_fullscreen() && app.is_caption_drag_area(x, y)
                 })
                 .unwrap_or(false);
             if is_empty_caption {

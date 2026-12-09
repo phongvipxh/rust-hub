@@ -14,13 +14,13 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Omnibox phải thu gọn + Game-Mode + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,643,520 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `B8708B171CAE6B7215D27F0A17654E0050E2FF29F21D915B35B16A1960245F64` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,038 LOC`** (`635` + `35,403` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,645,568 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `2D2AE707364439AEFF87DCD7D2A14BE0AF40BE122198F81C707ECECF044C3F61` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,299 LOC`** (`635` + `35,664` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`23/23 passed`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`24/24 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
-| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
+| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`19.1 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
 | **Kết quả Kiểm Định Cuối (Round 66)** | **`AUDIT_CLEAN`** (Round 65 blind + Round 66 manual code & trace audit) |
 
@@ -172,7 +172,19 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 | **Round 64** | **2** | Xóa bản `loadedmetadata` listener thừa nằm ngoài scope `initSponsorBlock()` gây `ReferenceError: bindVideo is not defined`; sửa `dismissYtEnforcement()` không `.remove()` mất container `tp-yt-paper-dialog` tái sử dụng của YouTube, không kiểm tra `offsetParent` trên dialog `position: fixed`, không khóa vĩnh viễn `style.display='none'` trên `tp-yt-iron-overlay-backdrop`, và bật `subtree: true` cho `popupObs` |
 | **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` = **383 lỗi thực tế đã vá**).*
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` + Fullscreen Web & Native Fix `2` = **385 lỗi thực tế đã vá**).*
+
+---
+
+## 11. Khắc Phục Fullscreen Trang Web & App Video Native (`F11` & Borderless Monitor-Wide Fullscreen)
+
+1. **WebView2 & Chrome Fullscreen (`src/app.rs`):**
+   - `enter_fullscreen_chrome()` thay `SetWindowPos(..., HWND::default(), ..., SWP_NOZORDER | SWP_FRAMECHANGED)` bằng **`HWND_TOP` + `SWP_NOOWNERZORDER | SWP_FRAMECHANGED`** sau khi gỡ `WS_OVERLAPPEDWINDOW` / `WS_MAXIMIZE`, giúp Windows Shell & DWM nâng cửa sổ lên trên Taskbar (`Shell_TrayWnd`) chuẩn toàn màn hình.
+   - `WM_NCHITTEST` bỏ kiểm tra resize border khi `is_any_fullscreen()`, không cản thao tác cạnh video.
+   - Bổ sung phím tắt **`F11` (`HK_FULLSCREEN`)** bật/tắt toàn màn hình trực tiếp trên mọi trang WebView2 và app native (thêm unit test `native_monitor_fullscreen_rect_detection_excludes_docked_viewport`).
+2. **App Video Native (`Stream Tube`, native players — `src/dock.rs`, `src/app.rs`):**
+   - `poll_health()` & `sync_native_bounds()` nhận diện khi `child_hwnd` tự vào fullscreen (`IsZoomed` hoặc mở rộng phủ `rcMonitor`), chuyển `native_fullscreen = true`, gỡ vùng cắt `SetWindowRgn`, không còn kéo ngược `child_hwnd` về `content_screen_rect` hay gọi `SW_RESTORE` đè lên app, đồng thời ẩn chrome/border của `hub_hwnd` phía sau (`is_native_fullscreen`) và nâng `child_hwnd` lên `HWND_TOP` phủ trọn màn hình; tự khôi phục đúng vị trí dock khi app thoát fullscreen hoặc khi đổi tab/thu khay.
+   - `detect_game_mode()` chặn Game-Mode khi `is_any_fullscreen()` và loại trừ toàn bộ cây tiến trình con (`pmap.pids_under(t.child_pid)`) để app video toàn màn hình không bị tự ngủ nhầm.
 
 ---
 

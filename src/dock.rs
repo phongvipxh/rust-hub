@@ -4,11 +4,12 @@ use crate::sys::{
     can_control_process, clamp_window_rect_to_work_area, get_process_image_path,
     get_process_tree_working_set_bytes, get_window_class, get_window_exstyle, get_window_pid,
     get_window_style, get_window_title, is_process_running_by_exe, is_window_responsive_fast,
-    kill_process_tree_filtered, rect_visible_on_any_monitor, refresh_notification_area,
-    restore_pid_normal_fast, resume_process_tree_filtered, set_dwm_corner_pref,
-    set_process_tree_background_efficiency_filtered, set_window_aumid, set_window_long,
-    suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit, window_dpi_scale,
-    ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+    kill_process_tree_filtered, monitor_full_rect_for_window, rect_visible_on_any_monitor,
+    refresh_notification_area, restore_pid_normal_fast, resume_process_tree_filtered,
+    set_dwm_corner_pref, set_process_tree_background_efficiency_filtered, set_window_aumid,
+    set_window_long, suppress_child_tray_icons, suspend_process_tree_filtered, wait_pid_exit,
+    window_dpi_scale, ProcessTreeMap, TabCpuCapJob, APP_USER_MODEL_ID, DWMWCP_DEFAULT,
+    DWMWCP_DONOTROUND,
 };
 use crate::webview::{SharedWebEngine, WebTabSlot};
 use std::cell::RefCell;
@@ -27,13 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetParent, GetWindow, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WM_CLOSE, WM_USER,
+    HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE, WM_USER,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub const WM_LAUNCH_RESULT: u32 = WM_USER + 201;
@@ -208,6 +209,9 @@ pub struct TabInstance {
     pub(crate) native_hide_confirmed: bool,
     last_bg_efficiency: Option<bool>,
     last_enforced_target: Option<RECT>,
+    pub native_fullscreen: bool,
+    native_fs_entered_zoomed: bool,
+    pub native_fs_by_hotkey: bool,
     pub(crate) uses_shared_child_wv2: bool,
     launch_gen: Arc<AtomicU32>,
     pending_spawned_pid: Arc<AtomicU32>,
@@ -266,6 +270,9 @@ impl TabInstance {
             native_hide_confirmed: false,
             last_bg_efficiency: None,
             last_enforced_target: None,
+            native_fullscreen: false,
+            native_fs_entered_zoomed: false,
+            native_fs_by_hotkey: false,
             uses_shared_child_wv2: false,
             launch_gen: Arc::new(AtomicU32::new(0)),
             pending_spawned_pid: Arc::new(AtomicU32::new(0)),
@@ -768,7 +775,6 @@ impl TabInstance {
             let strip_style = (WS_CAPTION.0
                 | WS_THICKFRAME.0
                 | WS_MINIMIZEBOX.0
-                | WS_MAXIMIZEBOX.0
                 | WS_SYSMENU.0
                 | WS_CHILD.0
                 | WS_BORDER.0
@@ -1004,6 +1010,9 @@ impl TabInstance {
         if self.child_pid != 0 && suspend_process_tree_filtered(self.child_pid, self.uses_shared_child_wv2) {
             self.is_sleeping = true;
             self.has_active_audio = false;
+            self.native_fullscreen = false;
+            self.native_fs_entered_zoomed = false;
+            self.native_fs_by_hotkey = false;
             return true;
         }
         false
@@ -1293,7 +1302,10 @@ impl TabInstance {
             // probe responsiveness AT MOST ONCE per tab switch and reuse for sync_native_bounds + ShowWindow!
             let responsive = is_window_responsive_fast(self.child_hwnd, 50);
             if responsive
-                && unsafe { IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool() }
+                && unsafe {
+                    IsIconic(self.child_hwnd).as_bool()
+                        || (!self.native_fullscreen && IsZoomed(self.child_hwnd).as_bool())
+                }
             {
                 unsafe {
                     let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
@@ -1461,6 +1473,51 @@ impl TabInstance {
         }
     }
 
+    fn rect_covers_monitor(mon: RECT, r: RECT) -> bool {
+        let mw = (mon.right - mon.left).max(1);
+        let mh = (mon.bottom - mon.top).max(1);
+        r.left <= mon.left + 8
+            && r.top <= mon.top + 8
+            && (r.right - r.left) >= mw - 8
+            && (r.bottom - r.top) >= mh - 8
+    }
+
+    fn is_rect_monitor_fullscreen(hwnd: HWND, r: RECT) -> bool {
+        Self::rect_covers_monitor(monitor_full_rect_for_window(hwnd), r)
+    }
+
+    pub fn set_native_fullscreen_hotkey(&mut self, enable: bool, content_screen_rect: RECT) {
+        if self.is_web() || self.state != TabState::Embedded || !self.is_child_alive() {
+            self.native_fullscreen = false;
+            self.native_fs_entered_zoomed = false;
+            self.native_fs_by_hotkey = false;
+            return;
+        }
+        if enable {
+            self.native_fullscreen = true;
+            self.native_fs_by_hotkey = true;
+            self.native_fs_entered_zoomed = false;
+            self.last_synced_x = i32::MIN;
+            self.last_enforced_target = None;
+            self.sync_native_bounds(content_screen_rect, true, false, None);
+        } else if self.native_fullscreen {
+            self.native_fullscreen = false;
+            self.native_fs_by_hotkey = false;
+            let was_zoomed = self.native_fs_entered_zoomed;
+            self.native_fs_entered_zoomed = false;
+            self.last_synced_x = i32::MIN;
+            self.last_enforced_target = None;
+            unsafe {
+                if (was_zoomed || IsZoomed(self.child_hwnd).as_bool())
+                    && is_window_responsive_fast(self.child_hwnd, 50)
+                {
+                    let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
+                }
+            }
+            self.sync_native_bounds(content_screen_rect, true, false, None);
+        }
+    }
+
     fn sync_native_bounds(
         &mut self,
         content_screen_rect: RECT,
@@ -1471,12 +1528,17 @@ impl TabInstance {
         if self.state != TabState::Embedded || !self.is_child_alive() || self.is_sleeping {
             return;
         }
-        let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
-        let r = RECT {
-            left: content_screen_rect.left,
-            top: content_screen_rect.top - crop,
-            right: content_screen_rect.right.max(content_screen_rect.left + 1),
-            bottom: content_screen_rect.bottom.max(content_screen_rect.top + 1),
+        let (r, crop) = if self.native_fullscreen {
+            (monitor_full_rect_for_window(self.child_hwnd), 0)
+        } else {
+            let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
+            let r = RECT {
+                left: content_screen_rect.left,
+                top: content_screen_rect.top - crop,
+                right: content_screen_rect.right.max(content_screen_rect.left + 1),
+                bottom: content_screen_rect.bottom.max(content_screen_rect.top + 1),
+            };
+            (r, crop)
         };
         let w = r.right - r.left;
         let h = r.bottom - r.top;
@@ -1485,7 +1547,7 @@ impl TabInstance {
         }
         let crop_stale = self.crop_region_needs_apply(w, h, crop);
         let same_size = !force && self.last_synced_w == w && self.last_synced_h == h && !crop_stale;
-        if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top {
+        if same_size && self.last_synced_x == r.left && self.last_synced_y == r.top && !self.native_fullscreen {
             return;
         }
         unsafe {
@@ -1500,15 +1562,19 @@ impl TabInstance {
             if !hung {
                 self.apply_top_crop_region(w, h, crop);
             }
-            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            if same_size {
+            let (insert_after, mut flags) = if self.native_fullscreen {
+                (HWND_TOP, SWP_NOACTIVATE)
+            } else {
+                (HWND::default(), SWP_NOZORDER | SWP_NOACTIVATE)
+            };
+            if same_size && !self.native_fullscreen {
                 // Pure move without size change -> DWM shifts existing surface instantaneously (0-frame lag!)
                 flags |= SWP_NOSIZE;
             }
             if hung {
                 flags |= SWP_ASYNCWINDOWPOS;
             }
-            let _ = SetWindowPos(self.child_hwnd, HWND::default(), r.left, r.top, w, h, flags);
+            let _ = SetWindowPos(self.child_hwnd, insert_after, r.left, r.top, w, h, flags);
             self.last_synced_x = r.left;
             self.last_synced_y = r.top;
             // Only lock last_synced_w/h if the crop HRGN is actually up-to-date so a brief 50ms stall
@@ -1603,6 +1669,9 @@ impl TabInstance {
         self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
+        self.native_fullscreen = false;
+        self.native_fs_entered_zoomed = false;
+        self.native_fs_by_hotkey = false;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.has_active_audio = false;
         self.is_audio_muted = false;
@@ -1755,6 +1824,9 @@ impl TabInstance {
         self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
+        self.native_fullscreen = false;
+        self.native_fs_entered_zoomed = false;
+        self.native_fs_by_hotkey = false;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.pending_exclude_wv2.store(false, Ordering::SeqCst);
         self.self_restart_until = None;
@@ -1875,6 +1947,9 @@ impl TabInstance {
         self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
+        self.native_fullscreen = false;
+        self.native_fs_entered_zoomed = false;
+        self.native_fs_by_hotkey = false;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.pending_exclude_wv2.store(false, Ordering::SeqCst);
         self.state = TabState::Idle;
@@ -1959,6 +2034,9 @@ impl TabInstance {
         self.native_hide_confirmed = false;
         self.last_bg_efficiency = None;
         self.last_enforced_target = None;
+        self.native_fullscreen = false;
+        self.native_fs_entered_zoomed = false;
+        self.native_fs_by_hotkey = false;
         self.pending_spawned_pid.store(0, Ordering::SeqCst);
         self.state = TabState::Idle;
         self.unread_count = 0;
@@ -2063,9 +2141,8 @@ impl TabInstance {
             // Short-circuit steady-state Win32 flag checks BEFORE probing with SendMessageTimeoutW
             // (0 cross-process IPC in 99.9% of 1.6s health ticks!).
             let need_show = unsafe { !IsWindowVisible(self.child_hwnd).as_bool() };
-            let need_restore = unsafe {
-                IsIconic(self.child_hwnd).as_bool() || IsZoomed(self.child_hwnd).as_bool()
-            };
+            let iconic = unsafe { IsIconic(self.child_hwnd).as_bool() };
+            let zoomed = unsafe { IsZoomed(self.child_hwnd).as_bool() };
             let mut probed_resp: Option<bool> = None;
             if need_show {
                 let resp = is_window_responsive_fast(self.child_hwnd, 50);
@@ -2078,9 +2155,12 @@ impl TabInstance {
                     self.native_hide_confirmed = false;
                 }
             }
-            if need_restore {
+            if iconic {
                 let resp = *probed_resp.get_or_insert_with(|| is_window_responsive_fast(self.child_hwnd, 50));
                 if resp {
+                    self.native_fullscreen = false;
+                    self.native_fs_entered_zoomed = false;
+                    self.native_fs_by_hotkey = false;
                     unsafe {
                         let _ = ShowWindow(self.child_hwnd, SW_RESTORE);
                     }
@@ -2091,25 +2171,62 @@ impl TabInstance {
             } else {
                 let mut cur = RECT::default();
                 if unsafe { GetWindowRect(self.child_hwnd, &mut cur) }.is_ok() {
-                    let target = self.compute_target_screen_rect(content_screen_rect);
-                    let pos_drifted = cur.left != target.left || cur.top != target.top;
-                    let tw = target.right - target.left;
-                    let th = target.bottom - target.top;
-                    let size_drifted = (cur.right - cur.left) != tw || (cur.bottom - cur.top) != th;
-                    let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
-                    let crop_stale = self.crop_region_needs_apply(tw, th, crop);
-                    // If an app's WM_GETMINMAXINFO enforces a larger min size than Hub's viewport, do NOT spam SetWindowPos
-                    // every 1.6s forever once we already enforced this exact target rect!
-                    let already_enforced_same_target = self.last_enforced_target == Some(target);
-                    if pos_drifted || crop_stale || (size_drifted && !already_enforced_same_target) {
-                        self.last_enforced_target = Some(target);
-                        self.sync_native_bounds(content_screen_rect, true, false, probed_resp);
+                    let covers_mon = Self::is_rect_monitor_fullscreen(self.child_hwnd, cur);
+                    if !self.native_fullscreen {
+                        if zoomed || covers_mon {
+                            // Native video app (e.g. Stream Tube / player) entered fullscreen itself:
+                            // release crop region & allow unobstructed monitor-wide fullscreen at HWND_TOP!
+                            self.native_fullscreen = true;
+                            self.native_fs_entered_zoomed = zoomed;
+                            self.native_fs_by_hotkey = false;
+                            self.last_synced_x = i32::MIN;
+                            self.last_enforced_target = None;
+                            self.sync_native_bounds(content_screen_rect, true, false, probed_resp);
+                        } else {
+                            let target = self.compute_target_screen_rect(content_screen_rect);
+                            let pos_drifted = cur.left != target.left || cur.top != target.top;
+                            let tw = target.right - target.left;
+                            let th = target.bottom - target.top;
+                            let size_drifted = (cur.right - cur.left) != tw || (cur.bottom - cur.top) != th;
+                            let crop = self.scaled_crop_px(self.app.top_crop_px.max(0), content_screen_rect);
+                            let crop_stale = self.crop_region_needs_apply(tw, th, crop);
+                            // If an app's WM_GETMINMAXINFO enforces a larger min size than Hub's viewport, do NOT spam SetWindowPos
+                            // every 1.6s forever once we already enforced this exact target rect!
+                            let already_enforced_same_target = self.last_enforced_target == Some(target);
+                            if pos_drifted || crop_stale || (size_drifted && !already_enforced_same_target) {
+                                self.last_enforced_target = Some(target);
+                                self.sync_native_bounds(content_screen_rect, true, false, probed_resp);
+                            }
+                        }
+                    } else if !self.native_fs_by_hotkey {
+                        let still_fs = if self.native_fs_entered_zoomed {
+                            zoomed
+                        } else {
+                            covers_mon
+                        };
+                        if !still_fs {
+                            self.native_fullscreen = false;
+                            self.native_fs_entered_zoomed = false;
+                            self.last_synced_x = i32::MIN;
+                            self.last_enforced_target = None;
+                            self.sync_native_bounds(content_screen_rect, true, false, probed_resp);
+                        } else {
+                            let mon = monitor_full_rect_for_window(self.child_hwnd);
+                            if self.has_crop_rgn || cur != mon {
+                                self.sync_native_bounds(content_screen_rect, false, false, probed_resp);
+                            }
+                        }
+                    } else {
+                        let mon = monitor_full_rect_for_window(self.child_hwnd);
+                        if self.has_crop_rgn || cur != mon {
+                            self.sync_native_bounds(content_screen_rect, false, false, probed_resp);
+                        }
                     }
                 }
             }
         }
 
-        if !self.is_sleeping {
+        if !self.is_sleeping && !self.native_fullscreen {
             // Re-assert WS_EX_TOOLWINDOW (and strip WS_EX_APPWINDOW) if a child framework (winit/egui) ever resets its ex-style
             let cur_ex = get_window_exstyle(self.child_hwnd);
             if (cur_ex & (WS_EX_TOOLWINDOW.0 as isize)) == 0
@@ -2437,5 +2554,16 @@ mod tests {
         assert_eq!(parse_unread_from_title("(2025) Year Mix", false), (0, false));
         assert_eq!(parse_unread_from_title("(0) Empty", true), (0, false));
         assert_eq!(parse_unread_from_title("YouTube", false), (0, false));
+    }
+
+    #[test]
+    fn native_monitor_fullscreen_rect_detection_excludes_docked_viewport() {
+        use super::{TabInstance, RECT};
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(TabInstance::rect_covers_monitor(mon, mon));
+        assert!(TabInstance::rect_covers_monitor(mon, RECT { left: 0, top: 0, right: 1918, bottom: 1080 }));
+        // Maximized Hub viewport below 38px tabbar (even with auto-hide taskbar) must stay docked
+        assert!(!TabInstance::rect_covers_monitor(mon, RECT { left: 0, top: 38, right: 1920, bottom: 1080 }));
+        assert!(!TabInstance::rect_covers_monitor(mon, RECT { left: 4, top: 38, right: 1916, bottom: 1036 }));
     }
 }

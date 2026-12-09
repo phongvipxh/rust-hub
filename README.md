@@ -42,17 +42,17 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 ---
 
-## Module Structure (`build.rs` + `src/` — 18 Files, 36,038 LOC)
+## Module Structure (`build.rs` + `src/` — 18 Files, 36,299 LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
 | `build.rs` | 635 | Pure-Rust multi-res logo renderer (`16..256px`), fixed-Huffman LZ77 PNG encoder, `RT_MANIFEST` + x86-64 COFF `.rsrc` linker, auto-copy `WebView2Loader.dll` |
 | `src/main.rs` | 97 | Single-instance mutex (`--multi` + `--udf=<dir>` override), `WM_COPYDATA` handoff, Per-Monitor DPI v2, `OleInitialize` |
-| `src/app.rs` | 7,311 | Main Win32 event loop with non-spinning COM STA deferred queue, automatic **Game-Mode** zero-lag detection (`leave_game_mode_if_active` deferred across `WM_ACTIVATE`), collapsible right omnibox (`EDIT` subclass), flush-top tab bar, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB`, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal |
+| `src/app.rs` | 7,448 | Main Win32 event loop with non-spinning COM STA deferred queue, unified `HWND_TOP` monitor fullscreen for WebView2 + native apps & `F11` hotkey, automatic **Game-Mode** zero-lag detection (`leave_game_mode_if_active` deferred across `WM_ACTIVATE`), collapsible right omnibox (`EDIT` subclass), flush-top tab bar, `WM_INPUT` Raw Mouse tracking & `WM_WEBVIEW_NEW_TAB`, Discover grouping/filtering, Resource Monitor integration, live Sleep sync & tab wake, Custom AdBlock Filter modal |
 | `src/webview.rs` | 6,039 | Shared WebView2 environment (64 MB media / 128 MB disk / 256 MB V8 / 3 renderers + `--process-per-site`), OS Win32 Raw Input middle-click/`Ctrl+Click` new-tab routing, YouTube anti-adblock bypass + hardened SponsorBlock (`music_offtopic`), `navigator.connection` network-adaptive Auto-HD & general-web lazy-load/preload optimizer, `TrySuspend` guard, dynamic `FastTargeted` filter diffing |
 | `src/dialogs.rs` | 4,947 | **5-category Software Direct2D Settings UI** (left navigation rail, full Auto-Sleep Center with per-app exceptions/presets, AdBlock whitelist & custom filter chaining, full Messenger suite, touchpad wheel accumulator, full keyboard focus stops), **AdBlock Shield Control Panel**, **Custom AdBlock Filter Manager**, and PerMonitorV2 dark Win32 form modals |
 | `src/messenger.rs` | 2,554 | Built-in lightweight Messenger Desktop Mode engine (`facebook.com/messages/`, Pinned Chats, Photo Zoom/Pan, dblclick Reply, isolated Web Audio chimes, Live Privacy Suite, non-muted unread counter, RFC 3986 & `l.messenger.com` outbound-shim isolation) |
-| `src/dock.rs` | 2,330 | Native & Web `TabInstance` lifecycle (including ephemeral middle-clicked web tabs), 50ms-bounded cross-process `ShowWindow`/`SetWindowPos` responsiveness probing with automatic stale `SetWindowRgn` crop recovery, 15s-debounced in-Hub background EcoQoS/Working Set trim, `SleepGlobalConfig` auto-sleep engine, owned Win32 docking, 20s built-in self-updater auto-redocking, Unicode unread title parser, graceful shutdown |
+| `src/dock.rs` | 2,454 | Native & Web `TabInstance` lifecycle (including ephemeral middle-clicked web tabs), monitor-wide native app fullscreen detection (`native_fullscreen`, zero crop/clamping) & `F11` toggle, 50ms-bounded cross-process `ShowWindow`/`SetWindowPos` responsiveness probing with automatic stale `SetWindowRgn` crop recovery, 15s-debounced in-Hub background EcoQoS/Working Set trim, `SleepGlobalConfig` auto-sleep engine, owned Win32 docking, 20s built-in self-updater auto-redocking, Unicode unread title parser, graceful shutdown |
 | `src/adblock.rs` | 2,173 | Async-warmed 6+ list ABP/uBO engine with RFC 3986 authority parsing, `$popup`-isolated safelists & Case B host+path matching, Spotify Widevine DRM safelist + ad/telemetry rules, custom rule validator, priority custom cosmetics, custom HTTPS list caching & orphan pruning, `FastTargeted` pattern extractor, `~0.45 µs/check` |
 | `src/d2d.rs` | 2,305 | Software Direct2D/DirectWrite renderer for Home, categorized Discover, flush-top Tab Bar (`y = 0..38 DIP`), left nav `[Home] [←] [↻]`, compact right-side `addr_toggle_rect` pill (`30..112 DIP`), vector AdBlock Shield pill & Resource Monitor pulse icon, unread pills, cached icons |
 | `src/sys.rs` | 1,727 | `GetProcessTimes`-validated process trees, `is_fullscreen_game_active` (`SHQueryUserNotificationState` + borderless fullscreen detection), 50ms `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`) responsiveness probe & `< 0.05 ms` synchronous `restore_pid_normal_fast`, per-PID Private/WS/CPU% sampler, `CHILD_SHARED_WV2_ROOTS`, per-tab `TabCpuCapJob`, EcoQoS, suspend/resume, DPI & monitor helpers |
@@ -70,7 +70,7 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 ## Build & Test
 
 ```powershell
-# Run release unit & integration tests (23 suites)
+# Run release unit & integration tests (24 suites)
 cargo test --release -- --nocapture
 
 # Build optimized stripped executable (~1.57 MB with embedded icon, manifest & auto-copied WebView2Loader.dll)
