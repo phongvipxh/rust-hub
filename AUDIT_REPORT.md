@@ -14,13 +14,13 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,645,568 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `2D2AE707364439AEFF87DCD7D2A14BE0AF40BE122198F81C707ECECF044C3F61` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,299 LOC`** (`635` + `35,664` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode debounce 8s + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,648,128 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `14755D5BE675660EA35816A329E1903BDBC5510E33DE7E10C4A54070B36A5645` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,396 LOC`** (`635` + `35,761` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`24/24 passed`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`25/25 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
-| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`19.1 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
+| **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`19.9 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
 | **Kết quả Kiểm Định Cuối (Round 66)** | **`AUDIT_CLEAN`** (Round 65 blind + Round 66 manual code & trace audit) |
 
@@ -172,7 +172,18 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 | **Round 64** | **2** | Xóa bản `loadedmetadata` listener thừa nằm ngoài scope `initSponsorBlock()` gây `ReferenceError: bindVideo is not defined`; sửa `dismissYtEnforcement()` không `.remove()` mất container `tp-yt-paper-dialog` tái sử dụng của YouTube, không kiểm tra `offsetParent` trên dialog `position: fixed`, không khóa vĩnh viễn `style.display='none'` trên `tp-yt-iron-overlay-backdrop`, và bật `subtree: true` cho `popupObs` |
 | **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
 
-*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` + Fullscreen Web & Native Fix `2` = **385 lỗi thực tế đã vá**).*
+*(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` + Fullscreen Web & Native Fix `2` + Screenshot Game-Mode Hang Fix `2` = **387 lỗi thực tế đã vá**).*
+
+---
+
+## 12. Khắc Phục Chụp Màn Hình Bị Treo & Ngủ Toàn Bộ Tab (`ScreenClippingHost` / `QUNS_BUSY` / 8s Game-Mode Debounce)
+
+1. **Loại trừ công cụ chụp màn hình & overlay khỏi `is_fullscreen_game_active()` (`src/sys.rs`):**
+   - Bỏ `QUNS_BUSY` và `QUNS_PRESENTATION_MODE` (vì Windows 11 trả `QUNS_BUSY` ngay khi mở `Win+Shift+S` / chụp ảnh / overlay), chỉ giữ `QUNS_RUNNING_D3D_FULL_SCREEN` cho D3D fullscreen thật sự.
+   - Bổ sung `is_non_game_fullscreen_candidate()` loại trừ mọi cửa sổ `WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`, class hệ thống/chụp màn hình (`ScreenClipping*`, `Snipping*`, `PopupWindowSiteBridge`, `Xaml_WindowedPopupClass`), và process chụp màn hình/overlay (`screenclippinghost.exe`, `snippingtool.exe`, `sharex.exe`, `lightshot.exe`, `greenshot.exe`, `flameshot.exe`, `zalo.exe`, `obs64.exe`, `gamebar.exe`...) kèm unit test `screenshot_and_overlay_windows_never_trigger_game_mode`.
+2. **Debounce 8 giây & không ép `NtSuspendProcess` đồng loạt trên UI thread (`src/app.rs`):**
+   - `on_health_tick()` yêu cầu `detect_game_mode()` giữ liên tục `>= 8s` (`game_mode_first_seen`) mới bật `is_game_mode = true`, nên chụp màn hình hay liếc `Alt+Tab` không bao giờ kích nhầm.
+   - Khi thật sự vào Game-Mode: chỉ `TrySuspend()` bất đồng bộ trên WebView2, ẩn tab native + áp `EcoQoS`/trim qua `schedule_web_and_child_efficiency()` (tránh khóa UI thread bằng `NtSuspendProcess` đồng loạt và tránh gọi `EmptyWorkingSet` chen ngang lúc `TrySuspend` đang gửi COM IPC).
 
 ---
 

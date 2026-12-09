@@ -62,8 +62,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHAppBarMessage, SHQueryUserNotificationState,
     SetCurrentProcessExplicitAppUserModelID, ShellLink, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP,
-    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, QUNS_BUSY,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SLGP_UNCPRIORITY,
+    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SLGP_UNCPRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetAncestor, GetClassNameW,
@@ -1703,6 +1703,67 @@ pub fn lresult_zero() -> LRESULT {
 /// Detects whether a third-party fullscreen or borderless-fullscreen game/application currently occupies
 /// the user's screen so RustHub can immediately yield GPU VRAM, CPU, and RAM during gaming.
 /// Explicitly ignores RustHub itself, docked/owned windows, and standard Windows desktop/shell hosts.
+pub(crate) fn is_non_game_fullscreen_candidate(
+    exe_name_lower: &str,
+    class_name: &str,
+    ex_style: u32,
+) -> bool {
+    const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+    const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
+    const WS_EX_LAYERED_BIT: u32 = 0x0008_0000;
+    if (ex_style & (WS_EX_TOOLWINDOW_BIT | WS_EX_TRANSPARENT_BIT | WS_EX_LAYERED_BIT)) != 0 {
+        return true;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "NotifyIconOverflowWindow"
+            | "MultitaskingViewFrame"
+            | "Xaml_WindowedPopupClass"
+            | "Microsoft.UI.Content.PopupWindowSiteBridge"
+            | "PopupWindowSiteBridge"
+            | "ForegroundStaging"
+            | "SysShadow"
+            | "CEF-OSC-WIDGET"
+    ) || class_name.contains("ScreenClipping")
+        || class_name.contains("Snipping")
+    {
+        return true;
+    }
+    matches!(
+        exe_name_lower,
+        "screenclippinghost.exe"
+            | "snippingtool.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "textinputhost.exe"
+            | "applicationframehost.exe"
+            | "gamebar.exe"
+            | "explorer.exe"
+            | "dwm.exe"
+            | "sharex.exe"
+            | "lightshot.exe"
+            | "greenshot.exe"
+            | "flameshot.exe"
+            | "picpick.exe"
+            | "fscapture.exe"
+            | "snagit32.exe"
+            | "snagit64.exe"
+            | "obs64.exe"
+            | "obs32.exe"
+            | "nvidia overlay.exe"
+            | "nvsphelper64.exe"
+            | "zalo.exe"
+            | "rusthub.exe"
+    )
+}
+
 pub fn is_fullscreen_game_active(hub_hwnd: HWND, own_pids: &[u32]) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -1724,27 +1785,31 @@ pub fn is_fullscreen_game_active(hub_hwnd: HWND, own_pids: &[u32]) -> bool {
 
         let mut cls_buf = [0u16; 128];
         let clen = GetClassNameW(fg, &mut cls_buf);
-        if clen > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Windows.UI.Core.CoreWindow"
-                    | "NotifyIconOverflowWindow"
-                    | "MultitaskingViewFrame"
-            ) {
-                return false;
-            }
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cls_buf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let exe_lower = if fg_pid != 0 {
+            get_process_image_path(fg_pid)
+                .and_then(|p| {
+                    Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+        if is_non_game_fullscreen_candidate(&exe_lower, &cls, ex_style) {
+            return false;
         }
 
+        // Only trust exclusive D3D fullscreen from SHQueryUserNotificationState — NEVER QUNS_BUSY
+        // or QUNS_PRESENTATION_MODE, which fire on Win+Shift+S screenshot snips and overlays!
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
-            }
-            if state == QUNS_BUSY {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return true;
             }
         }
@@ -1824,6 +1889,16 @@ mod tests {
         let still_running = child.try_wait().expect("try_wait").is_none();
         let _ = child.kill();
         let _ = child.wait();
-        assert!(still_running, "Detached child must survive TabCpuCapJob drop!");
+        assert!(still_running, "detached child must survive TabCpuCapJob drop");
+    }
+
+    #[test]
+    fn screenshot_and_overlay_windows_never_trigger_game_mode() {
+        assert!(is_non_game_fullscreen_candidate("screenclippinghost.exe", "Microsoft.UI.Content.PopupWindowSiteBridge", 0));
+        assert!(is_non_game_fullscreen_candidate("snippingtool.exe", "SnippingWindow", 0));
+        assert!(is_non_game_fullscreen_candidate("lightshot.exe", "Lightshot", 0));
+        assert!(is_non_game_fullscreen_candidate("unknownoverlay.exe", "CustomOverlay", 0x0000_0080)); // WS_EX_TOOLWINDOW
+        assert!(is_non_game_fullscreen_candidate("unknownoverlay.exe", "CustomOverlay", 0x0008_0000)); // WS_EX_LAYERED
+        assert!(!is_non_game_fullscreen_candidate("valorant-win64-shipping.exe", "UnrealWindow", 0x0004_0000));
     }
 }

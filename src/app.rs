@@ -559,6 +559,7 @@ pub struct HubApp {
     last_hide_or_switch: Option<Instant>,
     was_minimized: bool,
     is_game_mode: bool,
+    game_mode_first_seen: Option<Instant>,
 
     // Worker events
     tx: Sender<StoreEvent>,
@@ -778,6 +779,7 @@ impl HubApp {
                 last_hide_or_switch: None,
                 was_minimized: false,
                 is_game_mode: false,
+                game_mode_first_seen: None,
                 tx,
                 rx,
                 fg_hook,
@@ -2803,6 +2805,7 @@ impl HubApp {
     }
 
     fn leave_game_mode_if_active(&mut self, defer_sync: bool) {
+        self.game_mode_first_seen = None;
         if !self.is_game_mode {
             return;
         }
@@ -2824,10 +2827,23 @@ impl HubApp {
         self.health_tick_count = self.health_tick_count.wrapping_add(1);
         let cs = self.content_screen_rect();
         let vis = self.is_hub_visible_and_unminimized();
-        let game_now = if self.modal_open || (vis && self.is_hub_or_child_foreground()) {
+        let raw_game = if self.modal_open || (vis && self.is_hub_or_child_foreground()) {
             false
         } else {
             self.detect_game_mode()
+        };
+        // Require 8s of sustained fullscreen game activity before entering Game-Mode so screenshots,
+        // Alt+Tab peeks, and transient system overlays NEVER freeze or sleep user tabs!
+        let game_now = if raw_game {
+            if self.is_game_mode {
+                true
+            } else {
+                let first = *self.game_mode_first_seen.get_or_insert_with(Instant::now);
+                first.elapsed() >= Duration::from_secs(8)
+            }
+        } else {
+            self.game_mode_first_seen = None;
+            false
         };
         let entered_game = !self.is_game_mode && game_now;
         if entered_game {
@@ -2891,6 +2907,7 @@ impl HubApp {
             );
             if entered_game
                 && allow_auto_sleep
+                && t.is_web()
                 && !t.is_sleeping
                 && t.state == TabState::Embedded
                 && !t.app.is_sleep_exempt()
@@ -2913,7 +2930,14 @@ impl HubApp {
             }
         }
         if entered_game {
-            self.schedule_web_and_child_efficiency_now();
+            let cc = self.content_client_rect();
+            let cs_now = self.content_screen_rect();
+            for t in &mut self.tabs {
+                if !t.is_web() && t.is_active {
+                    t.sync_visibility_and_bounds(cc, cs_now, false);
+                }
+            }
+            self.schedule_web_and_child_efficiency();
         } else if shared_child_sleep_changed {
             self.schedule_web_and_child_efficiency();
         }
