@@ -14,11 +14,11 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab Friendly + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,648,128 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `B8B706B5DD59FBC24D25D3224CB9B79EFB5A4AAD61AE251BD54F66B6C9F21D74` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`36,377 LOC`** (`635` + `35,742` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab & Exception Rules + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,651,200 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `0CB258332A1201C71467545AA76B0FCBA0811C49AF6347362C45EF60465A5EB0` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`38,115 LOC`** (`698` + `37,417` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`25/25 passed`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`26/26 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
 | **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
@@ -184,6 +184,9 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 2. **Debounce 8 giây & Game-Mode Alt-Tab Friendly không đóng băng tab (`src/app.rs`):**
    - `on_health_tick()` yêu cầu `detect_game_mode()` giữ liên tục `>= 8s` (`game_mode_first_seen`) mới bật `is_game_mode = true`, nên chụp màn hình hay liếc `Alt+Tab` không bao giờ kích nhầm.
    - Khi vào Game-Mode: **không** ép ngủ (`TrySuspend` / `NtSuspendProcess`) hay ẩn `child_hwnd`/`WebView2` để vừa chơi game vừa `Alt+Tab` qua lại tức thì không khựng/không mất màn hình; chỉ âm thầm áp `EcoQoS` + Working Set trim (`WM_SYNC_PROCESS_EFFICIENCY`), giải phóng backbuffer Direct2D và giãn `TIMER_HEALTH` (`6000ms`), rồi khôi phục ưu tiên `NORMAL` trong `< 0.05ms` khi `Alt+Tab` quay lại. Ngủ tab vẫn tuân thủ hoàn toàn cấu hình Auto-Sleep của người dùng.
+3. **Game-Mode tôn trọng triệt để quy tắc ngoại lệ (`src/app.rs`, `src/dock.rs`):**
+   - Bổ sung `is_policy_game_mode_exempt` / `tab_exempt_from_game_mode` (unit test `game_mode_respects_sleep_and_media_exception_rules`): mọi tab đặt **`SleepPolicy == "Never"` ("Không ngủ")** ở bất kỳ danh mục nào (hoặc đang phát âm thanh chưa tắt tiếng khi bật `sleep_never_with_media` / `"WhenSilent"`, trừ `"AfterIdle"`) **không bao giờ** bị ép `EcoQoS`, giới hạn CPU `15%`, `MEMORY_USAGE_LEVEL_LOW` hay Working Set trim kể cả khi Game-Mode đang bật.
+   - `apply_efficiency_for_state()` (`src/dock.rs`) mở rộng giữ ấm từ `Social + Never` sang toàn bộ app `Never` (`keep_exempt_warm`), giữ `NORMAL` priority & `0%` CPU cap cho cả native tab lẫn shared/child WebView2 trong Game-Mode.
 
 ---
 

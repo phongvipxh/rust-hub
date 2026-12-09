@@ -6837,24 +6837,47 @@ unsafe fn hub_wnd_proc_inner(
                 if app.torn_down {
                     return LRESULT(0);
                 }
-                let vis = app.is_hub_visible_and_unminimized() && !app.is_game_mode;
+                let game_mode = app.is_game_mode;
+                let protect_media = app.config.sleep_never_with_media;
+                let shared_wv2_audio = app.shared_wv2_audio_active;
+                let vis = app.is_hub_visible_and_unminimized() && !game_mode;
                 if trim_bg_now {
-                    // Apply deferred background EcoQoS / Working Set trim to inactive native tabs after 15s idle (or minimize/tray)
+                    // Apply deferred background EcoQoS / Working Set trim to inactive native tabs after 15s idle (or minimize/tray),
+                    // while respecting exception rules ("Không ngủ" / media protection) during Game Mode.
                     for t in &mut app.tabs {
-                        if !(t.is_active && vis) {
+                        let exempt_in_gm =
+                            game_mode && tab_exempt_from_game_mode(t, protect_media, shared_wv2_audio);
+                        if !(t.is_active && vis) && !exempt_in_gm {
                             t.apply_deferred_bg_efficiency_if_needed();
+                        }
+                    }
+                }
+                if game_mode {
+                    // Keep exempted native tabs unthrottled (NORMAL priority, 0% CPU cap) while Game Mode is active.
+                    for t in &mut app.tabs {
+                        if tab_exempt_from_game_mode(t, protect_media, shared_wv2_audio) {
+                            t.ensure_foreground_efficiency_if_needed();
                         }
                     }
                 }
                 let has_any_web = app.tabs.iter().any(|t| t.is_web());
                 let web_engine = app.web_engine.clone();
                 let shared_web_bpid = app.web_engine.browser_pid();
-                let any_web_visible = app
+                let is_gm_exempt = |t: &TabInstance| {
+                    game_mode && tab_exempt_from_game_mode(t, protect_media, shared_wv2_audio)
+                };
+                let any_web_exempt = app
+                    .tabs
+                    .iter()
+                    .any(|t| t.is_web() && !t.is_sleeping && is_gm_exempt(t));
+                let web_hub_warm = vis || any_web_exempt;
+                let any_web_visible = (app
                     .active_tab
                     .and_then(|i| app.tabs.get(i))
                     .map(|t| t.is_web() && !t.is_sleeping)
                     .unwrap_or(false)
-                    && vis;
+                    && vis)
+                    || any_web_exempt;
                 let any_web_audio = app
                     .tabs
                     .iter()
@@ -6863,10 +6886,21 @@ unsafe fn hub_wnd_proc_inner(
                     .tabs
                     .iter()
                     .filter(|t| {
-                        t.is_web() && !t.is_sleeping && ((t.is_active && vis) || t.has_active_audio)
+                        t.is_web()
+                            && !t.is_sleeping
+                            && ((t.is_active && vis) || t.has_active_audio || is_gm_exempt(t))
                     })
                     .filter_map(|t| t.web_slot.clone())
                     .collect();
+                let exempt_web_slots: Vec<Rc<RefCell<WebTabSlot>>> = if game_mode {
+                    app.tabs
+                        .iter()
+                        .filter(|t| t.is_web() && !t.is_sleeping && is_gm_exempt(t))
+                        .filter_map(|t| t.web_slot.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let bg_low_mem_slots: Vec<Rc<RefCell<WebTabSlot>>> = if trim_bg_now {
                     app.tabs
                         .iter()
@@ -6875,6 +6909,7 @@ unsafe fn hub_wnd_proc_inner(
                                 && !t.is_sleeping
                                 && !t.has_active_audio
                                 && !(t.is_active && vis)
+                                && !is_gm_exempt(t)
                         })
                         .filter_map(|t| t.web_slot.clone())
                         .collect()
@@ -6901,7 +6936,8 @@ unsafe fn hub_wnd_proc_inner(
                             && !t.is_sleeping
                             && ((t.is_active && vis)
                                 || t.has_active_audio
-                                || t.app.category.eq_ignore_ascii_case("Music"))
+                                || t.app.category.eq_ignore_ascii_case("Music")
+                                || is_gm_exempt(t))
                     });
                 let child_gen = app.child_wv2_eff_gen.clone();
                 let child_lock = app.child_wv2_eff_lock.clone();
@@ -6925,7 +6961,7 @@ unsafe fn hub_wnd_proc_inner(
                         live_fids,
                         any_web_visible,
                         any_web_audio,
-                        vis,
+                        web_hub_warm,
                         safe_trim,
                     );
                 }
@@ -6947,6 +6983,13 @@ unsafe fn hub_wnd_proc_inner(
                             Some(&child_lock),
                         );
                     });
+                }
+
+                for slot in exempt_web_slots {
+                    if WEB_EFF_DISPATCH_GEN.load(Ordering::SeqCst) != my_dispatch_gen {
+                        break;
+                    }
+                    WebTabSlot::set_low_memory_rc(&slot, false);
                 }
 
                 for slot in bg_low_mem_slots {
@@ -7535,6 +7578,28 @@ pub fn resolve_omnibox_input(raw: &str) -> Option<String> {
     Some(google(trimmed))
 }
 
+#[inline]
+fn is_policy_game_mode_exempt(
+    is_sleep_exempt: bool,
+    should_protect_media: bool,
+    is_audible: bool,
+) -> bool {
+    is_sleep_exempt || (should_protect_media && is_audible)
+}
+
+#[inline]
+fn tab_exempt_from_game_mode(
+    t: &TabInstance,
+    global_never_with_media: bool,
+    shared_wv2_audio_active: bool,
+) -> bool {
+    is_policy_game_mode_exempt(
+        t.app.is_sleep_exempt(),
+        t.app.should_protect_media(global_never_with_media),
+        t.is_audible_for_sleep(shared_wv2_audio_active),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7675,5 +7740,78 @@ mod tests {
         enqueue_deferred_msg(&mut q, WM_LAUNCH_RESULT, WPARAM(0), LPARAM(0x1234));
         enqueue_deferred_msg(&mut q, WM_AUDIO_SNAPSHOT, WPARAM(0), LPARAM(0x5678));
         assert_eq!(q.len(), 66);
+    }
+
+    #[test]
+    fn game_mode_respects_sleep_and_media_exception_rules() {
+        let never = crate::config::HubAppEntry {
+            sleep_policy: "Never".to_string(),
+            ..Default::default()
+        };
+        let after_idle = crate::config::HubAppEntry {
+            sleep_policy: "AfterIdle".to_string(),
+            ..Default::default()
+        };
+        let when_silent = crate::config::HubAppEntry {
+            sleep_policy: "WhenSilent".to_string(),
+            ..Default::default()
+        };
+        let auto = crate::config::HubAppEntry {
+            sleep_policy: "Auto".to_string(),
+            ..Default::default()
+        };
+
+        // Never ("Không ngủ"): always exempt in Game Mode regardless of audio or global setting.
+        assert!(is_policy_game_mode_exempt(
+            never.is_sleep_exempt(),
+            never.should_protect_media(false),
+            false
+        ));
+        assert!(is_policy_game_mode_exempt(
+            never.is_sleep_exempt(),
+            never.should_protect_media(true),
+            false
+        ));
+
+        // AfterIdle ("Vẫn ngủ kể cả đang phát"): never exempt even if audible + global media guard enabled.
+        assert!(!is_policy_game_mode_exempt(
+            after_idle.is_sleep_exempt(),
+            after_idle.should_protect_media(true),
+            true
+        ));
+
+        // WhenSilent: follows global sleep_never_with_media toggle — exempt only when enabled & actively audible.
+        assert!(is_policy_game_mode_exempt(
+            when_silent.is_sleep_exempt(),
+            when_silent.should_protect_media(true),
+            true
+        ));
+        assert!(!is_policy_game_mode_exempt(
+            when_silent.is_sleep_exempt(),
+            when_silent.should_protect_media(true),
+            false
+        ));
+        assert!(!is_policy_game_mode_exempt(
+            when_silent.is_sleep_exempt(),
+            when_silent.should_protect_media(false),
+            true
+        ));
+
+        // Auto: follows global sleep_never_with_media toggle when audible.
+        assert!(is_policy_game_mode_exempt(
+            auto.is_sleep_exempt(),
+            auto.should_protect_media(true),
+            true
+        ));
+        assert!(!is_policy_game_mode_exempt(
+            auto.is_sleep_exempt(),
+            auto.should_protect_media(true),
+            false
+        ));
+        assert!(!is_policy_game_mode_exempt(
+            auto.is_sleep_exempt(),
+            auto.should_protect_media(false),
+            true
+        ));
     }
 }

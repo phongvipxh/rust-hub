@@ -882,6 +882,17 @@ impl TabInstance {
         }
     }
 
+    /// Ensures an exempted native tab remains unthrottled (NORMAL priority, 0% CPU cap).
+    pub fn ensure_foreground_efficiency_if_needed(&mut self) {
+        if !self.is_web() && self.state == TabState::Embedded && !self.is_sleeping {
+            if self.last_bg_efficiency != Some(false) {
+                self.apply_efficiency_for_state(false);
+            } else if self.child_pid != 0 {
+                crate::sys::restore_pid_normal_fast(self.child_pid);
+            }
+        }
+    }
+
     pub fn apply_efficiency_for_state(&mut self, background: bool) {
         if self.is_web() {
             if !self.is_sleeping {
@@ -897,14 +908,15 @@ impl TabInstance {
         if self.state != TabState::Embedded || pid == 0 {
             return;
         }
-        // Never throttle CPU of Music apps, active audio tabs, or always-awake Social chat apps (e.g. fMess) -> zero stutter & instant notification wake!
-        let keep_chat_warm = self.app.category.eq_ignore_ascii_case("Social")
-            && self.app.sleep_policy.eq_ignore_ascii_case("Never");
+        // Never throttle CPU or memory of SleepPolicy::Never ("Không ngủ") apps, Music apps, or active audio tabs.
+        // Social + Never keeps gentle background working-set trim in normal usage while preserving NORMAL priority & 0% CPU cap.
+        let keep_exempt_warm = self.app.is_sleep_exempt();
+        let is_social_exempt = keep_exempt_warm && self.app.category.eq_ignore_ascii_case("Social");
         let apply_eco_cpu = background
             && !self.has_active_audio
             && !self.app.category.eq_ignore_ascii_case("Music")
-            && !keep_chat_warm;
-        let apply_bg_trim = background && !keep_chat_warm;
+            && !keep_exempt_warm;
+        let apply_bg_trim = background && !keep_exempt_warm;
 
         // Zero-polling OS kernel CPU cap (15%) via per-tab nested Job Object:
         // Safe to update even while process is suspended so Settings/Category edits never leave a stale cap on wake!
@@ -926,7 +938,7 @@ impl TabInstance {
         let gen_arc = self.eff_gen.clone();
         let lock_arc = self.eff_lock.clone();
         let exclude_wv2 = self.uses_shared_child_wv2;
-        if keep_chat_warm {
+        if is_social_exempt {
             // Keep fMess/Social chat tabs responsive (NORMAL priority, 0 CPU cap, never suspended)
             // while still applying gentle Windows 11 EcoQoS + Working Set trim in background!
             std::thread::spawn(move || {
