@@ -1055,6 +1055,35 @@ impl HistoryPopup {
         }
     }
 
+    pub fn reposition(&self, hub_hwnd: HWND, anchor_client_rect_dip: RECT, hub_dpi: f32) {
+        if !self.visible || hub_hwnd.0.is_null() {
+            return;
+        }
+        let hwnd = self.inner.borrow().hwnd;
+        if hwnd.0.is_null() || unsafe { !IsWindow(hwnd).as_bool() } {
+            return;
+        }
+        let scale = (hub_dpi / 96.0).max(1.0);
+        let mut pt = POINT {
+            x: (anchor_client_rect_dip.left as f32 * scale).round() as i32,
+            y: ((anchor_client_rect_dip.bottom + 2) as f32 * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(hub_hwnd, &mut pt);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                pt.x,
+                pt.y,
+                0,
+                0,
+                SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
+    }
+
     pub fn hide(&mut self) {
         if !self.visible {
             return;

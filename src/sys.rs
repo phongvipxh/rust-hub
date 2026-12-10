@@ -1833,14 +1833,14 @@ pub fn play_notification_sound_async() {
     {
         return;
     }
-    unsafe {
+    std::thread::spawn(|| unsafe {
         let alias = to_wide("Notification.Default");
         let _ = PlaySoundW(
             PCWSTR(alias.as_ptr()),
             None,
             SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
         );
-    }
+    });
 }
 
 #[allow(unused_variables)]

@@ -32,8 +32,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, IsWindowVisible, SendMessageW, SetForegroundWindow, ShowWindow,
-    SW_RESTORE, SW_SHOW, WM_COPYDATA,
+    FindWindowW, IsIconic, IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SW_SHOW, WM_COPYDATA,
 };
 
 fn main() {
@@ -82,11 +82,15 @@ fn main() {
                         cbData: bytes.len() as u32,
                         lpData: bytes.as_ptr() as *mut _,
                     };
-                    let _ = SendMessageW(
+                    let mut res = 0usize;
+                    let _ = SendMessageTimeoutW(
                         hwnd,
                         WM_COPYDATA,
                         WPARAM(0),
                         LPARAM(&cds as *const _ as isize),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        1500,
+                        Some(&mut res),
                     );
                 }
                 OleUninitialize();

@@ -35,10 +35,10 @@ use crate::tray::{
 };
 use crate::webview::{
     NewWebTabRequest, SharedWebEngine, WebTabSlot, WM_ADBLOCK_ENGINE_READY,
-    WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_COSMETIC_PICKED, WM_WEBVIEW_ENV_READY,
-    WM_WEBVIEW_FOCUS_TAB, WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_NEW_TAB, WM_WEBVIEW_PREV_EXITED,
-    WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE, WM_WEBVIEW_TAB_SUSPEND_DONE,
-    WM_WEBVIEW_TAB_SUSPEND_RETRY,
+    WM_WEBVIEW_BROWSER_EXITED, WM_WEBVIEW_COSMETIC_PICKED, WM_WEBVIEW_DRAIN_NOTIFS,
+    WM_WEBVIEW_ENV_READY, WM_WEBVIEW_FOCUS_TAB, WM_WEBVIEW_FULLSCREEN, WM_WEBVIEW_NEW_TAB,
+    WM_WEBVIEW_PREV_EXITED, WM_WEBVIEW_SB_RESULT, WM_WEBVIEW_TAB_READY, WM_WEBVIEW_TAB_STATE,
+    WM_WEBVIEW_TAB_SUSPEND_DONE, WM_WEBVIEW_TAB_SUSPEND_RETRY,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -974,7 +974,7 @@ impl HubApp {
         self.hide_tab_preview();
         self.tooltip.hide();
         self.hide_addr_suggestions();
-        self.monitor.close_and_join();
+        self.monitor.close_async();
         unsafe {
             if self.pre_fs_style == 0 {
                 self.pre_fs_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
@@ -1205,6 +1205,8 @@ impl HubApp {
                 HK_WEB_FWD,
                 HK_WEB_RELOAD,
                 HK_MONITOR,
+                HK_FULLSCREEN,
+                HK_HISTORY,
             ] {
                 let _ = UnregisterHotKey(self.hwnd, id);
             }
@@ -1933,8 +1935,7 @@ impl HubApp {
             self.tooltip.hide();
             self.tooltip_text = None;
             if self.address_bar_open {
-                self.address_bar_open = false;
-                self.sync_addr_edit_bounds();
+                self.collapse_address_bar(false);
             }
         }
         self.active_tab = index;
@@ -3360,6 +3361,16 @@ impl HubApp {
         );
     }
 
+    fn reposition_addr_suggestions(&self) {
+        if !self.address_bar_open || !self.history_popup.is_visible() {
+            return;
+        }
+        let (w_dip, _) = self.client_size_dip();
+        let (_, bar_r, _, _, _, _, _) = Renderer::compute_addr_bar_rects(w_dip);
+        let dpi = window_dpi_scale(self.hwnd) * 96.0;
+        self.history_popup.reposition(self.hwnd, bar_r, dpi);
+    }
+
     fn hide_addr_suggestions(&mut self) {
         self.addr_sugg_idx = None;
         self.history_popup.hide();
@@ -3819,7 +3830,7 @@ impl HubApp {
         self.hide_tab_preview();
         self.tooltip.hide();
         self.hide_addr_suggestions();
-        self.monitor.close_and_join();
+        self.monitor.close_async();
         // Synchronously hide responsive docked native children BEFORE hiding Hub so Windows never momentarily
         // transfers foreground to an owned child (and native_hide_confirmed is immediately true for Toast wake!).
         for t in &mut self.tabs {
@@ -5777,6 +5788,10 @@ unsafe extern "system" fn hub_wnd_proc(
     }
     let cell = &*(ptr as *const RefCell<HubApp>);
 
+    if msg == WM_WEBVIEW_DRAIN_NOTIFS {
+        crate::webview::drain_handled_notifications();
+        return LRESULT(0);
+    }
     if msg == WM_DRAIN_DEFERRED || (msg == WM_TIMER && wparam.0 == TIMER_DEFERRED_DRAIN) {
         DEFERRED_DRAIN_POSTED.with(|f| f.set(false));
         let _ = KillTimer(hwnd, TIMER_DEFERRED_DRAIN);
@@ -7283,6 +7298,9 @@ unsafe fn hub_wnd_proc_inner(
         WM_COPYDATA => {
             let cds = &*(lparam.0 as *const COPYDATASTRUCT);
             if let Ok(mut app) = cell.try_borrow_mut() {
+                if app.torn_down {
+                    return LRESULT(0);
+                }
                 app.restore_from_tray();
                 if !app.modal_open && cds.cbData > 0 && !cds.lpData.is_null() {
                     let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
@@ -7472,9 +7490,9 @@ unsafe fn hub_wnd_proc_inner(
             }
         }
         WM_MOVE => {
-            if let Ok(mut app) = cell.try_borrow_mut() {
+            if let Ok(app) = cell.try_borrow() {
                 if app.address_bar_open && app.history_popup.is_visible() {
-                    app.refresh_addr_suggestions();
+                    app.reposition_addr_suggestions();
                 }
             }
         }

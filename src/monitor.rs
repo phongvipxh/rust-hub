@@ -1553,6 +1553,26 @@ impl MonitorController {
         self.stop_and_join_worker();
     }
 
+    /// Non-blocking close for live UI transitions (fullscreen/tray): signals worker exit without
+    /// stalling the Win32 UI thread behind an in-flight `pdh.dll` counter sample.
+    pub fn close_async(&mut self) {
+        if !self.hwnd.0.is_null() {
+            let h = self.hwnd;
+            self.hwnd = HWND::default();
+            unsafe {
+                if IsWindow(h).as_bool() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+        }
+        let (lk, cv) = &*self.stop;
+        if let Ok(mut g) = lk.lock() {
+            *g = true;
+            cv.notify_all();
+        }
+        let _ = self.worker.take();
+    }
+
     fn stop_and_join_worker(&mut self) {
         let (lk, cv) = &*self.stop;
         if let Ok(mut g) = lk.lock() {

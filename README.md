@@ -43,7 +43,7 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 ---
 
-## Module Structure (`build.rs` + `src/` — 19 Files, 40,087 LOC)
+## Module Structure (`build.rs` + `src/` — 19 Files, 40,191 LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |

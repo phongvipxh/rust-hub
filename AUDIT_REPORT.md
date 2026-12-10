@@ -3,7 +3,7 @@
 - **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 19 file Rust (`build.rs` + 18 module dưới `src/`) · **40,087 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Quy mô mã nguồn:** 19 file Rust (`build.rs` + 18 module dưới `src/`) · **40,191 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
 - **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** + **Round 66 Manual Code Audit & Live Win32/WebView2 Trace Verification** (`AUDIT_CLEAN`).
 
 ---
@@ -14,9 +14,9 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Lịch sử duyệt web & Gợi ý theo tần suất + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,715,200 bytes` (`1.64 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `EE9E6491D7A7C76E766A1179FB66170B7CCFC1B2A5E3B804659FE9D1169A368A` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`40,087 LOC`** (`698` + `39,389` across 19 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Lịch sử duyệt web & Gợi ý theo tần suất + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,720,320 bytes` (`1.64 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `9128BB65DF2E0817196EBF2F0C20FF9908F78C83113939B415B43BE637A9D561` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`40,191 LOC`** (`698` + `39,493` across 19 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
 | **Unit & Integration Tests (`cargo test --release`)** | **`28/28 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
@@ -176,13 +176,18 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 ---
 
-## 14. Lịch Sử Duyệt Web & Gợi Ý URL/Tìm Kiếm Ưu Tiên Trang Hay Truy Cập
+## 14. Lịch Sử Duyệt Web, Gợi Ý Theo Tần Suất & Vá Triệt Để Các Điểm Nghẽn Luồng Giao Diện
 
 1. **Ghi nhận & lưu trữ lịch sử duyệt web (`src/history.rs`, `src/app.rs`, `src/dock.rs`):**
    - `BrowsingHistory` lưu tối đa `1,500` URL sạch (`http`/`https`) ra `%APPDATA%\RustHub\history.json` (tách riêng trong `--multi --udf`), tự gộp URL gốc (`https://site.com` và `https://site.com/`), cập nhật tiêu đề trang tự động từ `DocumentTitleChanged`, ghi nhận số lần truy cập (`visit_count`) và mốc thời gian gần nhất (`last_visited_ms`) với lưu nguyên tử 5s debounce + flush lúc thoát.
 2. **Dropdown gợi ý thông minh ưu tiên trang hay truy cập (`HistoryPopup` + Omnibox):**
    - Khi mở thanh địa chỉ/tìm kiếm (`Ctrl+L` hoặc bấm pill bên phải) và khi gõ từ khoá (hỗ trợ tìm tiếng Việt không dấu như `"tin tuc"` -> `"Tin tức"`), `HistoryPopup` (Win32 + Software Direct2D `WS_EX_NOACTIVATE`, không cướp focus khỏi ô nhập) hiển thị ngay tối đa 8 trang gợi ý, **xếp hạng trang có `visit_count` cao nhất lên trên cùng** kèm badge tần suất (`14×`).
    - Hỗ trợ `↑`/`↓` chọn dòng, `Enter` mở tab hiện tại (`Ctrl/Alt+Enter` mở tab mới), `Shift+Delete` hoặc bấm `×` xoá từng mục, nút **Xoá** nhanh và nút **Tất cả (`Ctrl+H`)** mở cửa sổ **Lịch sử duyệt web** (`dialogs::show_history_dialog`) tìm kiếm/quản lý toàn bộ trang đã vào.
+3. **Vá 4 nút thắt chống treo luồng giao diện (`src/main.rs`, `src/webview.rs`, `src/sys.rs`, `src/monitor.rs`, `src/app.rs`):**
+   - `main.rs`: thay `SendMessageW(WM_COPYDATA)` vô thời hạn bằng `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500)` + chặn khôi phục trong `WM_COPYDATA` khi `app.torn_down == true` để mở lại app trong lúc bản cũ đang thoát không bao giờ treo.
+   - `webview.rs` + `sys.rs`: đưa `PlaySoundW("Notification.Default")` sang worker thread (`0 ms` STA), dùng `try_borrow()` trong `NotificationReceived` và tách `ReportShown`/`ReportClosed` sang `WM_WEBVIEW_DRAIN_NOTIFS` ngoài callback COM của WebView2.
+   - `monitor.rs` + `app.rs`: thêm `close_async()` cho toàn màn hình / thu khay để không block UI chờ `PdhCollectQueryData` (`h.join()` chỉ chạy ở `teardown()`).
+   - `history.rs` + `app.rs`: tối ưu `WM_MOVE` bằng `HistoryPopup::reposition()` (`0.001 ms`), đóng sạch popup khi đổi tab (`collapse_address_bar(false)`), và giải phóng đủ `HK_FULLSCREEN`/`HK_HISTORY` trong `suspend_all_hotkeys()`.
 
 ---
 

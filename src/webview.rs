@@ -23,7 +23,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2GetProcessExtendedInfosCompletedHandler,
     ICoreWebView2IsDocumentPlayingAudioChangedEventHandler, ICoreWebView2IsMutedChangedEventHandler,
     ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventHandler,
-    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2PermissionRequestedEventArgs3,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Notification,
+    ICoreWebView2PermissionRequestedEventArgs3,
     ICoreWebView2PermissionRequestedEventHandler, ICoreWebView2ProcessFailedEventHandler,
     ICoreWebView2Profile3, ICoreWebView2Settings3,
     ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
@@ -98,6 +99,28 @@ pub const WM_WEBVIEW_FOCUS_TAB: u32 = WM_USER + 234;
 pub const WM_WEBVIEW_COSMETIC_PICKED: u32 = WM_USER + 235;
 pub const WM_ADBLOCK_ENGINE_READY: u32 = WM_USER + 236;
 pub const WM_WEBVIEW_NEW_TAB: u32 = WM_USER + 238;
+pub const WM_WEBVIEW_DRAIN_NOTIFS: u32 = WM_USER + 250;
+
+thread_local! {
+    static PENDING_HANDLED_NOTIFS: RefCell<VecDeque<ICoreWebView2Notification>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+pub fn drain_handled_notifications() {
+    let items: Vec<ICoreWebView2Notification> = PENDING_HANDLED_NOTIFS.with(|q| {
+        if let Ok(mut b) = q.try_borrow_mut() {
+            b.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    for n in items {
+        unsafe {
+            let _ = n.ReportShown();
+            let _ = n.ReportClosed();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NewWebTabRequest {
@@ -2543,7 +2566,7 @@ impl SharedWebEngine {
                             );
 
                             // 5b. Native DND / Quiet Hours notification gate (suppress floating OS toasts while allowing chime)
-                            attach_notification_handler(&wv, slot_cb.clone(), is_messenger_cell.clone());
+                            attach_notification_handler(&wv, slot_cb.clone(), is_messenger_cell.clone(), hub);
 
                             // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
@@ -3919,6 +3942,7 @@ unsafe fn attach_notification_handler(
     wv: &ICoreWebView2,
     slot_cb: Rc<RefCell<WebTabSlot>>,
     is_messenger_cell: Rc<RefCell<bool>>,
+    hub_hwnd: HWND,
 ) {
     let Ok(wv24) = wv.cast::<ICoreWebView2_24>() else {
         return;
@@ -3936,13 +3960,22 @@ unsafe fn attach_notification_handler(
             if let Ok(notif) = args.Notification() {
                 let mut silent = BOOL(0);
                 let _ = notif.IsSilent(&mut silent);
-                let _ = notif.ReportShown();
-                let _ = notif.ReportClosed();
-                let tab_muted = slot_cb.borrow().is_muted;
-                let is_msgr = *is_messenger_cell.borrow();
+                let tab_muted = slot_cb.try_borrow().map(|b| b.is_muted).unwrap_or(false);
+                let is_msgr = is_messenger_cell.try_borrow().map(|b| *b).unwrap_or(false);
                 // Messenger already plays its own SoundPlayer chime unless tab-muted; play gentle OS alias for other unmuted sites.
                 if !silent.as_bool() && !tab_muted && !is_msgr {
                     crate::sys::play_notification_sound_async();
+                }
+                // Defer ReportShown/ReportClosed cleanly outside the active WebView2 NotificationReceived COM callback.
+                PENDING_HANDLED_NOTIFS.with(|q| {
+                    if let Ok(mut b) = q.try_borrow_mut() {
+                        if b.len() < 64 {
+                            b.push_back(notif);
+                        }
+                    }
+                });
+                if !hub_hwnd.0.is_null() {
+                    let _ = PostMessageW(hub_hwnd, WM_WEBVIEW_DRAIN_NOTIFS, WPARAM(0), LPARAM(0));
                 }
             }
             Ok(())
