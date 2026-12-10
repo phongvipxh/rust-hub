@@ -1,7 +1,7 @@
 use crate::adblock;
 use crate::config::HubConfig;
 use crate::favicon;
-use crate::messenger::{self, MessengerOptions};
+use crate::messenger;
 use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
 use std::cell::RefCell;
@@ -618,7 +618,6 @@ pub struct WebOptConfig {
     pub app_language: String,  // "vi-VN" | "en-US" | "system"
     pub optimize_media: bool,
     pub auto_hd_video: bool,
-    pub messenger: MessengerOptions,
     pub whitelisted_hosts: Vec<String>,
     pub custom_cosmetic: HashMap<String, Vec<String>>,
 }
@@ -632,15 +631,6 @@ impl WebOptConfig {
             app_language: cfg.app_language.clone(),
             optimize_media: cfg.web_optimize_media,
             auto_hd_video: cfg.web_auto_hd_video,
-            messenger: MessengerOptions {
-                desktop_layout: cfg.messenger_desktop_layout,
-                pinned_chats: cfg.messenger_pinned_chats,
-                block_typing: cfg.messenger_block_typing,
-                hide_avatars: cfg.messenger_hide_avatars,
-                redact_mode: cfg.messenger_redact_mode,
-                spellcheck: cfg.messenger_spellcheck,
-                app_language: cfg.app_language.clone(),
-            },
             whitelisted_hosts: cfg
                 .adblock_whitelisted_hosts
                 .iter()
@@ -1605,14 +1595,9 @@ impl WebTabSlot {
         }
         if !reload_after {
             let wl_json = serde_json::to_string(&opt.whitelisted_hosts).unwrap_or_else(|_| "[]".into());
-            let msgr_js = if is_msgr {
-                messenger::build_live_update_js(&opt.messenger)
-            } else {
-                String::new()
-            };
             let js = format!(
-                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{},autoHd:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();{}",
-                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media, opt.auto_hd_video, msgr_js
+                "window.__RH_WHITELIST={};window.__RH_OPT={{adblock:{},sponsorblock:{},codec:{:?},optMedia:{},autoHd:{}}};if(window.__rhApplyOpt)window.__rhApplyOpt();",
+                wl_json, site_adblock_on, opt.sponsorblock_enabled, opt.yt_codec_mode, opt.optimize_media, opt.auto_hd_video
             );
             let wjs = to_wide(&js);
             unsafe {
@@ -6087,7 +6072,7 @@ fn build_document_start_script(
     );
     if is_messenger_tab {
         script.push('\n');
-        script.push_str(&messenger::build_messenger_script(&opt.messenger));
+        script.push_str(messenger::build_messenger_script());
     }
     script
 }

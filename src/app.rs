@@ -546,7 +546,9 @@ pub struct HubApp {
     pub hover_right_btn: Option<usize>,
     pub hover_adblock_btn: bool,
     pub hover_monitor_btn: bool,
+    pub hover_history_btn: bool,
     pub hover_seg: Option<usize>,
+    pub hover_btn_history: bool,
     pub hover_top_btn: Option<usize>,
     pub hover_filter: Option<usize>,
     pub hover_card: Option<usize>,
@@ -771,7 +773,9 @@ impl HubApp {
                 hover_right_btn: None,
                 hover_adblock_btn: false,
                 hover_monitor_btn: false,
+                hover_history_btn: false,
                 hover_seg: None,
+                hover_btn_history: false,
                 hover_top_btn: None,
                 hover_filter: None,
                 hover_card: None,
@@ -1636,6 +1640,7 @@ impl HubApp {
             hover_right_btn: self.hover_right_btn,
             hover_adblock_btn: self.hover_adblock_btn,
             hover_monitor_btn: self.hover_monitor_btn,
+            hover_history_btn: self.hover_history_btn,
             monitor_open: self.monitor.is_open(),
             active_web_adblock_on,
             active_web_blocked_count,
@@ -1647,6 +1652,7 @@ impl HubApp {
             app_cards: &app_cards,
             catalog_cards: &cat_cards,
             hover_seg: self.hover_seg,
+            hover_btn_history: self.hover_btn_history,
             hover_top_btn: self.hover_top_btn,
             hover_filter: self.hover_filter,
             hover_card: self.hover_card,
@@ -2258,6 +2264,7 @@ impl HubApp {
             || pt_in_rect(lo.addr_toggle_rect, x, y)
             || pt_in_rect(lo.new_tab_rect, x, y)
             || pt_in_rect(lo.adblock_btn_rect, x, y)
+            || pt_in_rect(lo.history_btn_rect, x, y)
             || pt_in_rect(lo.monitor_btn_rect, x, y)
         {
             return false;
@@ -4175,7 +4182,9 @@ impl HubApp {
             right_btn: Option<usize>,
             adblock_btn: bool,
             monitor_btn: bool,
+            history_btn: bool,
             seg: Option<usize>,
+            btn_history: bool,
             top_btn: Option<usize>,
             filter: Option<usize>,
             card: Option<usize>,
@@ -4202,7 +4211,9 @@ impl HubApp {
             right_btn: s.hover_right_btn,
             adblock_btn: s.hover_adblock_btn,
             monitor_btn: s.hover_monitor_btn,
+            history_btn: s.hover_history_btn,
             seg: s.hover_seg,
+            btn_history: s.hover_btn_history,
             top_btn: s.hover_top_btn,
             filter: s.hover_filter,
             card: s.hover_card,
@@ -4230,7 +4241,9 @@ impl HubApp {
         self.hover_right_btn = None;
         self.hover_adblock_btn = false;
         self.hover_monitor_btn = false;
+        self.hover_history_btn = false;
         self.hover_seg = None;
+        self.hover_btn_history = false;
         self.hover_top_btn = None;
         self.hover_filter = None;
         self.hover_card = None;
@@ -4315,6 +4328,10 @@ impl HubApp {
                 }
             }
         }
+        if pt_in_rect(lo.history_btn_rect, x, y) {
+            self.hover_history_btn = true;
+            tip = Some("Lịch sử duyệt web (Ctrl+H)".into());
+        }
         if pt_in_rect(lo.monitor_btn_rect, x, y) {
             self.hover_monitor_btn = true;
             tip = Some("Theo dõi Tài nguyên thực tế · RAM, CPU, GPU (Ctrl+Shift+M)".into());
@@ -4339,6 +4356,9 @@ impl HubApp {
                 self.hover_seg = Some(0);
             } else if pt_in_rect(lo.seg_discover, x, y) {
                 self.hover_seg = Some(1);
+            } else if pt_in_rect(lo.btn_history, x, y) {
+                self.hover_btn_history = true;
+                tip = Some("Xem toàn bộ lịch sử duyệt web & tìm kiếm (Ctrl+H)".into());
             }
             if pt_in_rect(lo.btn_action_1, x, y) {
                 self.hover_top_btn = Some(0);
@@ -4350,7 +4370,11 @@ impl HubApp {
                 self.hover_top_btn = Some(3);
             }
 
-            if self.page_index == 0 {
+            if pt_in_rect(lo.btn_history, x, y) {
+            self.schedule_modal(PendingModal::ShowHistory);
+            return;
+        }
+        if self.page_index == 0 {
                 for i in 0..lo.app_card_rects.len() {
                     if pt_in_rect(lo.app_more_rects[i], x, y) {
                         self.hover_card = Some(i);
@@ -4534,6 +4558,10 @@ impl HubApp {
             }
         }
 
+        if pt_in_rect(lo.history_btn_rect, x, y) {
+            self.schedule_modal(PendingModal::ShowHistory);
+            return;
+        }
         if pt_in_rect(lo.monitor_btn_rect, x, y) {
             self.toggle_resource_monitor();
             return;
@@ -4662,6 +4690,10 @@ impl HubApp {
             return;
         }
 
+        if pt_in_rect(lo.btn_history, x, y) {
+            self.schedule_modal(PendingModal::ShowHistory);
+            return;
+        }
         if self.page_index == 0 {
             if pt_in_rect(lo.btn_action_1, x, y) || pt_in_rect(lo.add_card_rect, x, y) {
                 self.schedule_modal(PendingModal::AddApp);
@@ -4822,7 +4854,6 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     return;
                 }
                 let mut need_web_push = res.filters_updated;
-                let mut msgr_reload_needed = false;
                 if res.saved {
                     let cap_changed = app.config.cap_background_cpu != cfg_copy.cap_background_cpu;
                     let close_kids_changed =
@@ -4839,20 +4870,12 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                         || (sleep_when_hidden_changed && cfg_copy.sleep_when_hub_hidden)
                         || (sleep_media_changed && !cfg_copy.sleep_never_with_media)
                         || sleep_default_changed;
-                    msgr_reload_needed =
-                        app.config.messenger_pinned_chats != cfg_copy.messenger_pinned_chats;
                     let web_changed = app.config.web_adblock_enabled != cfg_copy.web_adblock_enabled
                         || app.config.web_sponsorblock_enabled != cfg_copy.web_sponsorblock_enabled
                         || app.config.web_optimize_media != cfg_copy.web_optimize_media
                         || app.config.web_auto_hd_video != cfg_copy.web_auto_hd_video
                         || app.config.yt_codec_mode != cfg_copy.yt_codec_mode
-                        || app.config.adblock_whitelisted_hosts != cfg_copy.adblock_whitelisted_hosts
-                        || app.config.messenger_desktop_layout != cfg_copy.messenger_desktop_layout
-                        || app.config.messenger_pinned_chats != cfg_copy.messenger_pinned_chats
-                        || app.config.messenger_block_typing != cfg_copy.messenger_block_typing
-                        || app.config.messenger_hide_avatars != cfg_copy.messenger_hide_avatars
-                        || app.config.messenger_redact_mode != cfg_copy.messenger_redact_mode
-                        || app.config.messenger_spellcheck != cfg_copy.messenger_spellcheck;
+                        || app.config.adblock_whitelisted_hosts != cfg_copy.adblock_whitelisted_hosts;
                     app.config.close_to_tray = cfg_copy.close_to_tray;
                     app.config.close_children_on_quit = cfg_copy.close_children_on_quit;
                     app.config.auto_mute_other_audio = cfg_copy.auto_mute_other_audio;
@@ -4867,12 +4890,6 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     app.config.web_optimize_media = cfg_copy.web_optimize_media;
                     app.config.web_auto_hd_video = cfg_copy.web_auto_hd_video;
                     app.config.adblock_whitelisted_hosts = cfg_copy.adblock_whitelisted_hosts;
-                    app.config.messenger_desktop_layout = cfg_copy.messenger_desktop_layout;
-                    app.config.messenger_pinned_chats = cfg_copy.messenger_pinned_chats;
-                    app.config.messenger_block_typing = cfg_copy.messenger_block_typing;
-                    app.config.messenger_hide_avatars = cfg_copy.messenger_hide_avatars;
-                    app.config.messenger_redact_mode = cfg_copy.messenger_redact_mode;
-                    app.config.messenger_spellcheck = cfg_copy.messenger_spellcheck;
                     app.config.yt_codec_mode = cfg_copy.yt_codec_mode;
                     app.config.app_language = cfg_copy.app_language;
                     for edited in &cfg_copy.apps {
@@ -4954,13 +4971,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     let slots: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = app
                         .tabs
                         .iter()
-                        .filter_map(|t| {
-                            t.web_slot.clone().map(|s| {
-                                let reload = msgr_reload_needed
-                                    && crate::messenger::is_messenger_url(&t.app.web_url);
-                                (s, reload)
-                            })
-                        })
+                        .filter_map(|t| t.web_slot.clone().map(|s| (s, false)))
                         .collect();
                     apply_web_slots = Some((slots, web_opt));
                 }
@@ -5415,54 +5426,23 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                     .iter()
                     .find(|t| t.uid == tab_uid)
                     .map(|t| {
-                        let is_msgr = t.is_web() && crate::messenger::is_messenger_url(&t.app.web_url);
                         (
                             t.is_audio_muted,
                             t.is_sleeping,
                             t.is_web(),
                             t.state == TabState::Embedded,
-                            is_msgr,
-                            app.config.messenger_desktop_layout,
-                            app.config.messenger_block_typing,
-                            app.config.messenger_hide_avatars,
-                            app.config.messenger_redact_mode,
-                            app.config.messenger_spellcheck,
-                            app.config.messenger_pinned_chats,
                         )
                     })
             };
-            if let Some((
-                muted,
-                sleeping,
-                is_web,
-                is_embedded,
-                is_msgr,
-                m_desktop,
-                m_block_typing,
-                m_hide_avatars,
-                m_redact,
-                m_spell,
-                m_pins,
-            )) = snap
-            {
-                let mut items: Vec<(u32, &str, bool)> = vec![
+            if let Some((muted, sleeping, is_web, is_embedded)) = snap {
+                let items: Vec<(u32, &str, bool)> = vec![
                     (1, if muted { "Bật tiếng tab này" } else { "Tắt tiếng tab này" }, is_embedded),
                     (2, if sleeping { "Đánh thức tab ngay" } else { "Ngủ tab (0% CPU · nén RAM)" }, is_embedded),
+                    (0, "", false),
+                    (3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded),
+                    (4, if is_web { "Đóng tab" } else { "Đóng tab & tiến trình" }, true),
                 ];
-                if is_msgr {
-                    items.push((0, "", false));
-                    items.push((10, if m_desktop { "✓ Giao diện Desktop kiểu fMess" } else { "   Giao diện Desktop kiểu fMess" }, true));
-                    items.push((11, if m_block_typing { "✓ Ẩn trạng thái đang gõ" } else { "   Ẩn trạng thái đang gõ" }, true));
-                    items.push((12, if m_hide_avatars { "✓ Ẩn ảnh đại diện (chữ cái đầu)" } else { "   Ẩn ảnh đại diện (chữ cái đầu)" }, true));
-                    items.push((13, if m_redact { "✓ Chế độ che mờ nội dung (Redact)" } else { "   Chế độ che mờ nội dung (Redact)" }, true));
-                    items.push((14, if m_spell { "✓ Kiểm tra chính tả khi gõ" } else { "   Kiểm tra chính tả khi gõ" }, true));
-                    items.push((15, if m_pins { "✓ Ghim đoạn chat (tải lại tab)" } else { "   Ghim đoạn chat (tải lại tab)" }, true));
-                }
-                items.push((0, "", false));
-                items.push((3, if is_web { "Tải lại trang" } else { "Tách thành cửa sổ riêng" }, is_web || is_embedded));
-                items.push((4, if is_web { "Đóng tab" } else { "Đóng tab & tiến trình" }, true));
                 let cmd = dialogs::show_popup_menu(hub_hwnd, &items, None);
-                let mut msgr_push: Option<(Vec<(Rc<RefCell<WebTabSlot>>, bool)>, crate::webview::WebOptConfig)> = None;
                 {
                     let mut app = cell.borrow_mut();
                     app.modal_open = false;
@@ -5508,37 +5488,8 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                                 }
                             }
                             4 => app.close_tab_at(i, false),
-                            10..=15 => {
-                                let reload_needed = cmd == 15;
-                                match cmd {
-                                    10 => app.config.messenger_desktop_layout = !app.config.messenger_desktop_layout,
-                                    11 => app.config.messenger_block_typing = !app.config.messenger_block_typing,
-                                    12 => app.config.messenger_hide_avatars = !app.config.messenger_hide_avatars,
-                                    13 => app.config.messenger_redact_mode = !app.config.messenger_redact_mode,
-                                    14 => app.config.messenger_spellcheck = !app.config.messenger_spellcheck,
-                                    15 => app.config.messenger_pinned_chats = !app.config.messenger_pinned_chats,
-                                    _ => {}
-                                }
-                                app.config.save();
-                                app.web_engine.update_options(&app.config);
-                                let web_opt = app.web_engine.current_options();
-                                let slots: Vec<(Rc<RefCell<WebTabSlot>>, bool)> = app
-                                    .tabs
-                                    .iter()
-                                    .filter(|t| t.is_web() && crate::messenger::is_messenger_url(&t.app.web_url))
-                                    .filter_map(|t| t.web_slot.clone().map(|s| (s, reload_needed)))
-                                    .collect();
-                                msgr_push = Some((slots, web_opt));
-                                app.invalidate();
-                            }
                             _ => {}
                         }
-                    }
-                }
-                // Drop HubApp borrow BEFORE calling WebView2 COM STA methods!
-                if let Some((slots, web_opt)) = msgr_push {
-                    for (slot, reload_after) in slots {
-                        WebTabSlot::apply_live_options_rc_with_reload(&slot, &web_opt, reload_after);
                     }
                 }
             }
@@ -6435,7 +6386,9 @@ unsafe fn hub_wnd_proc_inner(
                 app.hover_right_btn = None;
                 app.hover_adblock_btn = false;
                 app.hover_monitor_btn = false;
+                app.hover_history_btn = false;
                 app.hover_seg = None;
+                app.hover_btn_history = false;
                 app.hover_top_btn = None;
                 app.hover_filter = None;
                 app.hover_card = None;

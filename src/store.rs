@@ -129,7 +129,7 @@ pub fn get_curated_catalog() -> Vec<CatalogAppItem> {
         CatalogAppItem {
             id: "web-messenger".into(),
             name: "Messenger".into(),
-            description: "Messenger Desktop chuẩn fMess trong WebView2 gộp — chung cookies 100% với Facebook, nhẹ hơn ~350 MB RAM, ghim chat, double-click trả lời, zoom ảnh & bảo mật.".into(),
+            description: "Messenger trong WebView2 gộp — chung cookies 100% với Facebook, nhẹ RAM & đồng bộ thông báo Windows.".into(),
             category: "Social".into(),
             stack_tag: "WebView2 gộp".into(),
             git_hub_repo: String::new(),

@@ -147,7 +147,7 @@ pub fn browse_exe_file(owner: HWND) -> Option<String> {
 }
 
 // ============================================================================
-// 1. Direct2D Modern 5-Category Dark Settings Dialog (0 MB GPU VRAM, PerMonitorV2)
+// 1. Direct2D Modern 4-Category Dark Settings Dialog (0 MB GPU VRAM, PerMonitorV2)
 // ============================================================================
 
 const WM_ADBLOCK_UI: u32 = WM_USER + 290;
@@ -171,7 +171,7 @@ struct SettingsCategoryMeta {
     desc: &'static str,
 }
 
-const SETTINGS_CATEGORIES: [SettingsCategoryMeta; 5] = [
+const SETTINGS_CATEGORIES: [SettingsCategoryMeta; 4] = [
     SettingsCategoryMeta {
         title: "Chung & Cửa sổ",
         short_sub: "Khay · Ngôn ngữ",
@@ -195,12 +195,6 @@ const SETTINGS_CATEGORIES: [SettingsCategoryMeta; 5] = [
         short_sub: "6+ nguồn · Lọc",
         heading: "Chặn quảng cáo & Bộ lọc tùy chỉnh",
         desc: "ABPVN, uBlock Origin, EasyList, bộ lọc người dùng và trang web ngoại lệ.",
-    },
-    SettingsCategoryMeta {
-        title: "Messenger Desktop",
-        short_sub: "fMess · Riêng tư",
-        heading: "Messenger Desktop (kiểu fMess)",
-        desc: "Bố cục gọn, ghim đoạn chat và các tùy chọn riêng tư cho tab Messenger gộp.",
     },
 ];
 
@@ -269,12 +263,6 @@ enum ToggleKey {
     WebOptimizeMedia,
     WebSponsorblockEnabled,
     WebAdblockEnabled,
-    MessengerDesktopLayout,
-    MessengerPinnedChats,
-    MessengerBlockTyping,
-    MessengerHideAvatars,
-    MessengerRedactMode,
-    MessengerSpellcheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -373,12 +361,6 @@ struct SettingsD2dState {
     web_sponsorblock_enabled: bool,
     web_optimize_media: bool,
     web_auto_hd_video: bool,
-    messenger_desktop_layout: bool,
-    messenger_pinned_chats: bool,
-    messenger_block_typing: bool,
-    messenger_hide_avatars: bool,
-    messenger_redact_mode: bool,
-    messenger_spellcheck: bool,
     yt_codec_idx: usize,
     app_lang_idx: usize,
     app_sleep_rows: Vec<AppSleepEditRow>,
@@ -399,7 +381,7 @@ struct SettingsD2dState {
     item_rects: Vec<RECT>,
     item_sub0_rects: Vec<RECT>,
     item_sub1_rects: Vec<RECT>,
-    nav_rects: [RECT; 5],
+    nav_rects: [RECT; 4],
     hover: Option<SettingsHoverTarget>,
     focused_item: Option<usize>,
     focused_sub: Option<u8>,
@@ -449,12 +431,6 @@ impl SettingsD2dState {
             ToggleKey::WebOptimizeMedia => self.web_optimize_media,
             ToggleKey::WebSponsorblockEnabled => self.web_sponsorblock_enabled,
             ToggleKey::WebAdblockEnabled => self.web_adblock_enabled,
-            ToggleKey::MessengerDesktopLayout => self.messenger_desktop_layout,
-            ToggleKey::MessengerPinnedChats => self.messenger_pinned_chats,
-            ToggleKey::MessengerBlockTyping => self.messenger_block_typing,
-            ToggleKey::MessengerHideAvatars => self.messenger_hide_avatars,
-            ToggleKey::MessengerRedactMode => self.messenger_redact_mode,
-            ToggleKey::MessengerSpellcheck => self.messenger_spellcheck,
         }
     }
 
@@ -472,12 +448,6 @@ impl SettingsD2dState {
             ToggleKey::WebOptimizeMedia => self.web_optimize_media = !self.web_optimize_media,
             ToggleKey::WebSponsorblockEnabled => self.web_sponsorblock_enabled = !self.web_sponsorblock_enabled,
             ToggleKey::WebAdblockEnabled => self.web_adblock_enabled = !self.web_adblock_enabled,
-            ToggleKey::MessengerDesktopLayout => self.messenger_desktop_layout = !self.messenger_desktop_layout,
-            ToggleKey::MessengerPinnedChats => self.messenger_pinned_chats = !self.messenger_pinned_chats,
-            ToggleKey::MessengerBlockTyping => self.messenger_block_typing = !self.messenger_block_typing,
-            ToggleKey::MessengerHideAvatars => self.messenger_hide_avatars = !self.messenger_hide_avatars,
-            ToggleKey::MessengerRedactMode => self.messenger_redact_mode = !self.messenger_redact_mode,
-            ToggleKey::MessengerSpellcheck => self.messenger_spellcheck = !self.messenger_spellcheck,
         }
     }
 
@@ -757,7 +727,7 @@ impl SettingsD2dState {
                     text: "Tất cả trang WebView2 gộp (YouTube, YT Music, Spotify, Facebook, Messenger, Instagram, Threads, TikTok) chạy chung 1 nhân trình duyệt & cookies. Đổi Codec có hiệu lực sau khi Ctrl+R.".into(),
                 });
             }
-            3 => {
+            _ => {
                 // Chặn quảng cáo
                 items.push(SettingsItem::SectionHeader {
                     title: "Bộ chặn quảng cáo WebView2 (ABPVN · uBlock Origin · EasyList)".into(),
@@ -813,53 +783,6 @@ impl SettingsD2dState {
                         });
                     }
                 }
-            }
-            _ => {
-                // Messenger Desktop
-                items.push(SettingsItem::SectionHeader {
-                    title: "Giao diện & Tiện ích Messenger Desktop (kiểu fMess)".into(),
-                    accent: true,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerDesktopLayout,
-                    title: "Giao diện Desktop gọn kiểu fMess".into(),
-                    subtitle: "Ẩn thanh điều hướng Facebook, mở rộng khung chat, double-click trả lời & zoom ảnh.".into(),
-                    dimmed: false,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerPinnedChats,
-                    title: "Ghim đoạn chat lên đầu danh sách".into(),
-                    subtitle: "Hiển thị thanh ghim cuộc trò chuyện quan trọng (tự tải lại tab Messenger khi đổi).".into(),
-                    dimmed: false,
-                });
-                items.push(SettingsItem::SectionHeader {
-                    title: "Quyền riêng tư & Soạn thảo".into(),
-                    accent: false,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerBlockTyping,
-                    title: "Ẩn trạng thái đang gõ (Block Typing)".into(),
-                    subtitle: "Chặn gửi tín hiệu 'đang nhập...' cho đối phương khi bạn soạn tin nhắn.".into(),
-                    dimmed: false,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerHideAvatars,
-                    title: "Ẩn ảnh đại diện (chỉ hiện chữ cái đầu)".into(),
-                    subtitle: "Thay ảnh đại diện bằng chữ cái viết tắt gọn mắt & riêng tư hơn.".into(),
-                    dimmed: false,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerRedactMode,
-                    title: "Chế độ che mờ nội dung (Redact Mode)".into(),
-                    subtitle: "Làm mờ danh sách chat và nội dung tin nhắn, chỉ hiện rõ khi di chuột vào.".into(),
-                    dimmed: false,
-                });
-                items.push(SettingsItem::Toggle {
-                    key: ToggleKey::MessengerSpellcheck,
-                    title: "Kiểm tra chính tả khi gõ".into(),
-                    subtitle: "Bật/tắt gạch chân đỏ kiểm tra chính tả của trình duyệt trong ô nhập tin nhắn.".into(),
-                    dimmed: false,
-                });
             }
         }
         self.items = items;
@@ -926,7 +849,7 @@ impl SettingsD2dState {
 
         // Sidebar category tabs
         let mut ny = 60;
-        for i in 0..5 {
+        for i in 0..SETTINGS_CATEGORIES.len() {
             self.nav_rects[i] = mk_rect(10, ny, self.sidebar_w - 20, 42);
             ny += 48;
         }
@@ -1083,7 +1006,7 @@ impl SettingsD2dState {
         if pt_in_rect(self.btn_cancel, x, y) {
             return Some(SettingsHoverTarget::FooterCancel);
         }
-        for i in 0..5 {
+        for i in 0..SETTINGS_CATEGORIES.len() {
             if pt_in_rect(self.nav_rects[i], x, y) {
                 return Some(SettingsHoverTarget::Nav(i));
             }
@@ -2293,12 +2216,6 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> SettingsDialogR
             web_sponsorblock_enabled: cfg.web_sponsorblock_enabled,
             web_optimize_media: cfg.web_optimize_media,
             web_auto_hd_video: cfg.web_auto_hd_video,
-            messenger_desktop_layout: cfg.messenger_desktop_layout,
-            messenger_pinned_chats: cfg.messenger_pinned_chats,
-            messenger_block_typing: cfg.messenger_block_typing,
-            messenger_hide_avatars: cfg.messenger_hide_avatars,
-            messenger_redact_mode: cfg.messenger_redact_mode,
-            messenger_spellcheck: cfg.messenger_spellcheck,
             yt_codec_idx,
             app_lang_idx,
             app_sleep_rows,
@@ -2316,7 +2233,7 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> SettingsDialogR
             item_rects: Vec::new(),
             item_sub0_rects: Vec::new(),
             item_sub1_rects: Vec::new(),
-            nav_rects: [RECT::default(); 5],
+            nav_rects: [RECT::default(); 4],
             hover: None,
             focused_item: None,
             focused_sub: None,
@@ -2400,12 +2317,6 @@ pub fn show_settings_dialog(owner: HWND, cfg: &mut HubConfig) -> SettingsDialogR
             cfg.web_sponsorblock_enabled = state.web_sponsorblock_enabled;
             cfg.web_optimize_media = state.web_optimize_media;
             cfg.web_auto_hd_video = state.web_auto_hd_video;
-            cfg.messenger_desktop_layout = state.messenger_desktop_layout;
-            cfg.messenger_pinned_chats = state.messenger_pinned_chats;
-            cfg.messenger_block_typing = state.messenger_block_typing;
-            cfg.messenger_hide_avatars = state.messenger_hide_avatars;
-            cfg.messenger_redact_mode = state.messenger_redact_mode;
-            cfg.messenger_spellcheck = state.messenger_spellcheck;
             cfg.yt_codec_mode =
                 YT_CODEC_MODES[state.yt_codec_idx % YT_CODEC_MODES.len()].to_string();
             cfg.app_language =

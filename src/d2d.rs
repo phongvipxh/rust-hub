@@ -158,10 +158,13 @@ pub struct HubLayoutRects {
     pub adblock_btn_rect: RECT,
     /// Live Resource Monitor (RAM/CPU/GPU) toggle button next to Settings
     pub monitor_btn_rect: RECT,
+    /// Browsing History modal button next to Monitor (Ctrl+H)
+    pub history_btn_rect: RECT,
 
     // Home / Discover canvas interactive rects
     pub seg_my_apps: RECT,
     pub seg_discover: RECT,
+    pub btn_history: RECT, // Visible "Lịch sử duyệt" pill on Home & Discover
     pub btn_action_1: RECT, // MyApps: "+ Thêm app" | Discover: "+ Cài từ GitHub"
     pub btn_action_2: RECT, // MyApps: "Gắn cửa sổ" | Discover: "Kiểm tra cập nhật"
     pub btn_action_3: RECT, // MyApps: "Kiểm tra cập nhật"
@@ -206,6 +209,7 @@ pub struct HubRenderState<'a> {
     pub hover_right_btn: Option<usize>,
     pub hover_adblock_btn: bool,
     pub hover_monitor_btn: bool,
+    pub hover_history_btn: bool,
     pub monitor_open: bool,
     pub active_web_adblock_on: bool,
     pub active_web_blocked_count: u32,
@@ -218,6 +222,7 @@ pub struct HubRenderState<'a> {
     pub app_cards: &'a [AppCardVisual],
     pub catalog_cards: &'a [CatalogCardVisual],
     pub hover_seg: Option<usize>,
+    pub hover_btn_history: bool,
     pub hover_top_btn: Option<usize>,
     pub hover_filter: Option<usize>,
     pub hover_card: Option<usize>,
@@ -742,6 +747,8 @@ impl Renderer {
         lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Settings
         rx -= uw + 2;
         lo.monitor_btn_rect = mk_rect(rx - uw, uy, uw, 26); // Live Resource Monitor (RAM/CPU/GPU)
+        rx -= uw + 2;
+        lo.history_btn_rect = mk_rect(rx - uw, uy, uw, 26); // Browsing History (Ctrl+H)
         rx -= uw + 4;
 
         let has_active_tab = state.active_tab_idx.is_some();
@@ -876,6 +883,7 @@ impl Renderer {
         let seg_y = header_y + 42;
         lo.seg_my_apps = mk_rect(pad_x, seg_y, 134, 30);
         lo.seg_discover = mk_rect(pad_x + 140, seg_y, 128, 30);
+        lo.btn_history = mk_rect(pad_x + content_w - 116, seg_y, 116, 30);
 
         // Action buttons right-aligned on header row
         let mut bx = pad_x + content_w;
@@ -1393,6 +1401,31 @@ impl Renderer {
                 if ab_on { D2dTheme::TEXT_PRIMARY } else { fg },
             );
         }
+        // Browsing History clock icon button (always accessible from any tab, Ctrl+H)
+        if lo.history_btn_rect.right > lo.history_btn_rect.left {
+            let hr = r2f(lo.history_btn_rect);
+            let h_hov = state.hover_history_btn;
+            if h_hov {
+                self.fill_rrect(hr, 5.0, D2dTheme::BG_SURFACE_HOVER);
+            }
+            let hcol = if h_hov {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let cx = (hr.left + hr.right) * 0.5;
+            let cy = (hr.top + hr.bottom) * 0.5;
+            // Clean vector clock face + hands
+            self.draw_rrect(
+                frect(cx - 5.8, cy - 5.8, cx + 5.8, cy + 5.8),
+                5.8,
+                hcol,
+                1.35,
+                false,
+            );
+            self.draw_line(cx, cy - 3.4, cx, cy, hcol, 1.35);
+            self.draw_line(cx, cy, cx + 2.7, cy + 1.5, hcol, 1.35);
+        }
         // Live Resource Monitor pulse icon button (always accessible from any tab!)
         if lo.monitor_btn_rect.right > lo.monitor_btn_rect.left {
             let mr = r2f(lo.monitor_btn_rect);
@@ -1803,7 +1836,8 @@ impl Renderer {
             );
         }
 
-        // Top-right action buttons
+        // Top-right action buttons + visible History pill on switcher row
+        self.draw_pill_btn(lo.btn_history, "Lịch sử duyệt", false, state.hover_btn_history);
         if state.page_index == 0 {
             self.draw_pill_btn(lo.btn_action_1, "+ Thêm app", true, state.hover_top_btn == Some(0));
             self.draw_pill_btn(lo.btn_action_2, "Gắn cửa sổ", false, state.hover_top_btn == Some(1));

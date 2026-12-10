@@ -1,9 +1,9 @@
 # Báo Cáo Hiện Trạng RustHub v6.0 — Sau 66 Vòng Kiểm Định & Tối Ưu Chuyên Sâu (`AUDIT_CLEAN`)
 
-- **Ngày lập báo cáo:** 2026-12-09
+- **Ngày lập báo cáo:** 2026-12-10
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 19 file Rust (`build.rs` + 18 module dưới `src/`) · **40,191 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Quy mô mã nguồn:** 19 file Rust (`build.rs` + 18 module dưới `src/`) · **37,575 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
 - **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** + **Round 66 Manual Code Audit & Live Win32/WebView2 Trace Verification** (`AUDIT_CLEAN`).
 
 ---
@@ -14,9 +14,9 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Lịch sử duyệt web & Gợi ý theo tần suất + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,720,320 bytes` (`1.64 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `9128BB65DF2E0817196EBF2F0C20FF9908F78C83113939B415B43BE637A9D561` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`40,191 LOC`** (`698` + `39,493` across 19 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Lịch sử duyệt web dễ thấy trên TabBar/Home/Ctrl+H + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 4 mục gọn nhẹ + Monitor + AdBlock)** | **`1,598,976 bytes` (`1.52 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `F7DF6BD13A37976CFA622CB2BF91B55A83EB5A05C6049B0A6AE93F835FF4EE29` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`37,575 LOC`** (`698` + `36,877` across 19 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
 | **Unit & Integration Tests (`cargo test --release`)** | **`28/28 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |

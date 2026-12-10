@@ -208,19 +208,6 @@ pub struct HubConfig {
     /// Network-aware adaptive HD video quality enhancer (auto HD/4K on fast networks, anti-stutter step-down on weak links).
     #[serde(default = "default_true")]
     pub web_auto_hd_video: bool,
-    /// Built-in Shared WebView2 Messenger Desktop Mode options (replaces standalone fMess with ~350 MB less RAM).
-    #[serde(default = "default_true")]
-    pub messenger_desktop_layout: bool,
-    #[serde(default = "default_true")]
-    pub messenger_pinned_chats: bool,
-    #[serde(default)]
-    pub messenger_block_typing: bool,
-    #[serde(default)]
-    pub messenger_hide_avatars: bool,
-    #[serde(default)]
-    pub messenger_redact_mode: bool,
-    #[serde(default)]
-    pub messenger_spellcheck: bool,
     /// Per-site AdBlock allowlist / pause list (normalized lowercase host without leading `www.`).
     #[serde(default)]
     pub adblock_whitelisted_hosts: Vec<String>,
@@ -306,12 +293,6 @@ impl Default for HubConfig {
             app_language: default_app_language(),
             web_optimize_media: true,
             web_auto_hd_video: true,
-            messenger_desktop_layout: true,
-            messenger_pinned_chats: true,
-            messenger_block_typing: false,
-            messenger_hide_avatars: false,
-            messenger_redact_mode: false,
-            messenger_spellcheck: false,
             adblock_whitelisted_hosts: Vec::new(),
             adblock_custom_cosmetic: HashMap::new(),
             adblock_custom_rules: Vec::new(),
@@ -805,7 +786,7 @@ impl HubConfig {
             {
                 // Upgrade Messenger URL to facebook.com/messages/ so cookies share 100% natively with Facebook (zero re-login!)
                 a.web_url = "https://www.facebook.com/messages/".into();
-                a.subtitle = "Messenger Desktop · WebView2 gộp · chung cookies với Facebook".into();
+                a.subtitle = "Messenger · WebView2 gộp · chung cookies với Facebook".into();
                 a.sleep_policy = "Never".into();
                 a.sleep_after_minutes = 0;
                 changed = true;
