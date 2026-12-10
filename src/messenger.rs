@@ -1756,6 +1756,7 @@ const MESSENGER_SCRIPT_TEMPLATE: &str = r####"
     };
     var MsgrNotif = function (title, options) {
       var opts = options ? Object.assign({}, options) : {};
+      opts.requireInteraction = false;
       var fromFallback = raisingFallback;
       if (opt.hideAvatars || opt.redactMode) {
         delete opts.icon;

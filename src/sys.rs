@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{GUID, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Foundation::{
@@ -19,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
@@ -42,6 +44,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, ProcessMemoryPriority,
     ProcessPowerThrottling, QueryFullProcessImageNameW, SetPriorityClass, SetProcessInformation,
@@ -62,8 +65,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHAppBarMessage, SHQueryUserNotificationState,
     SetCurrentProcessExplicitAppUserModelID, ShellLink, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP,
-    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SLGP_UNCPRIORITY,
+    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SLGP_UNCPRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, FlashWindowEx, GetAncestor, GetClassNameW,
@@ -81,6 +84,8 @@ pub const DWMWCP_ROUND: u32 = 2;
 pub const APP_USER_MODEL_ID: &str = "RustHub.App";
 
 static HUB_JOB_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static GAME_MODE_NOTIF_SUPPRESS: AtomicBool = AtomicBool::new(false);
+static LAST_DND_CHIME_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1695,6 +1700,149 @@ pub fn flash_taskbar_subtle(hwnd: HWND) {
     }
 }
 
+#[repr(C)]
+struct WnfStateName {
+    data: [u32; 2],
+}
+
+type NtQueryWnfStateDataFn = unsafe extern "system" fn(
+    state_name: *const WnfStateName,
+    type_id: *const c_void,
+    explicit_scope: *const c_void,
+    change_stamp: *mut u32,
+    buffer: *mut c_void,
+    buffer_size: *mut u32,
+) -> i32;
+
+fn query_wnf_quiet_hours_profile() -> Option<u32> {
+    static NT_QUERY_WNF: OnceLock<Option<NtQueryWnfStateDataFn>> = OnceLock::new();
+    let func = (*NT_QUERY_WNF.get_or_init(|| unsafe {
+        let ntdll = to_wide("ntdll.dll");
+        let Ok(h_ntdll) = GetModuleHandleW(PCWSTR(ntdll.as_ptr())) else {
+            return None;
+        };
+        let proc = GetProcAddress(h_ntdll, windows::core::PCSTR(b"NtQueryWnfStateData\0".as_ptr()))?;
+        Some(std::mem::transmute::<_, NtQueryWnfStateDataFn>(proc))
+    }))?;
+
+    // WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED (0 = Off, 1 = Priority Only / DND ON, 2 = Alarms Only)
+    let state_name = WnfStateName {
+        data: [0xA3BF_1C75, 0x0D83_063E],
+    };
+    let mut change_stamp: u32 = 0;
+    let mut buffer: u32 = 0;
+    let mut buffer_size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        func(
+            &state_name,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut change_stamp,
+            (&mut buffer as *mut u32).cast(),
+            &mut buffer_size,
+        )
+    };
+    if status >= 0 && buffer_size >= size_of::<u32>() as u32 {
+        Some(buffer)
+    } else {
+        None
+    }
+}
+
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    unsafe {
+        let subkey_w = to_wide(subkey);
+        let value_w = to_wide(value_name);
+        let mut data: u32 = 0;
+        let mut data_size: u32 = size_of::<u32>() as u32;
+        let err = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut data_size),
+        );
+        if err.is_ok() && data_size == size_of::<u32>() as u32 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+/// Evaluates whether Windows Do Not Disturb / Quiet Hours / global toast suppression is active.
+/// Explicitly ignores `QUNS_BUSY` (2) because Windows 11 reports it transiently on desktop overlays/snips.
+pub(crate) fn evaluate_dnd_signals(
+    wnf_quiet_profile: Option<u32>,
+    quns: i32,
+    toast_enabled: Option<u32>,
+    noc_global_toasts: Option<u32>,
+) -> bool {
+    if wnf_quiet_profile.is_some_and(|v| v != 0) {
+        return true;
+    }
+    if quns == QUNS_RUNNING_D3D_FULL_SCREEN.0
+        || quns == QUNS_PRESENTATION_MODE.0
+        || quns == QUNS_QUIET_TIME.0
+    {
+        return true;
+    }
+    toast_enabled == Some(0) || noc_global_toasts == Some(0)
+}
+
+/// Returns `true` when Windows Do Not Disturb (Focus Assist / Quiet Hours / disabled toasts) is currently active.
+pub fn is_windows_dnd_active() -> bool {
+    let wnf = query_wnf_quiet_hours_profile();
+    let quns = unsafe { SHQueryUserNotificationState().map(|s| s.0).unwrap_or(-1) };
+    let toast_enabled = read_hkcu_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+        "ToastEnabled",
+    );
+    let noc_global = read_hkcu_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings",
+        "NOC_GLOBAL_SETTING_TOASTS_ENABLED",
+    );
+    evaluate_dnd_signals(wnf, quns, toast_enabled, noc_global)
+}
+
+pub fn set_game_mode_notif_suppressed(suppressed: bool) {
+    GAME_MODE_NOTIF_SUPPRESS.store(suppressed, Ordering::Relaxed);
+}
+
+/// Returns `true` when floating notification popups must be suppressed (Windows DND active OR fullscreen game active).
+pub fn should_suppress_toast_popups() -> bool {
+    is_windows_dnd_active() || GAME_MODE_NOTIF_SUPPRESS.load(Ordering::Relaxed)
+}
+
+/// Plays the standard non-blocking Windows notification sound alias asynchronously (zero floating UI).
+/// Debounced by 1500 ms so notification bursts do not stack chimes.
+pub fn play_notification_sound_async() {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_DND_CHIME_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 1500 {
+        return;
+    }
+    if LAST_DND_CHIME_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    unsafe {
+        let alias = to_wide("Notification.Default");
+        let _ = PlaySoundW(
+            PCWSTR(alias.as_ptr()),
+            None,
+            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
 #[allow(unused_variables)]
 pub fn lresult_zero() -> LRESULT {
     LRESULT(0)
@@ -1900,5 +2048,26 @@ mod tests {
         assert!(is_non_game_fullscreen_candidate("unknownoverlay.exe", "CustomOverlay", 0x0000_0080)); // WS_EX_TOOLWINDOW
         assert!(is_non_game_fullscreen_candidate("unknownoverlay.exe", "CustomOverlay", 0x0008_0000)); // WS_EX_LAYERED
         assert!(!is_non_game_fullscreen_candidate("valorant-win64-shipping.exe", "UnrealWindow", 0x0004_0000));
+    }
+
+    #[test]
+    fn dnd_detection_respects_wnf_quns_and_registry_without_quns_busy_false_positives() {
+        // Windows 11 Do Not Disturb (Priority Only = 1, Alarms Only = 2) -> active even when QUNS is normal or QUNS_BUSY
+        assert!(evaluate_dnd_signals(Some(1), 5, Some(1), None));
+        assert!(evaluate_dnd_signals(Some(2), 2, Some(1), Some(1)));
+
+        // Desktop normal (WNF = 0, QUNS_ACCEPTS_NOTIFICATIONS = 5, or QUNS_BUSY = 2) -> NOT DND
+        assert!(!evaluate_dnd_signals(Some(0), 5, Some(1), Some(1)));
+        assert!(!evaluate_dnd_signals(Some(0), 2, Some(1), None));
+        assert!(!evaluate_dnd_signals(None, 2, None, None));
+
+        // Legacy/FullScreen/QuietTime QUNS signals -> active
+        assert!(evaluate_dnd_signals(Some(0), QUNS_QUIET_TIME.0, Some(1), None));
+        assert!(evaluate_dnd_signals(Some(0), QUNS_PRESENTATION_MODE.0, Some(1), None));
+        assert!(evaluate_dnd_signals(Some(0), QUNS_RUNNING_D3D_FULL_SCREEN.0, Some(1), None));
+
+        // Windows Settings global Toast disabled -> active
+        assert!(evaluate_dnd_signals(Some(0), 5, Some(0), None));
+        assert!(evaluate_dnd_signals(Some(0), 5, Some(1), Some(0)));
     }
 }

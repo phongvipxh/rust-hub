@@ -29,7 +29,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2SourceChangedEventHandler,
     ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventHandler,
     ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_20,
-    ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    ICoreWebView2_24, ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
@@ -56,8 +56,9 @@ use webview2_com::{
     GetFaviconCompletedHandler, GetProcessExtendedInfosCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    NewWindowRequestedEventHandler, NotificationReceivedEventHandler, PermissionRequestedEventHandler,
+    ProcessFailedEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler,
     WebResourceRequestedEventHandler,
 };
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
@@ -2537,6 +2538,9 @@ impl SharedWebEngine {
                                 is_ephemeral,
                             );
 
+                            // 5b. Native DND / Quiet Hours notification gate (suppress floating OS toasts while allowing chime)
+                            attach_notification_handler(&wv, slot_cb.clone(), is_messenger_cell.clone());
+
                             // 6. Native browser HTML5 Fullscreen (carries exact slot_id!)
                             attach_fullscreen_handler(&wv, slot_cb.clone(), slot_id, hub);
 
@@ -3905,6 +3909,44 @@ unsafe fn attach_permission_handler(
     let _ = wv.add_PermissionRequested(&handler, &mut token);
 }
 
+/// Intercepts WebView2 native OS notifications so Windows Do Not Disturb (DND / Quiet Hours / Game Mode)
+/// strictly suppresses floating notification banners on screen while still permitting non-visual sound chimes.
+unsafe fn attach_notification_handler(
+    wv: &ICoreWebView2,
+    slot_cb: Rc<RefCell<WebTabSlot>>,
+    is_messenger_cell: Rc<RefCell<bool>>,
+) {
+    let Ok(wv24) = wv.cast::<ICoreWebView2_24>() else {
+        return;
+    };
+    let handler: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NotificationReceivedEventHandler =
+        NotificationReceivedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            if !crate::sys::should_suppress_toast_popups() {
+                return Ok(());
+            }
+            // DND / Quiet / Game Mode active: block floating toast banner cleanly.
+            let _ = args.SetHandled(true);
+            if let Ok(notif) = args.Notification() {
+                let mut silent = BOOL(0);
+                let _ = notif.IsSilent(&mut silent);
+                let _ = notif.ReportShown();
+                let _ = notif.ReportClosed();
+                let tab_muted = slot_cb.borrow().is_muted;
+                let is_msgr = *is_messenger_cell.borrow();
+                // Messenger already plays its own SoundPlayer chime unless tab-muted; play gentle OS alias for other unmuted sites.
+                if !silent.as_bool() && !tab_muted && !is_msgr {
+                    crate::sys::play_notification_sound_async();
+                }
+            }
+            Ok(())
+        }));
+    let mut token = EventRegistrationToken::default();
+    let _ = wv24.add_NotificationReceived(&handler, &mut token);
+}
+
 const SB_MAX_CONCURRENT_FETCHES: usize = 4;
 
 type SbPendingEntry = (String, Arc<Mutex<VecDeque<(String, String)>>>, isize);
@@ -4442,19 +4484,29 @@ fn build_document_start_script(
     }}
   }}
 
-  // Click on Web Notification automatically focuses RustHub & activates this tab (Messenger/Facebook/Instagram/Threads/Slack)
-  if (isTop && typeof window.Notification === 'function' && !window.__RH_NOTIF_WRAPPED) {{
+  // Auto-dismiss Web Notifications after 5s (clear requireInteraction so no sticky popup lingers on screen)
+  // AND focus RustHub + this tab on click. OS-level DND suppression is enforced in WebView2 NotificationReceived!
+  if (typeof window.Notification === 'function' && !window.__RH_NOTIF_WRAPPED) {{
     window.__RH_NOTIF_WRAPPED = true;
     window.__rhLastNativeNotifTs = 0;
     try {{
       var OrigNotif = window.Notification;
       var WrappedNotif = function(title, options) {{
-        if (!options || !options.__rhSynth) {{
+        var opts = (options && typeof options === 'object') ? Object.assign({{}}, options) : {{}};
+        if (!opts.__rhSynth) {{
           window.__rhLastNativeNotifTs = Date.now();
         }}
-        var n = new OrigNotif(title, options);
+        opts.requireInteraction = false;
+        delete opts.__rhSynth;
+        var n = new OrigNotif(title, opts);
+        var autoCloseTid = setTimeout(function() {{
+          try {{ if (n && typeof n.close === 'function') n.close(); }} catch(e) {{}}
+        }}, 5000);
         try {{
+          n.addEventListener('close', function() {{ clearTimeout(autoCloseTid); }});
           n.addEventListener('click', function() {{
+            clearTimeout(autoCloseTid);
+            try {{ if (n && typeof n.close === 'function') n.close(); }} catch(e) {{}}
             if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {{
               try {{ window.chrome.webview.postMessage({{ type: 'focus_tab' }}); }} catch(e) {{}}
             }}
@@ -4467,6 +4519,36 @@ fn build_document_start_script(
       if (OrigNotif.requestPermission) WrappedNotif.requestPermission = OrigNotif.requestPermission.bind(OrigNotif);
       if ('maxActions' in OrigNotif) Object.defineProperty(WrappedNotif, 'maxActions', {{ get: function() {{ return OrigNotif.maxActions; }} }});
       window.Notification = WrappedNotif;
+    }} catch(e) {{}}
+  }}
+  if (typeof ServiceWorkerRegistration === 'function' && ServiceWorkerRegistration.prototype && typeof ServiceWorkerRegistration.prototype.showNotification === 'function' && !window.__RH_SW_NOTIF_WRAPPED) {{
+    window.__RH_SW_NOTIF_WRAPPED = true;
+    try {{
+      var origSwNotif = ServiceWorkerRegistration.prototype.showNotification;
+      ServiceWorkerRegistration.prototype.showNotification = function(title, options) {{
+        var reg = this;
+        var opts = (options && typeof options === 'object') ? Object.assign({{}}, options) : {{}};
+        opts.requireInteraction = false;
+        var res = origSwNotif.call(reg, title, opts);
+        if (res && typeof res.then === 'function') {{
+          res.then(function() {{
+            setTimeout(function() {{
+              try {{
+                if (reg && typeof reg.getNotifications === 'function') {{
+                  reg.getNotifications(opts.tag ? {{ tag: opts.tag }} : undefined).then(function(list) {{
+                    if (!list) return;
+                    for (var i = 0; i < list.length; i++) {{
+                      if (!opts.tag && list[i].title !== title) continue;
+                      try {{ list[i].close(); }} catch(e) {{}}
+                    }}
+                  }}).catch(function() {{}});
+                }}
+              }} catch(e) {{}}
+            }}, 5000);
+          }}).catch(function() {{}});
+        }}
+        return res;
+      }};
     }} catch(e) {{}}
   }}
 

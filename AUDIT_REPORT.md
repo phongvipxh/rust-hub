@@ -14,11 +14,11 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab & Exception Rules + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,651,200 bytes` (`1.57 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `0CB258332A1201C71467545AA76B0FCBA0811C49AF6347362C45EF60465A5EB0` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`38,115 LOC`** (`698` + `37,417` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,656,832 bytes` (`1.58 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `77636A31C0939275F764A933B917730E5488B8E6994EB093F0AB97E57B897166` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`38,371 LOC`** (`698` + `37,673` across 18 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`26/26 passed`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`27/27 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
 | **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
@@ -173,6 +173,16 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 | **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
 
 *(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` + Fullscreen Web & Native Fix `2` + Screenshot Game-Mode Hang Fix `2` = **387 lỗi thực tế đã vá**).*
+
+---
+
+## 13. Thông Báo Tự Động Biến Mất & Tôn Trọng Windows Do Not Disturb (DND / Quiet Hours / Game Mode)
+
+1. **Tự động đóng thông báo nổi sau 5 giây (`src/webview.rs`, `src/messenger.rs`):**
+   - Bọc cả `window.Notification` (mọi frame) và `ServiceWorkerRegistration.prototype.showNotification`, ép `requireInteraction = false` để không trang web nào giữ ghim thông báo vĩnh viễn trên màn hình, đồng thời tự gọi `close()` sau **`5000ms`** (huỷ timer sớm nếu người dùng bấm hoặc tự đóng).
+2. **Tôn trọng trạng thái Do Not Disturb của Windows (`src/sys.rs`, `src/webview.rs`, `src/app.rs`):**
+   - Bổ sung `is_windows_dnd_active()` đọc `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` (`ntdll!NtQueryWnfStateData`), `SHQueryUserNotificationState()` (`QUNS_QUIET_TIME` / `QUNS_PRESENTATION_MODE` / `QUNS_RUNNING_D3D_FULL_SCREEN`, loại trừ `QUNS_BUSY` tránh báo nhầm) và khóa Registry `PushNotifications\ToastEnabled` / `NOC_GLOBAL_SETTING_TOASTS_ENABLED`, kết hợp `GAME_MODE_NOTIF_SUPPRESS` (unit test `dnd_detection_respects_wnf_quns_and_registry_without_quns_busy_false_positives`).
+   - Gắn `ICoreWebView2_24::add_NotificationReceived` (`attach_notification_handler` trong `src/webview.rs`): khi DND hoặc Game-Mode bật, đặt `SetHandled(TRUE)` + `ReportShown()`/`ReportClosed()` để **tuyệt đối không bật thông báo nổi lên màn hình** và tắt luôn `flash_taskbar_subtle` (`src/app.rs`), trong khi vẫn cho phép âm thanh thông báo (Messenger giữ nguyên chuông Web Audio `SoundPlayer`, các web khác chưa tắt tiếng tự phát âm `Notification.Default` dạng không giao diện với debounce `1500ms`).
 
 ---
 

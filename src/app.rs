@@ -2810,6 +2810,7 @@ impl HubApp {
             return;
         }
         self.is_game_mode = false;
+        crate::sys::set_game_mode_notif_suppressed(false);
         restore_pid_normal_fast(self.web_engine.browser_pid());
         if let Some(i) = self.active_tab {
             if let Some(t) = self.tabs.get(i) {
@@ -2848,6 +2849,7 @@ impl HubApp {
         let entered_game = !self.is_game_mode && game_now;
         if entered_game {
             self.is_game_mode = true;
+            crate::sys::set_game_mode_notif_suppressed(true);
             if self.address_bar_open {
                 self.collapse_address_bar(false);
             }
@@ -2991,6 +2993,8 @@ impl HubApp {
         if notify_flash
             && total_unread > self.last_unread_total
             && !self.is_hub_or_child_foreground()
+            && !self.is_game_mode
+            && !crate::sys::is_windows_dnd_active()
         {
             flash_taskbar_subtle(self.hwnd);
         }
