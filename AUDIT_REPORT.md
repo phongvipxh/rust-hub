@@ -3,7 +3,7 @@
 - **Ngày lập báo cáo:** 2026-12-09
 - **Phiên bản:** `RustHub v6.0.0` (`rust-hub`)
 - **Nền tảng mục tiêu:** Windows 11 x64 (`Win32` + `Direct2D/DirectWrite` + `Shared WebView2` + `PDH GPU Telemetry`)
-- **Quy mô mã nguồn:** 18 file Rust (`build.rs` + 17 module dưới `src/`) · **35,813 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
+- **Quy mô mã nguồn:** 19 file Rust (`build.rs` + 18 module dưới `src/`) · **40,087 dòng code** · **4 dependency trực tiếp** (`windows`, `windows-core`, `webview2-com`, `serde`/`serde_json`)
 - **Phương pháp kiểm định:** **65 vòng Blind Independent QA, Concurrency & Security/Performance Audit** + **Round 66 Manual Code Audit & Live Win32/WebView2 Trace Verification** (`AUDIT_CLEAN`).
 
 ---
@@ -14,11 +14,11 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 
 | Chỉ số kiểm chứng (Đo trực tiếp trên `C:\Users\nctvi\RustHub\RustHub.exe`) | Kết quả đo được |
 | --- | --- |
-| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,656,832 bytes` (`1.58 MB`)** (stripped, LTO, `opt-level = "s"`) |
-| **SHA-256 (`RustHub.exe`)** | `77636A31C0939275F764A933B917730E5488B8E6994EB093F0AB97E57B897166` |
-| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`38,371 LOC`** (`698` + `37,673` across 18 files) |
+| **Kích thước `RustHub.exe` (icon 16..256px + PE manifest + Fullscreen Web/Native & `F11` + Omnibox phải thu gọn + Lịch sử duyệt web & Gợi ý theo tần suất + Game-Mode Alt-Tab & Exception Rules + Windows DND & Auto-Dismiss Notifications + Network-Adaptive + Settings 5 mục + Monitor + AdBlock + Messenger)** | **`1,715,200 bytes` (`1.64 MB`)** (stripped, LTO, `opt-level = "s"`) |
+| **SHA-256 (`RustHub.exe`)** | `EE9E6491D7A7C76E766A1179FB66170B7CCFC1B2A5E3B804659FE9D1169A368A` |
+| **Tổng dòng mã (`build.rs` + `src/*.rs`)** | **`40,087 LOC`** (`698` + `39,389` across 19 files) |
 | **Compiler (`cargo build --release`)** | **`0 warnings · 0 errors`** |
-| **Unit & Integration Tests (`cargo test --release`)** | **`27/27 passed`** |
+| **Unit & Integration Tests (`cargo test --release`)** | **`28/28 passed`** |
 | **JS Syntax (`node --check` 1,752-line document-start script)** | **`NODE_CHECK_EXIT=0`** |
 | **RAM Idle Host thực tế (`--multi --udf` 3s smoke test)** | **`20.0 MB` Working Set** (`0 MB` host GPU VRAM, `0` crash) |
 | **Windows Defender Deep Scan (`MpCmdRun -ScanType 3`)** | **`0 threats`** trên `C:\Users\nctvi\RustHub\RustHub.exe` |
@@ -173,6 +173,16 @@ Qua 10 đợt kiểm định mù độc lập (**Đợt 1:** Round 1–9 · `140
 | **Round 65** | **0** | **`AUDIT_CLEAN: 0 real issues found`** — Xác nhận sạch toàn bộ luồng YouTube Anti-AdBlock Neutralizer (`SHCreateMemStream`, `scrubAds`, `dismissYtEnforcement`) & SponsorBlock (`music_offtopic`, `/live/`, `/embed/`, `readyState >= 1`, `loadedmetadata` capture) |
 
 *(Lũy kế toàn dự án: Đợt 1 `140` + Đợt 2 `91` + Đợt 3 `47` + Đợt 4 `20` + Đợt 5 `12` + Đợt 6 `10` + Đợt 7 `33` + Đợt 8 `14` + Đợt 9 `12` + Đợt 10 `2` + Round 66 `2` + Fullscreen Web & Native Fix `2` + Screenshot Game-Mode Hang Fix `2` = **387 lỗi thực tế đã vá**).*
+
+---
+
+## 14. Lịch Sử Duyệt Web & Gợi Ý URL/Tìm Kiếm Ưu Tiên Trang Hay Truy Cập
+
+1. **Ghi nhận & lưu trữ lịch sử duyệt web (`src/history.rs`, `src/app.rs`, `src/dock.rs`):**
+   - `BrowsingHistory` lưu tối đa `1,500` URL sạch (`http`/`https`) ra `%APPDATA%\RustHub\history.json` (tách riêng trong `--multi --udf`), tự gộp URL gốc (`https://site.com` và `https://site.com/`), cập nhật tiêu đề trang tự động từ `DocumentTitleChanged`, ghi nhận số lần truy cập (`visit_count`) và mốc thời gian gần nhất (`last_visited_ms`) với lưu nguyên tử 5s debounce + flush lúc thoát.
+2. **Dropdown gợi ý thông minh ưu tiên trang hay truy cập (`HistoryPopup` + Omnibox):**
+   - Khi mở thanh địa chỉ/tìm kiếm (`Ctrl+L` hoặc bấm pill bên phải) và khi gõ từ khoá (hỗ trợ tìm tiếng Việt không dấu như `"tin tuc"` -> `"Tin tức"`), `HistoryPopup` (Win32 + Software Direct2D `WS_EX_NOACTIVATE`, không cướp focus khỏi ô nhập) hiển thị ngay tối đa 8 trang gợi ý, **xếp hạng trang có `visit_count` cao nhất lên trên cùng** kèm badge tần suất (`14×`).
+   - Hỗ trợ `↑`/`↓` chọn dòng, `Enter` mở tab hiện tại (`Ctrl/Alt+Enter` mở tab mới), `Shift+Delete` hoặc bấm `×` xoá từng mục, nút **Xoá** nhanh và nút **Tất cả (`Ctrl+H`)** mở cửa sổ **Lịch sử duyệt web** (`dialogs::show_history_dialog`) tìm kiếm/quản lý toàn bộ trang đã vào.
 
 ---
 

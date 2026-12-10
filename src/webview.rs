@@ -1195,6 +1195,10 @@ impl WebTabSlot {
         slot.borrow().live_url.borrow().clone()
     }
 
+    pub fn last_title_rc(slot: &Rc<RefCell<WebTabSlot>>) -> String {
+        slot.borrow().last_title.clone()
+    }
+
     pub fn exit_dom_fullscreen_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let wv = {
             let b = slot.borrow();

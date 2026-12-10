@@ -8,6 +8,7 @@ use crate::d2d::{
 use crate::dialogs;
 use crate::dock::{enum_attachable_windows, LaunchResultMsg, TabInstance, TabState, WM_LAUNCH_RESULT};
 use crate::favicon::WM_FAVICON_READY;
+use crate::history::{BrowsingHistory, HistoryEntry, HistoryPopup, WM_HISTORY_POPUP_CMD};
 use crate::monitor::{
     MonitorController, MonitorNativeTabTarget, MonitorTargets, MonitorWebTabTarget,
     MONITOR_ACT_SLEEP_BG, MONITOR_ACT_TRIM_RAM, WM_MONITOR_ACTION, WM_MONITOR_CLOSED,
@@ -86,7 +87,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT,
     WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER,
     WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
@@ -118,6 +119,8 @@ const WM_ADDR_BAR_ACTION: u32 = WM_USER + 248;
 
 const IDC_ADDR_EDIT: isize = 3101;
 const EM_SETSEL_MSG: u32 = 0x00B1;
+const EN_SETFOCUS_CODE: u32 = 0x0100;
+const EN_KILLFOCUS_CODE: u32 = 0x0200;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const ADDR_EDIT_BG_BGR: u32 = 0x0018_1414; // #141418
 const ADDR_EDIT_FG_BGR: u32 = 0x00F4_F2F2; // #F2F2F4
@@ -420,6 +423,7 @@ enum PendingModal {
     ShowTabMenu(u64),       // stable tab.uid
     ShowAppCardMenu(String), // stable app.id
     ShowTrayMenu,
+    ShowHistory,
 }
 
 const HK_NEW_TAB: i32 = 100;
@@ -434,6 +438,7 @@ const HK_WEB_RELOAD: i32 = 108;
 const HK_MONITOR: i32 = 109;
 const HK_TAB_BASE: i32 = 110;
 const HK_FULLSCREEN: i32 = 120;
+const HK_HISTORY: i32 = 121;
 
 pub enum StoreEvent {
     UpdateCheckDone {
@@ -529,6 +534,11 @@ pub struct HubApp {
     addr_edit_font_dpi: f32,
     addr_edit_bg_brush: HBRUSH,
     addr_edit_syncing: bool,
+    history: BrowsingHistory,
+    history_popup: HistoryPopup,
+    addr_suggestions: Vec<HistoryEntry>,
+    addr_sugg_idx: Option<usize>,
+    addr_user_filtered: bool,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -749,6 +759,11 @@ impl HubApp {
                 addr_edit_font_dpi: 0.0,
                 addr_edit_bg_brush: HBRUSH::default(),
                 addr_edit_syncing: false,
+                history: BrowsingHistory::load(),
+                history_popup: HistoryPopup::new(hwnd),
+                addr_suggestions: Vec::new(),
+                addr_sugg_idx: None,
+                addr_user_filtered: false,
                 hover_new_tab: false,
                 hover_tab: None,
                 hover_tab_close: None,
@@ -958,6 +973,7 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         self.monitor.close_and_join();
         unsafe {
             if self.pre_fs_style == 0 {
@@ -991,6 +1007,7 @@ impl HubApp {
     fn exit_fullscreen_chrome(&mut self) {
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         unsafe {
             // Snapshot visibility/minimized state BEFORE restoring GWL_STYLE (which otherwise overwrites WS_VISIBLE/WS_MINIMIZE)!
             let was_visible = IsWindowVisible(self.hwnd).as_bool();
@@ -1159,6 +1176,7 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         self.pending_modal = Some(action);
         unsafe {
             let _ = PostMessageW(self.hwnd, WM_RUN_MODAL, WPARAM(0), LPARAM(0));
@@ -2055,6 +2073,7 @@ impl HubApp {
     fn toggle_resource_monitor(&mut self) {
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         // Seed initial targets with zero COM calls under RefMut<HubApp>; WM_MONITOR_REFRESH_TARGETS
         // immediately populates live FrameIds & GetProcessExtendedInfos with ZERO HubApp borrow held!
         let (init, _) = self.snapshot_monitor_targets_no_com();
@@ -2083,6 +2102,7 @@ impl HubApp {
         self.hover_tab_audio = None;
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         if self.active_tab == Some(idx) {
             if self.is_web_fullscreen {
                 self.set_web_fullscreen(None, false, true);
@@ -2888,6 +2908,7 @@ impl HubApp {
         let allow_auto_sleep = !self.modal_open;
         let shared_wv2_audio = self.shared_wv2_audio_active;
         let sleep_cfg = self.sleep_global_config();
+        self.history.save_if_dirty_due();
         let mut unhidden_tab_idx: Option<usize> = None;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if unhidden_tab_idx.is_none() && t.check_self_unhidden(vis) {
@@ -3283,6 +3304,8 @@ impl HubApp {
         if !was_open {
             self.address_bar_open = true;
             self.address_bar_text = self.active_web_url();
+            self.addr_user_filtered = false;
+            self.addr_sugg_idx = None;
         }
         self.ensure_addr_edit();
         if !was_open {
@@ -3299,14 +3322,84 @@ impl HubApp {
                 let _ = SendMessageW(self.addr_edit_hwnd, EM_SETSEL_MSG, WPARAM(0), LPARAM(-1));
             }
         }
+        self.refresh_addr_suggestions();
         self.invalidate();
+    }
+
+    fn refresh_addr_suggestions(&mut self) {
+        if !self.address_bar_open
+            || self.modal_open
+            || self.is_any_fullscreen()
+            || !self.is_hub_visible_and_unminimized()
+        {
+            self.hide_addr_suggestions();
+            return;
+        }
+        let query = if self.addr_user_filtered {
+            self.address_bar_text.as_str()
+        } else {
+            ""
+        };
+        self.addr_suggestions = self.history.suggest(query, 8);
+        if self.addr_sugg_idx.is_some_and(|i| i >= self.addr_suggestions.len()) {
+            self.addr_sugg_idx = None;
+        }
+        if self.addr_suggestions.is_empty() {
+            self.history_popup.hide();
+            return;
+        }
+        let (w_dip, _) = self.client_size_dip();
+        let (_, bar_r, _, _, _, _, _) = Renderer::compute_addr_bar_rects(w_dip);
+        let dpi = window_dpi_scale(self.hwnd) * 96.0;
+        self.history_popup.update_and_show(
+            self.hwnd,
+            bar_r,
+            dpi,
+            &self.addr_suggestions,
+            self.addr_sugg_idx,
+        );
+    }
+
+    fn hide_addr_suggestions(&mut self) {
+        self.addr_sugg_idx = None;
+        self.history_popup.hide();
+    }
+
+    fn move_addr_suggestion_selection(&mut self, delta: isize) {
+        let len = self.addr_suggestions.len();
+        if len == 0 || !self.address_bar_open {
+            return;
+        }
+        let next = match self.addr_sugg_idx {
+            None => {
+                if delta > 0 {
+                    Some(0)
+                } else {
+                    Some(len - 1)
+                }
+            }
+            Some(cur) => {
+                let raw = (cur as isize) + delta;
+                if raw < 0 || raw >= (len as isize) {
+                    None
+                } else {
+                    Some(raw as usize)
+                }
+            }
+        };
+        self.addr_sugg_idx = next;
+        self.history_popup.set_selected(next);
     }
 
     fn collapse_address_bar(&mut self, restore_focus: bool) {
         if !self.address_bar_open {
+            self.hide_addr_suggestions();
             return;
         }
         self.address_bar_open = false;
+        self.addr_user_filtered = false;
+        self.addr_suggestions.clear();
+        self.hide_addr_suggestions();
         self.hover_addr_fwd = false;
         self.hover_addr_clear = false;
         self.hover_addr_go = false;
@@ -3331,11 +3424,23 @@ impl HubApp {
         if !self.address_bar_open {
             return;
         }
-        let raw = self.read_addr_edit_text();
-        let Some(target_url) = resolve_omnibox_input(&raw) else {
+        let chosen_url = self
+            .addr_sugg_idx
+            .and_then(|i| self.addr_suggestions.get(i))
+            .map(|e| e.url.clone())
+            .or_else(|| {
+                let raw = self.read_addr_edit_text();
+                resolve_omnibox_input(&raw)
+            });
+        let Some(target_url) = chosen_url else {
             self.collapse_address_bar(true);
             return;
         };
+        self.navigate_to_resolved_url(target_url, force_new_tab);
+    }
+
+    fn navigate_to_resolved_url(&mut self, target_url: String, force_new_tab: bool) {
+        self.history.record_visit(&target_url, "", true);
         self.address_bar_text = target_url.clone();
         self.collapse_address_bar(false);
 
@@ -3389,8 +3494,18 @@ impl HubApp {
             return;
         };
         if kind == 4 {
+            let live = self.tabs[idx].live_web_url();
+            if !live.is_empty() && crate::history::is_recordable_url(&live) {
+                let is_new_url = self.tabs[idx].last_history_url != live;
+                let title = self.tabs[idx].live_web_title();
+                if is_new_url {
+                    self.tabs[idx].last_history_url = live.clone();
+                    self.history.record_visit(&live, &title, true);
+                } else {
+                    self.history.record_visit(&live, &title, false);
+                }
+            }
             if self.active_tab == Some(idx) {
-                let live = self.tabs[idx].live_web_url();
                 if !live.is_empty() && live != self.address_bar_text {
                     let user_typing = self.address_bar_open
                         && !self.addr_edit_hwnd.0.is_null()
@@ -3405,6 +3520,13 @@ impl HubApp {
                 }
             }
             return;
+        }
+        if kind == 0 {
+            let live = self.tabs[idx].live_web_url();
+            let title = self.tabs[idx].live_web_title();
+            if !live.is_empty() && !title.is_empty() && crate::history::is_recordable_url(&live) {
+                self.history.update_title(&live, &title);
+            }
         }
         if kind == 3 {
             // AdBlock counter or site host changed -> repaint Shield badge immediately AND arm a short trailing-edge
@@ -3421,6 +3543,7 @@ impl HubApp {
         let vis = self.is_hub_visible_and_unminimized();
         let shared_wv2_audio = self.shared_wv2_audio_active;
         let sleep_cfg = self.sleep_global_config();
+        self.history.save_if_dirty_due();
         let (changed, started) = self.tabs[idx].update_audio_and_sleep(
             &self.cached_audio_snap,
             self.cached_proc_map.as_ref(),
@@ -3483,6 +3606,7 @@ impl HubApp {
                     let _ = RegisterHotKey(self.hwnd, HK_NEW_TAB, ctrl_nr, 'T' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_CLOSE_TAB, ctrl_nr, 'W' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_ADDR_BAR, ctrl_nr, 'L' as u32);
+                    let _ = RegisterHotKey(self.hwnd, HK_HISTORY, ctrl_nr, 'H' as u32);
                     let _ = RegisterHotKey(self.hwnd, HK_NEXT_TAB, MOD_CONTROL, 0x09); // VK_TAB
                     let _ = RegisterHotKey(
                         self.hwnd,
@@ -3511,6 +3635,7 @@ impl HubApp {
                         HK_DETACH,
                         HK_MONITOR,
                         HK_FULLSCREEN,
+                        HK_HISTORY,
                     ] {
                         let _ = UnregisterHotKey(self.hwnd, id);
                     }
@@ -3611,6 +3736,9 @@ impl HubApp {
             HK_FULLSCREEN => {
                 self.toggle_active_fullscreen();
             }
+            HK_HISTORY => {
+                self.schedule_modal(PendingModal::ShowHistory);
+            }
             x if x >= HK_TAB_BASE + 1 && x <= HK_TAB_BASE + 9 => {
                 let idx = (x - HK_TAB_BASE - 1) as usize;
                 if idx < self.tabs.len() {
@@ -3690,6 +3818,7 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.hide_addr_suggestions();
         self.monitor.close_and_join();
         // Synchronously hide responsive docked native children BEFORE hiding Hub so Windows never momentarily
         // transfers foreground to an owned child (and native_hide_confirmed is immediately true for Toast wake!).
@@ -3894,6 +4023,8 @@ impl HubApp {
         }
         self.hide_tab_preview();
         self.tooltip.hide();
+        self.history_popup.destroy();
+        self.history.save();
         unsafe {
             ADDR_EDIT_COLOR.with(|c| c.set((0, 0)));
             if !self.addr_edit_hwnd.0.is_null() {
@@ -4345,12 +4476,15 @@ impl HubApp {
             }
             if pt_in_rect(lo.addr_clear_rect, x, y) {
                 self.address_bar_text.clear();
+                self.addr_user_filtered = true;
+                self.addr_sugg_idx = None;
                 self.set_addr_edit_text("");
                 if !self.addr_edit_hwnd.0.is_null() {
                     unsafe {
                         let _ = SetFocus(self.addr_edit_hwnd);
                     }
                 }
+                self.refresh_addr_suggestions();
                 self.invalidate();
                 return;
             }
@@ -4631,6 +4765,7 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
             | PendingModal::EditApp(_)
             | PendingModal::AttachWindow
             | PendingModal::InstallGitHub
+            | PendingModal::ShowHistory
     );
     let (hub_hwnd, child_hwnds): (HWND, Vec<HWND>) = {
         let mut app = cell.borrow_mut();
@@ -5246,6 +5381,22 @@ fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
                 }
             }
         }
+        PendingModal::ShowHistory => {
+            let mut hist = {
+                let mut app = cell.borrow_mut();
+                app.hide_addr_suggestions();
+                std::mem::replace(&mut app.history, BrowsingHistory::empty_stub())
+            };
+            let act = dialogs::show_history_dialog(hub_hwnd, &mut hist);
+            {
+                let mut app = cell.borrow_mut();
+                app.history = hist;
+                if let dialogs::HistoryDialogAction::Navigate(url, new_tab) = act {
+                    app.navigate_to_resolved_url(url, new_tab);
+                }
+                app.invalidate();
+            }
+        }
         PendingModal::ShowTabMenu(tab_uid) => {
             let snap = {
                 let app = cell.borrow();
@@ -5858,6 +6009,7 @@ unsafe fn hub_wnd_proc_inner(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.hide_tab_preview();
                 app.tooltip.hide();
+                app.hide_addr_suggestions();
                 let minimized = IsIconic(hwnd).as_bool();
                 let restored_from_min = app.was_minimized && !minimized;
                 app.was_minimized = minimized;
@@ -6000,6 +6152,7 @@ unsafe fn hub_wnd_proc_inner(
                 if act == 0 {
                     app.hide_tab_preview();
                     app.tooltip.hide();
+                    app.hide_addr_suggestions();
                 } else {
                     if !minimized {
                         app.leave_game_mode_if_active(true);
@@ -6072,6 +6225,7 @@ unsafe fn hub_wnd_proc_inner(
                     // Dismiss TopMost tooltip & tab preview immediately on Alt+Tab / focus loss
                     app.hide_tab_preview();
                     app.tooltip.hide();
+                    app.hide_addr_suggestions();
                 } else {
                     app.leave_game_mode_if_active(false);
                 }
@@ -7317,13 +7471,37 @@ unsafe fn hub_wnd_proc_inner(
                 }
             }
         }
+        WM_MOVE => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if app.address_bar_open && app.history_popup.is_visible() {
+                    app.refresh_addr_suggestions();
+                }
+            }
+        }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let ctrl = HWND(lparam.0 as *mut _);
-            if code == EN_CHANGE_CODE && !ctrl.0.is_null() {
-                if let Ok(mut app) = cell.try_borrow_mut() {
-                    if ctrl == app.addr_edit_hwnd && !app.addr_edit_syncing {
-                        app.address_bar_text = app.read_addr_edit_text();
+            if !ctrl.0.is_null() {
+                if code == EN_CHANGE_CODE {
+                    if let Ok(mut app) = cell.try_borrow_mut() {
+                        if ctrl == app.addr_edit_hwnd && !app.addr_edit_syncing {
+                            app.address_bar_text = app.read_addr_edit_text();
+                            app.addr_user_filtered = true;
+                            app.addr_sugg_idx = None;
+                            app.refresh_addr_suggestions();
+                        }
+                    }
+                } else if code == EN_SETFOCUS_CODE {
+                    if let Ok(mut app) = cell.try_borrow_mut() {
+                        if ctrl == app.addr_edit_hwnd && app.address_bar_open {
+                            app.refresh_addr_suggestions();
+                        }
+                    }
+                } else if code == EN_KILLFOCUS_CODE {
+                    if let Ok(app) = cell.try_borrow() {
+                        if ctrl == app.addr_edit_hwnd {
+                            let _ = PostMessageW(hwnd, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
+                        }
                     }
                 }
             }
@@ -7334,10 +7512,59 @@ unsafe fn hub_wnd_proc_inner(
                     0 => app.submit_address_bar(false),
                     1 => app.submit_address_bar(true),
                     2 => app.collapse_address_bar(true),
+                    3 => app.move_addr_suggestion_selection(1),
+                    4 => app.move_addr_suggestion_selection(-1),
+                    5 => {
+                        if let Some(idx) = app.addr_sugg_idx {
+                            if let Some(url) = app.addr_suggestions.get(idx).map(|e| e.url.clone()) {
+                                app.history.remove_url(&url);
+                                app.refresh_addr_suggestions();
+                            }
+                        }
+                    }
+                    6 => {
+                        if app.addr_edit_hwnd.0.is_null()
+                            || GetFocus() != app.addr_edit_hwnd
+                        {
+                            app.hide_addr_suggestions();
+                        }
+                    }
                     _ => {}
                 }
             } else {
                 defer_reentrant_msg(hwnd, WM_ADDR_BAR_ACTION, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_HISTORY_POPUP_CMD => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                match wparam.0 {
+                    1 => {
+                        let idx = (lparam.0 & 0xFFFF) as usize;
+                        let new_tab = ((lparam.0 >> 16) & 1) != 0;
+                        if let Some(url) = app.addr_suggestions.get(idx).map(|e| e.url.clone()) {
+                            app.navigate_to_resolved_url(url, new_tab);
+                        }
+                    }
+                    2 => {
+                        let idx = lparam.0 as usize;
+                        if let Some(url) = app.addr_suggestions.get(idx).map(|e| e.url.clone()) {
+                            app.history.remove_url(&url);
+                            app.refresh_addr_suggestions();
+                        }
+                    }
+                    3 => {
+                        app.hide_addr_suggestions();
+                        app.schedule_modal(PendingModal::ShowHistory);
+                    }
+                    4 => {
+                        app.history.clear();
+                        app.refresh_addr_suggestions();
+                    }
+                    _ => {}
+                }
+            } else {
+                defer_reentrant_msg(hwnd, WM_HISTORY_POPUP_CMD, wparam, lparam);
             }
             return LRESULT(0);
         }
@@ -7434,6 +7661,25 @@ unsafe extern "system" fn addr_edit_subclass_proc(
                     if let Ok(parent) = GetParent(hwnd) {
                         if !parent.0.is_null() {
                             let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(2), LPARAM(0));
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_KEYDOWN && (vk == 0x28 || vk == 0x26) {
+                if let Ok(parent) = GetParent(hwnd) {
+                    if !parent.0.is_null() {
+                        let action = if vk == 0x28 { 3usize } else { 4usize };
+                        let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(action), LPARAM(0));
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_KEYDOWN && vk == 0x2E && GetKeyState(0x10) < 0 {
+                if is_first_press {
+                    if let Ok(parent) = GetParent(hwnd) {
+                        if !parent.0.is_null() {
+                            let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(5), LPARAM(0));
                         }
                     }
                 }

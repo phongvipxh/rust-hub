@@ -5153,3 +5153,212 @@ unsafe extern "system" fn adblock_panel_wnd_proc(
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryDialogAction {
+    None,
+    Navigate(String, bool),
+}
+
+pub fn show_history_dialog(
+    owner: HWND,
+    history: &mut crate::history::BrowsingHistory,
+) -> HistoryDialogAction {
+    struct HistModel {
+        rows: Vec<crate::history::HistoryEntry>,
+        last_q: String,
+        action: HistoryDialogAction,
+    }
+    let model = Rc::new(RefCell::new(HistModel {
+        rows: history.suggest("", 400),
+        last_q: String::new(),
+        action: HistoryDialogAction::None,
+    }));
+    let hist_cell = Rc::new(RefCell::new(history as *mut crate::history::BrowsingHistory));
+    let handles = Rc::new(RefCell::new([HWND::default(); 3])); // [e_search, lbl_count, lb]
+
+    unsafe fn refresh_hist_lb(
+        hist_ptr: *mut crate::history::BrowsingHistory,
+        model: &Rc<RefCell<HistModel>>,
+        e_search: HWND,
+        lbl_count: HWND,
+        lb: HWND,
+        keep_sel: Option<usize>,
+    ) {
+        let q = get_ctl_text(e_search);
+        let rows = (*hist_ptr).suggest(&q, 400);
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|e| {
+                let title = if e.title.trim().is_empty() {
+                    crate::history::clean_url_display(&e.url)
+                } else {
+                    e.title.as_str()
+                };
+                format!(
+                    "[{}×]  {}  —  {}",
+                    e.visit_count,
+                    title,
+                    crate::history::clean_url_display(&e.url)
+                )
+            })
+            .collect();
+        {
+            let mut m = model.borrow_mut();
+            m.last_q = q;
+            m.rows = rows;
+        }
+        let _ = SendMessageW(lb, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        for l in &labels {
+            let w = to_wide(l);
+            let _ = SendMessageW(lb, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        }
+        if !labels.is_empty() {
+            let sel = keep_sel.unwrap_or(0).min(labels.len() - 1);
+            let _ = SendMessageW(lb, LB_SETCURSEL, WPARAM(sel), LPARAM(0));
+        }
+        let header = format!(
+            "Trang đã truy cập ({} mục · Ưu tiên truy cập nhiều lên trên):",
+            labels.len()
+        );
+        let wh = to_wide(&header);
+        let _ = SetWindowTextW(lbl_count, PCWSTR(wh.as_ptr()));
+    }
+
+    let m_build = model.clone();
+    let hc_build = hist_cell.clone();
+    let h_build = handles.clone();
+    let m_cmd = model.clone();
+    let hc_cmd = hist_cell.clone();
+    let h_cmd = handles.clone();
+
+    let _ = run_modal_dialog(
+        owner,
+        "Lịch sử duyệt web · RustHub",
+        660,
+        480,
+        vec![1, 2],
+        vec![],
+        move |dlg, font| unsafe {
+            mk_label(
+                dlg,
+                font,
+                "Tìm kiếm trong lịch sử (tên trang, tên miền, URL):",
+                20,
+                16,
+                580,
+                20,
+            );
+            let e_search = mk_edit(dlg, font, 101, "", 20, 40, 606, 28);
+
+            let sc = modal_scale(dlg);
+            let cls_static = to_wide("STATIC");
+            let init_lh = to_wide("Trang đã truy cập:");
+            let lbl_count = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_static.as_ptr()),
+                PCWSTR(init_lh.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                sc_px(20, sc),
+                sc_px(76, sc),
+                sc_px(606, sc),
+                sc_px(20, sc),
+                dlg,
+                HMENU(102usize as *mut _),
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(lbl_count, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lbl_count, 20, 76, 606, 20);
+
+            let cls_lb = to_wide("LISTBOX");
+            let lb = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_lb.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WS_HSCROLL
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(LBS_NOTIFY as u32),
+                sc_px(20, sc),
+                sc_px(100, sc),
+                sc_px(606, sc),
+                sc_px(282, sc),
+                dlg,
+                HMENU(103usize as *mut _),
+                None,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(lb, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            record_modal_child(dlg, lb, 20, 100, 606, 282);
+
+            mk_owner_btn(dlg, font, 1, "Mở URL", 20, 396, 98, 32);
+            mk_owner_btn(dlg, font, 201, "Mở tab mới", 126, 396, 112, 32);
+            mk_owner_btn(dlg, font, 202, "Xóa mục", 246, 396, 96, 32);
+            mk_owner_btn(dlg, font, 203, "Xóa tất cả", 350, 396, 106, 32);
+            mk_owner_btn(dlg, font, 2, "Đóng", 538, 396, 88, 32);
+
+            *h_build.borrow_mut() = [e_search, lbl_count, lb];
+            refresh_hist_lb(*hc_build.borrow(), &m_build, e_search, lbl_count, lb, Some(0));
+        },
+        move |_dlg, id, done, accepted| unsafe {
+            let [e_search, lbl_count, lb] = *h_cmd.borrow();
+            let hist_ptr = *hc_cmd.borrow();
+            match id {
+                101 => {
+                    let cur_q = get_ctl_text(e_search);
+                    if cur_q != m_cmd.borrow().last_q {
+                        refresh_hist_lb(hist_ptr, &m_cmd, e_search, lbl_count, lb, Some(0));
+                    }
+                }
+                1 | 201 => {
+                    let new_tab = id == 201;
+                    let idx = SendMessageW(lb, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let sel_url = if idx >= 0 {
+                        m_cmd.borrow().rows.get(idx as usize).map(|e| e.url.clone())
+                    } else {
+                        m_cmd.borrow().rows.first().map(|e| e.url.clone())
+                    };
+                    if let Some(u) = sel_url {
+                        m_cmd.borrow_mut().action = HistoryDialogAction::Navigate(u, new_tab);
+                        *done = true;
+                        *accepted = true;
+                    }
+                }
+                202 => {
+                    let idx = SendMessageW(lb, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if idx >= 0 {
+                        let url_opt = m_cmd.borrow().rows.get(idx as usize).map(|e| e.url.clone());
+                        if let Some(u) = url_opt {
+                            (*hist_ptr).remove_url(&u);
+                            refresh_hist_lb(
+                                hist_ptr,
+                                &m_cmd,
+                                e_search,
+                                lbl_count,
+                                lb,
+                                Some(idx as usize),
+                            );
+                        }
+                    }
+                }
+                203 => {
+                    (*hist_ptr).clear();
+                    refresh_hist_lb(hist_ptr, &m_cmd, e_search, lbl_count, lb, None);
+                }
+                2 => {
+                    *done = true;
+                }
+                _ => {}
+            }
+        },
+    );
+
+    let act = model.borrow().action.clone();
+    act
+}

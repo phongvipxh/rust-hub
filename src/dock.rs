@@ -223,6 +223,7 @@ pub struct TabInstance {
     pub web_slot: Option<Rc<RefCell<WebTabSlot>>>,
     /// True for ad-hoc Shared-WebView2 tabs opened via middle-click / Ctrl+Click (not persisted in config.apps).
     pub is_ephemeral: bool,
+    pub last_history_url: String,
 
     // Per-tab nested Job Object for 0% overhead OS-kernel background CPU cap & crash-safe kill-on-close
     tab_cpu_job: Option<TabCpuCapJob>,
@@ -281,6 +282,7 @@ impl TabInstance {
             eff_lock: Arc::new(Mutex::new(())),
             web_slot: None,
             is_ephemeral: false,
+            last_history_url: String::new(),
             tab_cpu_job: None,
             cap_bg_cpu_enabled: true,
             close_children_on_quit: true,
@@ -374,6 +376,19 @@ impl TabInstance {
             }
         }
         self.app.web_url.clone()
+    }
+
+    pub fn live_web_title(&self) -> String {
+        if !self.is_web() {
+            return String::new();
+        }
+        if let Some(ref slot) = self.web_slot {
+            let t = WebTabSlot::last_title_rc(slot);
+            if !t.trim().is_empty() {
+                return t;
+            }
+        }
+        self.live_title.clone()
     }
 
     pub fn navigate_web_url(&mut self, url: &str, opt: &crate::webview::WebOptConfig) -> bool {

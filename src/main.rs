@@ -8,6 +8,7 @@ mod d2d;
 mod dialogs;
 mod dock;
 mod favicon;
+mod history;
 mod messenger;
 mod monitor;
 mod preview;
