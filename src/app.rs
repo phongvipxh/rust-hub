@@ -86,8 +86,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT,
     WM_SETICON, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_USER,
     WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
@@ -4697,6 +4698,22 @@ impl HubApp {
         self.hide_tab_preview();
         let lo = self.layout.clone();
 
+        if !pt_in_rect(lo.addr_bar_rect, x, y) {
+            if self.addr_focused || (!self.addr_edit_hwnd.0.is_null() && unsafe { GetFocus() == self.addr_edit_hwnd }) {
+                self.unfocus_address_bar(false);
+            }
+            let click_hist_edit = self.active_tab.is_none()
+                && self.page_index == 2
+                && pt_in_rect(lo.hist_search_rect, x, y);
+            if !click_hist_edit && !self.modal_open {
+                unsafe {
+                    if GetFocus() != self.hwnd {
+                        let _ = SetFocus(self.hwnd);
+                    }
+                }
+            }
+        }
+
         if pt_in_rect(lo.home_rect, x, y) || pt_in_rect(lo.toolbar_home_rect, x, y) {
             if self.page_index == 2 {
                 self.page_index = 0;
@@ -6390,7 +6407,7 @@ unsafe fn hub_wnd_proc_inner(
                 if act == 0 {
                     app.hide_tab_preview();
                     app.tooltip.hide();
-                    app.hide_addr_suggestions();
+                    app.unfocus_address_bar(false);
                 } else {
                     if !minimized {
                         app.leave_game_mode_if_active(true);
@@ -6460,10 +6477,10 @@ unsafe fn hub_wnd_proc_inner(
                     }
                 }
                 if !app.is_hub_or_child_foreground() {
-                    // Dismiss TopMost tooltip & tab preview immediately on Alt+Tab / focus loss
+                    // Dismiss TopMost tooltip, tab preview & URL popup immediately on Alt+Tab / focus loss
                     app.hide_tab_preview();
                     app.tooltip.hide();
-                    app.hide_addr_suggestions();
+                    app.unfocus_address_bar(false);
                 } else {
                     app.leave_game_mode_if_active(false);
                 }
@@ -6746,11 +6763,41 @@ unsafe fn hub_wnd_proc_inner(
             }
             return LRESULT(0);
         }
+        WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if app.addr_focused || (!app.addr_edit_hwnd.0.is_null() && GetFocus() == app.addr_edit_hwnd) {
+                    app.unfocus_address_bar(false);
+                }
+                if !app.modal_open && GetFocus() != hwnd {
+                    let _ = SetFocus(hwnd);
+                }
+            }
+        }
+        WM_RBUTTONDOWN => {
+            let px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                let (x, y) = app.phys_to_dip(px, py);
+                if !pt_in_rect(app.layout.addr_bar_rect, x, y) {
+                    app.unfocus_address_bar(false);
+                    if !app.modal_open && GetFocus() != hwnd {
+                        let _ = SetFocus(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
         WM_MBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as i32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let (x, y) = app.phys_to_dip(px, py);
+                if !pt_in_rect(app.layout.addr_bar_rect, x, y) {
+                    app.unfocus_address_bar(false);
+                    if !app.modal_open && GetFocus() != hwnd {
+                        let _ = SetFocus(hwnd);
+                    }
+                }
                 if let Some(i) = app.layout.tab_rects.iter().position(|&r| pt_in_rect(r, x, y)) {
                     app.close_tab_at(i, false);
                 } else if app.active_tab.is_none()
@@ -7182,6 +7229,7 @@ unsafe fn hub_wnd_proc_inner(
             let sid = wparam.0 as u32;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 if !app.modal_open {
+                    app.unfocus_address_bar(false);
                     if let Some(idx) = app.tabs.iter().position(|t| t.web_slot_id() == Some(sid)) {
                         app.activate_tab_from_notification(idx);
                     }
@@ -7771,10 +7819,12 @@ unsafe fn hub_wnd_proc_inner(
                         }
                     }
                 } else if code == EN_KILLFOCUS_CODE {
-                    if let Ok(app) = cell.try_borrow() {
-                        if ctrl == app.addr_edit_hwnd {
-                            let _ = PostMessageW(hwnd, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
-                        }
+                    let should_blur = cell
+                        .try_borrow()
+                        .map(|app| ctrl == app.addr_edit_hwnd)
+                        .unwrap_or(true);
+                    if should_blur {
+                        let _ = PostMessageW(hwnd, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
                     }
                 }
             }
@@ -7919,6 +7969,13 @@ unsafe extern "system" fn addr_edit_subclass_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_KILLFOCUS => {
+            if let Ok(parent) = GetParent(hwnd) {
+                if !parent.0.is_null() {
+                    let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
+                }
+            }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             let is_first_press = (lparam.0 & (1isize << 30)) == 0;
