@@ -3,6 +3,7 @@
 use crate::config::HubAppEntry;
 use crate::dock::TabState;
 use crate::favicon;
+use crate::history::{clean_url_display, format_relative_time, HistoryEntry};
 use crate::store::CatalogAppItem;
 use crate::sys::{to_wide, window_dpi};
 use std::collections::HashMap;
@@ -48,16 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW,
 pub struct D2dTheme;
 
 impl D2dTheme {
-    pub const BORDER_BGR: u32 = 0x0033_2C2C;
+    pub const BORDER_BGR: u32 = 0x0040_4040;
     pub const TAB_BAR_H: i32 = 38;
-    pub const ADDR_BAR_H: i32 = 40;
+    pub const ADDR_BAR_H: i32 = 42;
+    pub const CHROME_H: i32 = Self::TAB_BAR_H + Self::ADDR_BAR_H;
 
-    pub const fn chrome_top_h(addr_open: bool) -> i32 {
-        if addr_open {
-            Self::TAB_BAR_H + Self::ADDR_BAR_H
-        } else {
-            Self::TAB_BAR_H
-        }
+    pub const fn chrome_top_h(_addr_open: bool) -> i32 {
+        Self::CHROME_H
     }
 
     pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -73,28 +71,30 @@ impl D2dTheme {
         Self::rgba(r, g, b, 1.0)
     }
 
-    pub const BG_CHROME: D2D1_COLOR_F = Self::rgb(17, 17, 19); // #111113
-    pub const BG_CANVAS: D2D1_COLOR_F = Self::rgb(24, 24, 27); // #18181B
-    pub const BG_SURFACE: D2D1_COLOR_F = Self::rgb(30, 30, 34); // #1E1E22
-    pub const BG_SURFACE_HOVER: D2D1_COLOR_F = Self::rgb(38, 38, 44); // #26262C
-    pub const BG_ICON_WELL: D2D1_COLOR_F = Self::rgb(37, 37, 43); // #25252B
-    pub const BORDER_HAIRLINE: D2D1_COLOR_F = Self::rgb(44, 44, 51); // #2C2C33
-    pub const BORDER_HOVER: D2D1_COLOR_F = Self::rgb(68, 68, 78); // #44444E
-    pub const TEXT_PRIMARY: D2D1_COLOR_F = Self::rgb(242, 242, 244); // #F2F2F4
-    pub const TEXT_SECONDARY: D2D1_COLOR_F = Self::rgb(156, 156, 166); // #9C9CA6
-    pub const TEXT_MUTED: D2D1_COLOR_F = Self::rgb(110, 110, 120); // #6E6E78
-    pub const PRIMARY_BG: D2D1_COLOR_F = Self::rgb(236, 236, 240);
-    pub const PRIMARY_BG_HOVER: D2D1_COLOR_F = Self::rgb(255, 255, 255);
-    pub const PRIMARY_FG: D2D1_COLOR_F = Self::rgb(18, 18, 20);
+    pub const BG_CHROME: D2D1_COLOR_F = Self::rgb(32, 32, 32); // #202020 (Edge Dark Tab Strip)
+    pub const BG_TOOLBAR: D2D1_COLOR_F = Self::rgb(59, 59, 59); // #3B3B3B (Edge Dark Toolbar & Active Tab)
+    pub const BG_OMNIBOX: D2D1_COLOR_F = Self::rgb(43, 43, 43); // #2B2B2B (Edge Dark URL Pill)
+    pub const BG_CANVAS: D2D1_COLOR_F = Self::rgb(31, 31, 31); // #1F1F1F (Edge Dark Start / History Canvas)
+    pub const BG_SURFACE: D2D1_COLOR_F = Self::rgb(43, 43, 43); // #2B2B2B
+    pub const BG_SURFACE_HOVER: D2D1_COLOR_F = Self::rgb(56, 56, 56); // #383838
+    pub const BG_ICON_WELL: D2D1_COLOR_F = Self::rgb(52, 52, 56);
+    pub const BORDER_HAIRLINE: D2D1_COLOR_F = Self::rgb(64, 64, 68);
+    pub const BORDER_HOVER: D2D1_COLOR_F = Self::rgb(96, 96, 102);
+    pub const TEXT_PRIMARY: D2D1_COLOR_F = Self::rgb(245, 245, 247);
+    pub const TEXT_SECONDARY: D2D1_COLOR_F = Self::rgb(176, 176, 184);
+    pub const TEXT_MUTED: D2D1_COLOR_F = Self::rgb(132, 132, 140);
+    pub const PRIMARY_BG: D2D1_COLOR_F = Self::rgb(96, 205, 255); // #60CDFF Edge Fluent Accent
+    pub const PRIMARY_BG_HOVER: D2D1_COLOR_F = Self::rgb(126, 216, 255);
+    pub const PRIMARY_FG: D2D1_COLOR_F = Self::rgb(18, 18, 22);
     pub const DOT_LIVE: D2D1_COLOR_F = Self::rgb(82, 196, 130);
     pub const DOT_BUSY: D2D1_COLOR_F = Self::rgb(214, 174, 88);
-    pub const DOT_ERROR: D2D1_COLOR_F = Self::rgb(214, 96, 96);
-    pub const DOT_IDLE: D2D1_COLOR_F = Self::rgb(84, 84, 94);
-    pub const DOT_WEB: D2D1_COLOR_F = Self::rgb(112, 168, 245);
-    pub const CLOSE_HOVER: D2D1_COLOR_F = Self::rgb(196, 48, 58);
-    pub const TAB_SEP: D2D1_COLOR_F = Self::rgb(34, 34, 40);
-    pub const MORE_HOVER: D2D1_COLOR_F = Self::rgb(52, 52, 60);
-    pub const TOOLTIP_BG: D2D1_COLOR_F = Self::rgba(22, 22, 26, 0.96);
+    pub const DOT_ERROR: D2D1_COLOR_F = Self::rgb(232, 86, 94);
+    pub const DOT_IDLE: D2D1_COLOR_F = Self::rgb(104, 104, 112);
+    pub const DOT_WEB: D2D1_COLOR_F = Self::rgb(96, 205, 255);
+    pub const CLOSE_HOVER: D2D1_COLOR_F = Self::rgb(196, 43, 28);
+    pub const TAB_SEP: D2D1_COLOR_F = Self::rgb(72, 72, 76);
+    pub const MORE_HOVER: D2D1_COLOR_F = Self::rgb(72, 72, 78);
+    pub const TOOLTIP_BG: D2D1_COLOR_F = Self::rgba(36, 36, 40, 0.96);
 }
 
 #[derive(Clone, Default)]
@@ -138,37 +138,45 @@ pub struct CatalogCardVisual {
 #[derive(Default, Clone)]
 pub struct HubLayoutRects {
     pub home_rect: RECT,
+    pub toolbar_home_rect: RECT,
     pub nav_back_rect: RECT,
     pub nav_reload_rect: RECT,
-    pub addr_toggle_rect: RECT,
     pub addr_fwd_rect: RECT,
     pub addr_bar_rect: RECT,
     pub addr_input_rect: RECT,
     pub addr_clear_rect: RECT,
     pub addr_go_rect: RECT,
-    pub addr_newtab_rect: RECT,
-    pub addr_collapse_rect: RECT,
     pub new_tab_rect: RECT,
     pub tab_rects: Vec<RECT>,
     pub tab_close_rects: Vec<RECT>,
     pub tab_audio_rects: Vec<RECT>,
-    /// 0=detach (native), 1=reattach (native), 2=settings, 3=min, 4=max, 5=close
+    /// 0=detach (native), 1=reattach (native), 2=settings ('⋯' menu), 3=min, 4=max, 5=close
     pub right_btn_rects: [RECT; 6],
-    /// AdBlock Shield + live blocked counter pill (visible when active tab is a WebView2 tab)
+    /// Edge Extensions slot wrapping pinned AdBlock Shield + Puzzle icon
+    pub ext_tray_rect: RECT,
+    /// AdBlock Shield + live blocked counter pill inside Extensions tray
     pub adblock_btn_rect: RECT,
-    /// Live Resource Monitor (RAM/CPU/GPU) toggle button next to Settings
+    /// Edge Extensions Puzzle icon inside Extensions tray
+    pub ext_puzzle_rect: RECT,
+    /// Live Resource Monitor (RAM/CPU/GPU) toggle button
     pub monitor_btn_rect: RECT,
-    /// Browsing History modal button next to Monitor (Ctrl+H)
+    /// Browsing History toolbar button (Ctrl+H -> opens integrated History page)
     pub history_btn_rect: RECT,
 
-    // Home / Discover canvas interactive rects
+    // Home / Discover / History canvas interactive rects
     pub seg_my_apps: RECT,
     pub seg_discover: RECT,
-    pub btn_history: RECT, // Visible "Lịch sử duyệt" pill on Home & Discover
+    pub seg_history: RECT,
     pub btn_action_1: RECT, // MyApps: "+ Thêm app" | Discover: "+ Cài từ GitHub"
     pub btn_action_2: RECT, // MyApps: "Gắn cửa sổ" | Discover: "Kiểm tra cập nhật"
     pub btn_action_3: RECT, // MyApps: "Kiểm tra cập nhật"
     pub btn_action_4: RECT, // MyApps: "Mở tất cả"
+    pub hist_search_rect: RECT,
+    pub hist_filter_all_rect: RECT,
+    pub hist_filter_top_rect: RECT,
+    pub hist_clear_all_rect: RECT,
+    pub hist_row_rects: Vec<RECT>,
+    pub hist_del_rects: Vec<RECT>,
     pub filter_rects: Vec<(String, RECT)>, // Discover category pills
     pub app_card_rects: Vec<RECT>,
     pub app_more_rects: Vec<RECT>,
@@ -192,15 +200,13 @@ pub struct HubRenderState<'a> {
     pub tab_scroll_follow_active: bool,
     pub tabs: &'a [TabVisualItem],
     pub hover_home: bool,
+    pub hover_toolbar_home: bool,
     pub hover_nav_back: bool,
     pub hover_nav_reload: bool,
-    pub hover_addr_toggle: bool,
     pub hover_addr_fwd: bool,
     pub hover_addr_clear: bool,
     pub hover_addr_go: bool,
-    pub hover_addr_newtab: bool,
-    pub hover_addr_collapse: bool,
-    pub address_bar_open: bool,
+    pub addr_focused: bool,
     pub address_bar_text: &'a str,
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
@@ -208,21 +214,29 @@ pub struct HubRenderState<'a> {
     pub hover_tab_audio: Option<usize>,
     pub hover_right_btn: Option<usize>,
     pub hover_adblock_btn: bool,
+    pub hover_ext_puzzle: bool,
     pub hover_monitor_btn: bool,
     pub hover_history_btn: bool,
     pub monitor_open: bool,
     pub active_web_adblock_on: bool,
     pub active_web_blocked_count: u32,
+    pub global_adblock_on: bool,
 
-    pub page_index: usize, // 0 = My Apps, 1 = Discover
+    pub page_index: usize, // 0 = My Apps, 1 = Discover, 2 = History Page
     pub discover_filter: &'a str,
     pub scroll_y: i32,
     pub banner_notice: &'a str,
     pub is_checking_updates: bool,
     pub app_cards: &'a [AppCardVisual],
     pub catalog_cards: &'a [CatalogCardVisual],
+    pub hist_rows: &'a [HistoryEntry],
+    pub hist_total_count: usize,
+    pub hist_sort_freq: bool,
     pub hover_seg: Option<usize>,
-    pub hover_btn_history: bool,
+    pub hover_hist_filter: Option<usize>,
+    pub hover_hist_clear: bool,
+    pub hover_hist_row: Option<usize>,
+    pub hover_hist_del: Option<usize>,
     pub hover_top_btn: Option<usize>,
     pub hover_filter: Option<usize>,
     pub hover_card: Option<usize>,
@@ -380,7 +394,7 @@ impl Renderer {
                 mem_dc: HDC::default(),
                 mem_bmp: HBITMAP::default(),
                 old_bmp: HGDIOBJ::default(),
-                canvas_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001B_1818)),
+                canvas_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001F_1F1F)),
                 bmp_w: 0,
                 bmp_h: 0,
                 dpi,
@@ -729,80 +743,28 @@ impl Renderer {
 
     pub fn compute_layout(state: &HubRenderState) -> HubLayoutRects {
         let mut lo = HubLayoutRects::default();
-        let w = state.width.max(300);
+        let w = state.width.max(360);
         let bar_h = D2dTheme::TAB_BAR_H;
+        let ay = bar_h;
+        let ah = D2dTheme::ADDR_BAR_H;
 
-        // Right caption + utility buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
-        let mut rx = w;
-        let cap_w = 44;
-        lo.right_btn_rects[5] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Close
-        rx -= cap_w;
-        lo.right_btn_rects[4] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Max
-        rx -= cap_w;
-        lo.right_btn_rects[3] = mk_rect(rx - cap_w, 0, cap_w, bar_h); // Min
-        rx -= cap_w + 6;
+        // ROW 1 (y = 0..TAB_BAR_H): Edge Tab Strip + App Hub + '+' + Window Captions
+        let cap_w = 46;
+        let mut cap_rx = w;
+        lo.right_btn_rects[5] = mk_rect(cap_rx - cap_w, 0, cap_w, bar_h); // Close
+        cap_rx -= cap_w;
+        lo.right_btn_rects[4] = mk_rect(cap_rx - cap_w, 0, cap_w, bar_h); // Max
+        cap_rx -= cap_w;
+        lo.right_btn_rects[3] = mk_rect(cap_rx - cap_w, 0, cap_w, bar_h); // Min
+        cap_rx -= cap_w + 8;
 
-        let uw = 30;
-        let uy = (bar_h - 26) / 2;
-        lo.right_btn_rects[2] = mk_rect(rx - uw, uy, uw, 26); // Settings
-        rx -= uw + 2;
-        lo.monitor_btn_rect = mk_rect(rx - uw, uy, uw, 26); // Live Resource Monitor (RAM/CPU/GPU)
-        rx -= uw + 2;
-        lo.history_btn_rect = mk_rect(rx - uw, uy, uw, 26); // Browsing History (Ctrl+H)
-        rx -= uw + 4;
-
-        let has_active_tab = state.active_tab_idx.is_some();
-        let active_is_web = state
-            .active_tab_idx
-            .and_then(|i| state.tabs.get(i))
-            .map(|t| t.is_web)
-            .unwrap_or(false);
-        if active_is_web {
-            let ab_w = 54;
-            lo.adblock_btn_rect = mk_rect(rx - ab_w, uy, ab_w, 26);
-            rx -= ab_w + 6;
-        } else if has_active_tab {
-            // Native docked tab utility buttons stay cleanly on the right (Detach / Reattach)
-            lo.right_btn_rects[1] = mk_rect(rx - uw, uy, uw, 26); // Reattach
-            rx -= uw + 2;
-            lo.right_btn_rects[0] = mk_rect(rx - uw, uy, uw, 26); // Detach
-            rx -= uw + 6;
-        } else {
-            rx -= 2;
-        }
-
-        // Left browser-style chrome controls: [Home] [Back] [Reload] | [Tabs...] [+] ... [Right Pill] [Shield/Native] [Monitor] [Settings] [Min] [Max] [Close]
         lo.home_rect = mk_rect(8, 5, 32, 28);
-        let nav_w = 28;
-        lo.nav_back_rect = mk_rect(lo.home_rect.right + 4, uy, nav_w, 26);
-        lo.nav_reload_rect = mk_rect(lo.nav_back_rect.right + 2, uy, nav_w, 26);
-        let x = lo.nav_reload_rect.right + 10;
         let new_btn_w = 28;
-
-        // Compact collapsible Address/Google Search toggle pill docked cleanly on the RIGHT side of the chrome strip
-        let total_mid_space = (rx - new_btn_w - 8 - x).max(0);
-        let tabs_reserve = if state.tabs.is_empty() {
-            0
-        } else {
-            ((state.tabs.len() as i32).min(4)) * 84
-        };
-        let pill_w = if total_mid_space >= 40 {
-            (total_mid_space - tabs_reserve)
-                .clamp(30, 112)
-                .min(total_mid_space - 8)
-        } else {
-            0
-        };
-        if pill_w >= 28 {
-            lo.addr_toggle_rect = mk_rect(rx - pill_w, uy, pill_w, 26);
-            rx = lo.addr_toggle_rect.left - 6;
-        }
-        let mut x = x;
-        let max_tab_right = (rx - new_btn_w - 8).max(x);
-        let avail = (max_tab_right - x).max(0);
+        let mut tx = lo.home_rect.right + 6;
+        let max_tab_right = (cap_rx - new_btn_w - 8).max(tx);
+        let avail = (max_tab_right - tx).max(0);
         let n = state.tabs.len();
         if n > 0 && avail > 44 {
-            // Sliding visible window with manual mouse-wheel scroll support + active-tab follow
             let max_vis = (((avail + 2) / 46).max(1) as usize).min(n);
             let max_start = n.saturating_sub(max_vis);
             let mut start_idx = state.tab_scroll_offset.min(max_start);
@@ -819,17 +781,16 @@ impl Renderer {
             lo.max_visible_tabs = max_vis;
             let end_idx = (start_idx + max_vis).min(n);
             let vis_count = (end_idx - start_idx).max(1) as i32;
-            let tab_w = ((avail - (vis_count - 1) * 2) / vis_count).clamp(44, 210);
+            let tab_w = ((avail - (vis_count - 1) * 2) / vis_count).clamp(48, 236);
             for (i, tab) in state.tabs.iter().enumerate() {
-                if i < start_idx || i >= end_idx || x + 36 > max_tab_right {
-                    // Outside active visible window or right-edge guard -> never spill over toolbar/caption buttons!
+                if i < start_idx || i >= end_idx || tx + 36 > max_tab_right {
                     lo.tab_rects.push(RECT::default());
                     lo.tab_close_rects.push(RECT::default());
                     lo.tab_audio_rects.push(RECT::default());
                     continue;
                 }
-                let tw = tab_w.min(max_tab_right - x).max(36);
-                let tr = mk_rect(x, 0, tw, bar_h);
+                let tw = tab_w.min(max_tab_right - tx).max(36);
+                let tr = mk_rect(tx, 4, tw, bar_h - 4);
                 let cr = if tw >= 64 {
                     mk_rect(tr.right - 23, tr.top + ((tr.bottom - tr.top) - 18) / 2, 18, 18)
                 } else {
@@ -843,25 +804,64 @@ impl Renderer {
                 lo.tab_rects.push(tr);
                 lo.tab_close_rects.push(cr);
                 lo.tab_audio_rects.push(ar);
-                x += tw + 2;
+                tx += tw + 2;
             }
         }
-        lo.new_tab_rect = mk_rect((x + 2).min(rx - new_btn_w - 4).max(lo.nav_reload_rect.right + 6), 6, new_btn_w, 26);
+        lo.new_tab_rect = mk_rect(
+            (tx + 3).min(cap_rx - new_btn_w - 4).max(lo.home_rect.right + 6),
+            6,
+            new_btn_w,
+            26,
+        );
 
-        // Collapsible Browser Address + Google Search bar directly beneath the tab strip (0 px when collapsed)
-        if state.address_bar_open {
-            let (fwd, bar, clear, go, newtab, collapse, edit_r) =
-                Self::compute_addr_bar_rects(w);
-            lo.addr_fwd_rect = fwd;
-            lo.addr_bar_rect = bar;
-            lo.addr_clear_rect = clear;
-            lo.addr_go_rect = go;
-            lo.addr_newtab_rect = newtab;
-            lo.addr_collapse_rect = collapse;
-            lo.addr_input_rect = edit_r;
+        // ROW 2 (y = TAB_BAR_H..CHROME_H): Always-visible Edge Toolbar
+        // Left: [←] [→] [↻] [🏠] | Center: [Edge URL Pill] | Right: [Extensions Tray: AdBlock + Puzzle] | [🕒] [📈] ([Detach][Reattach]) [⋯]
+        let by = ay + (ah - 30) / 2;
+        let bh = 30;
+        let nav_w = 28;
+        lo.nav_back_rect = mk_rect(8, by, nav_w, bh);
+        lo.addr_fwd_rect = mk_rect(lo.nav_back_rect.right + 2, by, nav_w, bh);
+        lo.nav_reload_rect = mk_rect(lo.addr_fwd_rect.right + 2, by, nav_w, bh);
+        lo.toolbar_home_rect = mk_rect(lo.nav_reload_rect.right + 2, by, nav_w, bh);
+
+        let has_active_tab = state.active_tab_idx.is_some();
+        let active_is_web = state
+            .active_tab_idx
+            .and_then(|i| state.tabs.get(i))
+            .map(|t| t.is_web)
+            .unwrap_or(false);
+
+        let mut rx = w - 8;
+        let uw = 30;
+        lo.right_btn_rects[2] = mk_rect(rx - uw, by, uw, bh); // Edge '⋯' Settings & More
+        rx -= uw + 3;
+        if has_active_tab && !active_is_web {
+            lo.right_btn_rects[1] = mk_rect(rx - uw, by, uw, bh); // Reattach native
+            rx -= uw + 2;
+            lo.right_btn_rects[0] = mk_rect(rx - uw, by, uw, bh); // Detach native
+            rx -= uw + 4;
         }
+        lo.monitor_btn_rect = mk_rect(rx - uw, by, uw, bh); // Live Resource Monitor
+        rx -= uw + 2;
+        lo.history_btn_rect = mk_rect(rx - uw, by, uw, bh); // Edge History button
+        rx -= uw + 10;
 
-        let chrome_h = D2dTheme::chrome_top_h(state.address_bar_open);
+        // Edge Extensions Tray (AdBlock Shield + Extensions Puzzle)
+        let ab_w = if active_is_web { 58 } else { 52 };
+        let pz_w = 28;
+        let ext_w = ab_w + pz_w + 8;
+        lo.ext_tray_rect = mk_rect(rx - ext_w, by, ext_w, bh);
+        lo.adblock_btn_rect = mk_rect(lo.ext_tray_rect.left + 3, by + 2, ab_w, bh - 4);
+        lo.ext_puzzle_rect = mk_rect(lo.adblock_btn_rect.right + 2, by + 2, pz_w, bh - 4);
+
+        // Wide Center Edge URL & Search Pill
+        let (bar, clear, go, edit_r) = Self::compute_addr_bar_rects_ctx(w, has_active_tab, active_is_web);
+        lo.addr_bar_rect = bar;
+        lo.addr_clear_rect = clear;
+        lo.addr_go_rect = go;
+        lo.addr_input_rect = edit_r;
+
+        let chrome_h = D2dTheme::CHROME_H;
 
         // If active tab has no overlay (embedded app is showing), canvas layout doesn't need cards
         if state.active_tab_idx.is_some() {
@@ -873,17 +873,16 @@ impl Renderer {
             return lo;
         }
 
-        // Home / Discover Dashboard Layout
+        // Home / Discover / History Canvas Layout
         let pad_x = ((w - 1040) / 2).max(36);
         let content_w = (w - pad_x * 2).max(400);
-        let mut y = chrome_h + 28 - state.scroll_y;
+        let mut y = chrome_h + 24 - state.scroll_y;
 
-        // Segmented switcher (top-left under title) & action buttons (top-right)
         let header_y = y;
         let seg_y = header_y + 42;
-        lo.seg_my_apps = mk_rect(pad_x, seg_y, 134, 30);
-        lo.seg_discover = mk_rect(pad_x + 140, seg_y, 128, 30);
-        lo.btn_history = mk_rect(pad_x + content_w - 116, seg_y, 116, 30);
+        lo.seg_my_apps = mk_rect(pad_x, seg_y, 136, 30);
+        lo.seg_discover = mk_rect(pad_x + 142, seg_y, 128, 30);
+        lo.seg_history = mk_rect(pad_x + 276, seg_y, 118, 30);
 
         // Action buttons right-aligned on header row
         let mut bx = pad_x + content_w;
@@ -899,12 +898,15 @@ impl Renderer {
             bx -= bw2 + 8;
             let bw1 = 104;
             lo.btn_action_1 = mk_rect(bx - bw1, header_y + 4, bw1, 30);
-        } else {
+        } else if state.page_index == 1 {
             let bw2 = 132;
             lo.btn_action_2 = mk_rect(bx - bw2, header_y + 4, bw2, 30);
             bx -= bw2 + 8;
             let bw1 = 128;
             lo.btn_action_1 = mk_rect(bx - bw1, header_y + 4, bw1, 30);
+        } else {
+            let bw1 = 124;
+            lo.hist_clear_all_rect = mk_rect(bx - bw1, header_y + 4, bw1, 30);
         }
 
         y = seg_y + 46;
@@ -913,20 +915,21 @@ impl Renderer {
         }
 
         if state.page_index == 0 {
-            // My Apps card grid
             let gap = 14;
             let cols = ((content_w + gap) / 270).clamp(1, 4);
             let card_w = (content_w - gap * (cols - 1)) / cols;
             let card_h = 98;
             let mut idx = 0i32;
-            for card in state.app_cards {
+            for _card in state.app_cards {
                 let col = idx % cols;
                 let row = idx / cols;
                 let cx = pad_x + col * (card_w + gap);
                 let cy = y + row * (card_h + gap);
                 let cr = mk_rect(cx, cy, card_w, card_h);
                 let mr = mk_rect(cr.right - 32, cr.top + 8, 24, 24);
-                let ur = if !card.update_ver.is_empty() && card.busy_text.is_empty() {
+                let ur = if !state.app_cards[idx as usize].update_ver.is_empty()
+                    && state.app_cards[idx as usize].busy_text.is_empty()
+                {
                     mk_rect(cr.right - 108, cr.bottom - 30, 96, 22)
                 } else {
                     RECT::default()
@@ -936,14 +939,12 @@ impl Renderer {
                 lo.app_update_rects.push(ur);
                 idx += 1;
             }
-            // "+ Thêm ứng dụng" dashed card
             let col = idx % cols;
             let row = idx / cols;
             lo.add_card_rect = mk_rect(pad_x + col * (card_w + gap), y + row * (card_h + gap), card_w, card_h);
             let total_rows = (idx / cols) + 1;
             lo.total_content_height = (y + state.scroll_y) + total_rows * (card_h + gap) + 56;
-        } else {
-            // Discover category filter pills (separates Shared WebView2 vs Native Desktop + topic filters!)
+        } else if state.page_index == 1 {
             let filters = [
                 ("All", "Tất cả", 62),
                 ("WebView2", "WebView2 gộp", 108),
@@ -964,7 +965,6 @@ impl Renderer {
             let card_w = (content_w - gap * (cols - 1)) / cols;
             let card_h = 122;
 
-            // Group cards into clear visual sections (WebView2 Video/Music, WebView2 Social, Native Apps)
             let mut cur_group: Option<u8> = None;
             let mut col = 0i32;
             for cat in state.catalog_cards.iter() {
@@ -1002,46 +1002,88 @@ impl Renderer {
                 y += card_h + gap;
             }
             lo.total_content_height = (y + state.scroll_y) + 56;
+        } else {
+            // Integrated Edge History Page (page_index == 2)
+            lo.hist_filter_all_rect = mk_rect(pad_x, y, 134, 30);
+            lo.hist_filter_top_rect = mk_rect(pad_x + 142, y, 152, 30);
+            let search_l = (lo.hist_filter_top_rect.right + 16).min(pad_x + content_w - 180);
+            let search_w = (pad_x + content_w - search_l).max(160);
+            lo.hist_search_rect = mk_rect(search_l, y, search_w, 30);
+            y += 44;
+
+            let row_h = 52;
+            let row_gap = 8;
+            for _ in state.hist_rows {
+                let rr = mk_rect(pad_x, y, content_w, row_h);
+                let dr = mk_rect(rr.right - 34, rr.top + 13, 26, 26);
+                lo.hist_row_rects.push(rr);
+                lo.hist_del_rects.push(dr);
+                y += row_h + row_gap;
+            }
+            if state.hist_rows.is_empty() {
+                y += 120;
+            }
+            lo.total_content_height = (y + state.scroll_y) + 56;
         }
         lo
     }
 
-    /// Single source of truth for the expanded Address + Google Search bar DIP rectangles.
+    pub fn compute_addr_bar_rects_ctx(
+        w: i32,
+        has_active_tab: bool,
+        active_is_web: bool,
+    ) -> (RECT, RECT, RECT, RECT) {
+        let w = w.max(360);
+        let mut rx = w - 8 - 30 - 3; // Edge '⋯' menu
+        if has_active_tab && !active_is_web {
+            rx -= (30 + 2) + (30 + 4); // Detach + Reattach native
+        }
+        rx -= (30 + 2) + (30 + 10); // Monitor + History
+        let ab_w = if active_is_web { 58 } else { 52 };
+        rx -= ab_w + 28 + 8 + 10; // Extensions tray + gap
+        let bar_l = 8 + (28 + 2) * 3 + 28 + 10; // [←][→][↻][🏠] + 10px
+        let bar_r = rx.max(bar_l + 96);
+        Self::compute_addr_bar_rects_range(bar_l, bar_r)
+    }
+
     pub fn compute_addr_bar_rects(w: i32) -> (RECT, RECT, RECT, RECT, RECT, RECT, RECT) {
         let ay = D2dTheme::TAB_BAR_H;
         let ah = D2dTheme::ADDR_BAR_H;
-        let pad = 10;
-        let fwd = mk_rect(pad, ay + (ah - 28) / 2, 28, 28);
-        let mut bx = (w - pad).max(fwd.right + 180);
-        let collapse = mk_rect(bx - 28, ay + (ah - 28) / 2, 28, 28);
-        bx = collapse.left - 6;
-        let newtab_btn_w = if w >= 920 { 80 } else { 64 };
-        let newtab = mk_rect(bx - newtab_btn_w, ay + (ah - 28) / 2, newtab_btn_w, 28);
-        bx = newtab.left - 6;
-        let go_btn_w = if w >= 920 { 88 } else { 72 };
-        let go = mk_rect(bx - go_btn_w, ay + (ah - 28) / 2, go_btn_w, 28);
-        let cap_l = fwd.right + 8;
-        let cap_r = (go.left - 8).max(cap_l + 80);
-        let bar = mk_rect(cap_l, ay + 5, cap_r - cap_l, ah - 10);
-        let has_clear = bar.right - bar.left >= 140;
-        let clear = if has_clear {
-            mk_rect(bar.right - 26, ay + 8, 20, ah - 16)
+        let by = ay + (ah - 30) / 2;
+        let fwd = mk_rect(8 + 30, by, 28, 30);
+        let (bar, clear, go, edit_r) = Self::compute_addr_bar_rects_ctx(w, false, false);
+        (fwd, bar, clear, go, RECT::default(), RECT::default(), edit_r)
+    }
+
+    fn compute_addr_bar_rects_range(bar_l: i32, bar_r: i32) -> (RECT, RECT, RECT, RECT) {
+        let ay = D2dTheme::TAB_BAR_H;
+        let ah = D2dTheme::ADDR_BAR_H;
+        let by = ay + (ah - 30) / 2;
+        let bar = mk_rect(bar_l, by, (bar_r - bar_l).max(96), 30);
+        let has_tools = bar.right - bar.left >= 180;
+        let go = if has_tools {
+            mk_rect(bar.right - 30, by + 3, 24, 24)
         } else {
             RECT::default()
         };
-        let edit_l = bar.left + 30;
-        let edit_r = if has_clear {
+        let clear = if has_tools {
+            mk_rect(go.left - 24, by + 3, 22, 24)
+        } else {
+            RECT::default()
+        };
+        let edit_l = bar.left + 32;
+        let edit_r = if has_tools {
             (clear.left - 4).max(edit_l + 24)
         } else {
-            (bar.right - 8).max(edit_l + 24)
+            (bar.right - 10).max(edit_l + 24)
         };
-        let edit_r = RECT {
+        let edit_rect = RECT {
             left: edit_l,
-            top: ay + 9,
+            top: by + 6,
             right: edit_r,
             bottom: bar.bottom - 5,
         };
-        (fwd, bar, clear, go, newtab, collapse, edit_r)
+        (bar, clear, go, edit_rect)
     }
 
     pub fn render_hub(
@@ -1070,7 +1112,7 @@ impl Renderer {
         let wi = phys_w.max(1);
         let hi = phys_h.max(1);
         // When an embedded child covers the canvas (no Home and no overlay), shrink backbuffer to top chrome strip only (saves ~8 MB!)
-        let chrome_top_dip = D2dTheme::chrome_top_h(state.address_bar_open);
+        let chrome_top_dip = D2dTheme::CHROME_H;
         let phys_bar_h = ((chrome_top_dip as f32) * scale).ceil() as i32;
         let paint_h = if state.active_tab_idx.is_some() && state.overlay_title.is_none() {
             phys_bar_h.min(hi)
@@ -1103,18 +1145,17 @@ impl Renderer {
             self.rt.Clear(Some(&D2dTheme::BG_CANVAS));
         }
 
-        // 1. Top Chrome TabBar background
+        // 1. Edge Row 1: Top Tab Strip (#202020)
         self.fill_rect(frect(0.0, 0.0, w, bar_h), D2dTheme::BG_CHROME);
-        self.draw_line(0.0, bar_h - 0.5, w, bar_h - 0.5, D2dTheme::BORDER_HAIRLINE, 1.0);
 
-        // Home button
+        // App Hub Home button
         let home_active = state.active_tab_idx.is_none();
         if home_active || state.hover_home {
             self.fill_rrect(
                 r2f(lo.home_rect),
                 6.0,
                 if home_active {
-                    D2dTheme::BG_SURFACE_HOVER
+                    D2dTheme::BG_TOOLBAR
                 } else {
                     D2dTheme::BG_SURFACE
                 },
@@ -1130,42 +1171,17 @@ impl Renderer {
             home_active || state.hover_home,
         );
 
-        // Left browser-style navigation buttons: Back (Alt+←) & Reload (Ctrl+R) right next to Home
         let active_is_web = state
             .active_tab_idx
             .and_then(|i| state.tabs.get(i))
             .map(|t| t.is_web)
             .unwrap_or(false);
-        for (idx, r, hovered) in [
-            (0usize, lo.nav_back_rect, state.hover_nav_back),
-            (1usize, lo.nav_reload_rect, state.hover_nav_reload),
-        ] {
-            if hovered && active_is_web {
-                self.fill_rrect(r2f(r), 5.0, D2dTheme::BG_SURFACE_HOVER);
-            }
-            let col = if !active_is_web {
-                D2dTheme::rgb(64, 64, 72)
-            } else if hovered {
-                D2dTheme::TEXT_PRIMARY
-            } else {
-                D2dTheme::TEXT_SECONDARY
-            };
-            let bg_col = if hovered && active_is_web {
-                D2dTheme::BG_SURFACE_HOVER
-            } else {
-                D2dTheme::BG_CHROME
-            };
-            self.draw_right_btn_glyph(idx, r, col, bg_col, false, true);
-        }
-        // Hairline separator between browser nav controls and the tab strip
-        let sep_x = lo.nav_reload_rect.right as f32 + 4.5;
-        self.draw_line(sep_x, 10.0, sep_x, bar_h - 10.0, D2dTheme::BORDER_HAIRLINE, 1.0);
 
-        // Subtle overflow indicators when more tabs exist left/right (mouse-wheel over tab bar scrolls smoothly)
+        // Subtle overflow indicators when more tabs exist left/right
         if lo.tab_start_idx > 0 {
-            let left_ind_x = lo.nav_reload_rect.right as f32 + 6.5;
+            let left_ind_x = lo.home_rect.right as f32 + 2.5;
             self.fill_rrect(
-                frect(left_ind_x, 11.0, left_ind_x + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
+                frect(left_ind_x, 10.0, left_ind_x + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
                 1.2,
                 D2dTheme::PRIMARY_BG,
             );
@@ -1173,13 +1189,13 @@ impl Renderer {
         if lo.max_visible_tabs > 0 && lo.tab_start_idx + lo.max_visible_tabs < state.tabs.len() {
             let rx_ind = lo.new_tab_rect.left as f32 - 3.5;
             self.fill_rrect(
-                frect(rx_ind, 11.0, rx_ind + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
+                frect(rx_ind, 10.0, rx_ind + 2.5, (D2dTheme::TAB_BAR_H - 9) as f32),
                 1.2,
                 D2dTheme::PRIMARY_BG,
             );
         }
 
-        // Tabs
+        // Edge Rounded-Top Tabs (active tab merges seamlessly into #3B3B3B Row 2 Toolbar)
         for (i, tab) in state.tabs.iter().enumerate() {
             let Some(&tr) = lo.tab_rects.get(i) else {
                 continue;
@@ -1192,32 +1208,30 @@ impl Renderer {
             let tf = r2f(tr);
 
             if is_active {
-                // Flush-to-top browser tab reaching y=0 (Fitts's Law infinite top-edge click target!)
-                self.fill_rect(
-                    frect(tf.left, 0.0, tf.right, bar_h + 1.0),
-                    D2dTheme::BG_CANVAS,
+                self.fill_rrect(
+                    frect(tf.left, tf.top, tf.right, bar_h + 10.0),
+                    8.0,
+                    D2dTheme::BG_TOOLBAR,
                 );
-                // Crisp 2px top accent indicator along y=0 + 1px side hairlines
-                self.fill_rect(
-                    frect(tf.left + 1.0, 0.0, tf.right - 1.0, 2.0),
-                    D2dTheme::DOT_WEB,
+                self.fill_rrect(
+                    frect(tf.left + 12.0, tf.top, tf.right - 12.0, tf.top + 2.0),
+                    1.0,
+                    D2dTheme::PRIMARY_BG,
                 );
-                self.draw_line(tf.left + 0.5, 0.0, tf.left + 0.5, bar_h, D2dTheme::BORDER_HAIRLINE, 1.0);
-                self.draw_line(tf.right - 0.5, 0.0, tf.right - 0.5, bar_h, D2dTheme::BORDER_HAIRLINE, 1.0);
             } else {
                 if is_hover {
                     self.fill_rrect(
-                        frect(tf.left + 1.0, 2.0, tf.right - 1.0, tf.bottom - 2.0),
-                        5.0,
+                        frect(tf.left + 1.0, tf.top + 2.0, tf.right - 1.0, bar_h - 3.0),
+                        6.0,
                         D2dTheme::BG_SURFACE,
                     );
                 }
                 if i + 1 < state.tabs.len() && state.active_tab_idx != Some(i + 1) && !is_hover {
                     self.draw_line(
                         tf.right + 0.5,
-                        tf.top + 9.0,
+                        tf.top + 8.0,
                         tf.right + 0.5,
-                        tf.bottom - 9.0,
+                        bar_h - 8.0,
                         D2dTheme::TAB_SEP,
                         1.0,
                     );
@@ -1345,29 +1359,220 @@ impl Renderer {
             self.draw_line(cx, cy - 4.5, cx, cy + 4.5, c, 1.4);
         }
 
-        // Right utility & window control buttons (0=Detach native, 1=Reattach native, 2=Settings, 3=Min, 4=Max, 5=Close)
-        let has_active_tab = state.active_tab_idx.is_some();
+        // Edge Window Caption Controls in Row 1 (3=Min, 4=Max, 5=Close)
+        for idx in 3..6 {
+            let r = lo.right_btn_rects[idx];
+            if r.right <= r.left {
+                continue;
+            }
+            let hovered = state.hover_right_btn == Some(idx);
+            if hovered {
+                self.fill_rect(
+                    r2f(r),
+                    if idx == 5 {
+                        D2dTheme::CLOSE_HOVER
+                    } else {
+                        D2dTheme::BG_SURFACE_HOVER
+                    },
+                );
+            }
+            let col = if idx == 5 && hovered {
+                D2dTheme::TEXT_PRIMARY
+            } else if hovered {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let bg_col = if hovered {
+                if idx == 5 {
+                    D2dTheme::CLOSE_HOVER
+                } else {
+                    D2dTheme::BG_SURFACE_HOVER
+                }
+            } else {
+                D2dTheme::BG_CHROME
+            };
+            self.draw_right_btn_glyph(idx, r, col, bg_col, state.is_maximized, active_is_web);
+        }
 
-        // AdBlock Shield + live blocked counter pill (WebView2 tabs)
-        if active_is_web && lo.adblock_btn_rect.right > lo.adblock_btn_rect.left {
+        // 2. Edge Row 2: Always-visible Toolbar (#3B3B3B)
+        let ay = bar_h;
+        let ab = ay + D2dTheme::ADDR_BAR_H as f32;
+        self.fill_rect(frect(0.0, ay, w, ab), D2dTheme::BG_TOOLBAR);
+        self.draw_line(0.0, ab - 0.5, w, ab - 0.5, D2dTheme::BORDER_HAIRLINE, 1.0);
+
+        // Left navigation: [← Back] [→ Forward] [↻ Reload] [🏠 Home]
+        for (idx, r, hovered, enabled) in [
+            (0usize, lo.nav_back_rect, state.hover_nav_back, active_is_web),
+            (1usize, lo.nav_reload_rect, state.hover_nav_reload, active_is_web),
+        ] {
+            if hovered && enabled {
+                self.fill_rrect(r2f(r), 6.0, D2dTheme::rgb(78, 78, 84));
+            }
+            let col = if !enabled {
+                D2dTheme::rgb(96, 96, 102)
+            } else if hovered {
+                D2dTheme::TEXT_PRIMARY
+            } else {
+                D2dTheme::TEXT_SECONDARY
+            };
+            let bg_col = if hovered && enabled {
+                D2dTheme::rgb(78, 78, 84)
+            } else {
+                D2dTheme::BG_TOOLBAR
+            };
+            self.draw_right_btn_glyph(idx, r, col, bg_col, false, true);
+        }
+        {
+            let fr = lo.addr_fwd_rect;
+            if fr.right > fr.left {
+                if active_is_web && state.hover_addr_fwd {
+                    self.fill_rrect(r2f(fr), 6.0, D2dTheme::rgb(78, 78, 84));
+                }
+                let fcol = if !active_is_web {
+                    D2dTheme::rgb(96, 96, 102)
+                } else if state.hover_addr_fwd {
+                    D2dTheme::TEXT_PRIMARY
+                } else {
+                    D2dTheme::TEXT_SECONDARY
+                };
+                let cx = (fr.left + fr.right) as f32 * 0.5;
+                let cy = (fr.top + fr.bottom) as f32 * 0.5;
+                self.draw_line(cx - 5.0, cy, cx + 5.0, cy, fcol, 1.5);
+                self.draw_line(cx + 1.0, cy - 3.8, cx + 5.0, cy, fcol, 1.5);
+                self.draw_line(cx + 1.0, cy + 3.8, cx + 5.0, cy, fcol, 1.5);
+            }
+        }
+        {
+            let hr = lo.toolbar_home_rect;
+            if hr.right > hr.left {
+                let is_home_view = state.active_tab_idx.is_none() && state.page_index != 2;
+                if state.hover_toolbar_home {
+                    self.fill_rrect(r2f(hr), 6.0, D2dTheme::rgb(78, 78, 84));
+                }
+                let hcol = if is_home_view {
+                    D2dTheme::PRIMARY_BG
+                } else if state.hover_toolbar_home {
+                    D2dTheme::TEXT_PRIMARY
+                } else {
+                    D2dTheme::TEXT_SECONDARY
+                };
+                self.draw_toolbar_home_glyph(hr, hcol);
+            }
+        }
+
+        // Center Wide Edge URL / Google Search Pill (#2B2B2B with #60CDFF focus ring)
+        {
+            let cr = lo.addr_bar_rect;
+            if cr.right > cr.left {
+                self.fill_rrect(r2f(cr), 15.0, D2dTheme::BG_OMNIBOX);
+                self.draw_rrect(
+                    r2f(cr),
+                    15.0,
+                    if state.addr_focused {
+                        D2dTheme::PRIMARY_BG
+                    } else {
+                        D2dTheme::BORDER_HAIRLINE
+                    },
+                    if state.addr_focused { 1.5 } else { 1.0 },
+                    false,
+                );
+
+                // Left Lock (HTTPS web tab) or Magnifying Glass (Overview / typing / non-HTTPS)
+                let gx = cr.left as f32 + 16.0;
+                let gy = (cr.top + cr.bottom) as f32 * 0.5;
+                let is_https = active_is_web
+                    && !state.addr_focused
+                    && state.address_bar_text.trim().starts_with("https://");
+                let icon_col = if state.addr_focused {
+                    D2dTheme::PRIMARY_BG
+                } else if is_https {
+                    D2dTheme::TEXT_SECONDARY
+                } else {
+                    D2dTheme::TEXT_MUTED
+                };
+                if is_https {
+                    self.draw_rrect(
+                        frect(gx - 3.0, gy - 5.2, gx + 3.0, gy + 0.5),
+                        2.8,
+                        icon_col,
+                        1.25,
+                        false,
+                    );
+                    self.fill_rrect(
+                        frect(gx - 4.4, gy - 1.0, gx + 4.4, gy + 5.2),
+                        1.6,
+                        icon_col,
+                    );
+                } else {
+                    self.draw_rrect(
+                        frect(gx - 4.2, gy - 4.6, gx + 4.2, gy + 3.8),
+                        4.2,
+                        icon_col,
+                        1.35,
+                        false,
+                    );
+                    self.draw_line(gx + 3.0, gy + 2.6, gx + 5.8, gy + 5.4, icon_col, 1.45);
+                }
+
+                // Clear (×) inside right of URL pill
+                let xr = lo.addr_clear_rect;
+                if xr.right > xr.left && !state.address_bar_text.trim().is_empty() {
+                    if state.hover_addr_clear {
+                        self.fill_rrect(r2f(xr), 10.0, D2dTheme::BG_SURFACE_HOVER);
+                    }
+                    let xcol = if state.hover_addr_clear {
+                        D2dTheme::TEXT_PRIMARY
+                    } else {
+                        D2dTheme::TEXT_MUTED
+                    };
+                    let cx = (xr.left + xr.right) as f32 * 0.5;
+                    let cy = (xr.top + xr.bottom) as f32 * 0.5;
+                    self.draw_line(cx - 3.2, cy - 3.2, cx + 3.2, cy + 3.2, xcol, 1.3);
+                    self.draw_line(cx - 3.2, cy + 3.2, cx + 3.2, cy - 3.2, xcol, 1.3);
+                }
+
+                // Go [→] button inside right end of URL pill
+                let gr = lo.addr_go_rect;
+                if gr.right > gr.left {
+                    if state.hover_addr_go {
+                        self.fill_rrect(r2f(gr), 11.0, D2dTheme::PRIMARY_BG);
+                    } else {
+                        self.fill_rrect(r2f(gr), 11.0, D2dTheme::rgb(64, 64, 70));
+                    }
+                    let gcol = if state.hover_addr_go {
+                        D2dTheme::PRIMARY_FG
+                    } else {
+                        D2dTheme::TEXT_PRIMARY
+                    };
+                    let cx = (gr.left + gr.right) as f32 * 0.5;
+                    let cy = (gr.top + gr.bottom) as f32 * 0.5;
+                    self.draw_line(cx - 4.2, cy, cx + 4.2, cy, gcol, 1.45);
+                    self.draw_line(cx + 0.8, cy - 3.2, cx + 4.2, cy, gcol, 1.45);
+                    self.draw_line(cx + 0.8, cy + 3.2, cx + 4.2, cy, gcol, 1.45);
+                }
+            }
+        }
+
+        // Right Edge Extensions Tray ("phần để tiện ích (adblock)" = AdBlock Shield + Extensions Puzzle)
+        if lo.ext_tray_rect.right > lo.ext_tray_rect.left {
+            let etr = r2f(lo.ext_tray_rect);
+            self.fill_rrect(etr, 8.0, D2dTheme::rgb(46, 46, 50));
+            self.draw_rrect(etr, 8.0, D2dTheme::BORDER_HAIRLINE, 1.0, false);
+
             let abr = r2f(lo.adblock_btn_rect);
-            let ab_on = state.active_web_adblock_on;
+            let ab_on = if active_is_web {
+                state.active_web_adblock_on
+            } else {
+                state.global_adblock_on
+            };
             let ab_hov = state.hover_adblock_btn;
             let bg = if ab_on {
-                if ab_hov {
-                    D2dTheme::rgba(46, 168, 100, 0.30)
-                } else {
-                    D2dTheme::rgba(36, 138, 82, 0.18)
-                }
+                D2dTheme::rgba(46, 168, 100, if ab_hov { 0.30 } else { 0.16 })
             } else if ab_hov {
                 D2dTheme::BG_SURFACE_HOVER
             } else {
-                D2dTheme::BG_SURFACE
-            };
-            let border = if ab_on {
-                D2dTheme::rgba(82, 206, 136, if ab_hov { 0.72 } else { 0.42 })
-            } else {
-                D2dTheme::BORDER_HAIRLINE
+                D2dTheme::rgb(46, 46, 50)
             };
             let fg = if ab_on {
                 D2dTheme::rgb(112, 226, 158)
@@ -1377,18 +1582,11 @@ impl Renderer {
                 D2dTheme::TEXT_MUTED
             };
             self.fill_rrect(abr, 6.0, bg);
-            self.draw_rrect(
-                frect(abr.left + 0.5, abr.top + 0.5, abr.right - 0.5, abr.bottom - 0.5),
-                6.0,
-                border,
-                1.0,
-                false,
-            );
-            let shield_cx = abr.left + 13.0;
-            let shield_cy = (abr.top + abr.bottom) * 0.5;
-            self.draw_shield_glyph(shield_cx, shield_cy, fg, !ab_on);
+            self.draw_shield_glyph(abr.left + 12.5, (abr.top + abr.bottom) * 0.5, fg, !ab_on);
             let cnt_label = if !ab_on {
                 "Tắt".to_string()
+            } else if !active_is_web {
+                "Bật".to_string()
             } else if state.active_web_blocked_count > 99 {
                 "99+".to_string()
             } else {
@@ -1397,36 +1595,59 @@ impl Renderer {
             self.draw_text(
                 &cnt_label,
                 &self.fmt_shield_count,
-                frect(abr.left + 21.0, abr.top, abr.right - 4.0, abr.bottom),
+                frect(abr.left + 20.0, abr.top, abr.right - 3.0, abr.bottom),
                 if ab_on { D2dTheme::TEXT_PRIMARY } else { fg },
             );
+
+            let pzr = r2f(lo.ext_puzzle_rect);
+            if pzr.right > pzr.left {
+                if state.hover_ext_puzzle {
+                    self.fill_rrect(pzr, 6.0, D2dTheme::rgb(78, 78, 84));
+                }
+                self.draw_puzzle_glyph(
+                    lo.ext_puzzle_rect,
+                    if state.hover_ext_puzzle {
+                        D2dTheme::TEXT_PRIMARY
+                    } else {
+                        D2dTheme::TEXT_SECONDARY
+                    },
+                );
+            }
+            let sep_x = etr.right + 5.0;
+            self.draw_line(sep_x, ay + 11.0, sep_x, ab - 11.0, D2dTheme::BORDER_HAIRLINE, 1.0);
         }
-        // Browsing History clock icon button (always accessible from any tab, Ctrl+H)
+
+        // Browsing History toolbar button (Ctrl+H -> opens integrated Edge History Page)
         if lo.history_btn_rect.right > lo.history_btn_rect.left {
             let hr = r2f(lo.history_btn_rect);
+            let hist_active = state.active_tab_idx.is_none() && state.page_index == 2;
             let h_hov = state.hover_history_btn;
-            if h_hov {
-                self.fill_rrect(hr, 5.0, D2dTheme::BG_SURFACE_HOVER);
+            if hist_active || h_hov {
+                self.fill_rrect(
+                    hr,
+                    6.0,
+                    if hist_active {
+                        D2dTheme::rgba(96, 205, 255, 0.22)
+                    } else {
+                        D2dTheme::rgb(78, 78, 84)
+                    },
+                );
             }
-            let hcol = if h_hov {
+            let hcol = if hist_active {
+                D2dTheme::PRIMARY_BG
+            } else if h_hov {
                 D2dTheme::TEXT_PRIMARY
             } else {
                 D2dTheme::TEXT_SECONDARY
             };
             let cx = (hr.left + hr.right) * 0.5;
             let cy = (hr.top + hr.bottom) * 0.5;
-            // Clean vector clock face + hands
-            self.draw_rrect(
-                frect(cx - 5.8, cy - 5.8, cx + 5.8, cy + 5.8),
-                5.8,
-                hcol,
-                1.35,
-                false,
-            );
+            self.draw_rrect(frect(cx - 5.8, cy - 5.8, cx + 5.8, cy + 5.8), 5.8, hcol, 1.35, false);
             self.draw_line(cx, cy - 3.4, cx, cy, hcol, 1.35);
             self.draw_line(cx, cy, cx + 2.7, cy + 1.5, hcol, 1.35);
         }
-        // Live Resource Monitor pulse icon button (always accessible from any tab!)
+
+        // Live Resource Monitor pulse button
         if lo.monitor_btn_rect.right > lo.monitor_btn_rect.left {
             let mr = r2f(lo.monitor_btn_rect);
             let m_open = state.monitor_open;
@@ -1434,11 +1655,11 @@ impl Renderer {
             if m_open || m_hov {
                 self.fill_rrect(
                     mr,
-                    5.0,
+                    6.0,
                     if m_open {
                         D2dTheme::rgba(46, 168, 100, if m_hov { 0.30 } else { 0.20 })
                     } else {
-                        D2dTheme::BG_SURFACE_HOVER
+                        D2dTheme::rgb(78, 78, 84)
                     },
                 );
             }
@@ -1451,260 +1672,38 @@ impl Renderer {
             };
             let cx = (mr.left + mr.right) * 0.5;
             let cy = (mr.top + mr.bottom) * 0.5;
-            // Activity heartbeat pulse glyph
             self.draw_line(cx - 6.5, cy, cx - 3.5, cy, mcol, 1.35);
             self.draw_line(cx - 3.5, cy, cx - 1.5, cy - 4.8, mcol, 1.35);
             self.draw_line(cx - 1.5, cy - 4.8, cx + 1.4, cy + 4.8, mcol, 1.35);
             self.draw_line(cx + 1.4, cy + 4.8, cx + 3.4, cy, mcol, 1.35);
             self.draw_line(cx + 3.4, cy, cx + 6.5, cy, mcol, 1.35);
         }
-        for idx in 0..6 {
+
+        // Row 2 right tools: 0=Detach (native), 1=Reattach (native), 2=Edge '⋯' Settings & More
+        let has_active_tab = state.active_tab_idx.is_some();
+        for idx in 0..3 {
             let r = lo.right_btn_rects[idx];
             if r.right <= r.left {
                 continue;
             }
             let hovered = state.hover_right_btn == Some(idx);
-            let enabled = idx >= 2 || (has_active_tab && !active_is_web);
+            let enabled = idx == 2 || (has_active_tab && !active_is_web);
             if hovered && enabled {
-                if idx == 5 {
-                    self.fill_rect(r2f(r), D2dTheme::CLOSE_HOVER);
-                } else if idx >= 3 {
-                    self.fill_rect(r2f(r), D2dTheme::BG_SURFACE_HOVER);
-                } else {
-                    self.fill_rrect(r2f(r), 5.0, D2dTheme::BG_SURFACE_HOVER);
-                }
+                self.fill_rrect(r2f(r), 6.0, D2dTheme::rgb(78, 78, 84));
             }
-            let col = if idx == 5 && hovered {
-                D2dTheme::PRIMARY_BG_HOVER
-            } else if !enabled {
-                D2dTheme::rgb(64, 64, 72)
+            let col = if !enabled {
+                D2dTheme::rgb(96, 96, 102)
             } else if hovered {
                 D2dTheme::TEXT_PRIMARY
             } else {
                 D2dTheme::TEXT_SECONDARY
             };
             let bg_col = if hovered && enabled {
-                if idx == 5 {
-                    D2dTheme::CLOSE_HOVER
-                } else {
-                    D2dTheme::BG_SURFACE_HOVER
-                }
+                D2dTheme::rgb(78, 78, 84)
             } else {
-                D2dTheme::BG_CHROME
+                D2dTheme::BG_TOOLBAR
             };
             self.draw_right_btn_glyph(idx, r, col, bg_col, state.is_maximized, active_is_web);
-        }
-
-        // Compact collapsible Address/Google Search toggle pill inside top tab chrome
-        let atr = lo.addr_toggle_rect;
-        if atr.right > atr.left {
-            let open = state.address_bar_open;
-            let hov = state.hover_addr_toggle;
-            let fill = if open {
-                D2dTheme::rgba(112, 168, 245, if hov { 0.24 } else { 0.17 })
-            } else if hov {
-                D2dTheme::BG_SURFACE_HOVER
-            } else {
-                D2dTheme::rgb(28, 29, 36)
-            };
-            let border = if open {
-                D2dTheme::rgba(112, 168, 245, 0.60)
-            } else if hov {
-                D2dTheme::BORDER_HOVER
-            } else {
-                D2dTheme::rgb(54, 55, 66)
-            };
-            self.fill_rrect(r2f(atr), 6.0, fill);
-            self.draw_rrect(r2f(atr), 6.0, border, 1.0, false);
-
-            let icon_col = if open {
-                D2dTheme::DOT_WEB
-            } else if hov {
-                D2dTheme::TEXT_PRIMARY
-            } else {
-                D2dTheme::TEXT_SECONDARY
-            };
-            let pw = atr.right - atr.left;
-            if pw >= 62 {
-                let gx = atr.left as f32 + 11.0;
-                let gy = (atr.top + atr.bottom) as f32 * 0.5 - 0.5;
-                self.draw_rrect(frect(gx - 3.6, gy - 3.6, gx + 3.6, gy + 3.6), 3.6, icon_col, 1.35, false);
-                self.draw_line(gx + 2.7, gy + 2.7, gx + 5.0, gy + 5.0, icon_col, 1.4);
-
-                let mut label = state.address_bar_text.trim().to_string();
-                if label.is_empty() {
-                    label = "Tìm · URL".into();
-                } else {
-                    if let Some(rest) = label.strip_prefix("https://") {
-                        label = rest.to_string();
-                    } else if let Some(rest) = label.strip_prefix("http://") {
-                        label = rest.to_string();
-                    }
-                    if let Some(stripped) = label.strip_prefix("www.") {
-                        label = stripped.to_string();
-                    }
-                    if let Some((host_only, _)) = label.split_once('/') {
-                        if !host_only.is_empty() {
-                            label = host_only.to_string();
-                        }
-                    }
-                }
-                self.draw_text(
-                    &label,
-                    &self.fmt_small,
-                    frect(
-                        atr.left as f32 + 19.0,
-                        atr.top as f32,
-                        atr.right as f32 - 14.0,
-                        atr.bottom as f32,
-                    ),
-                    if open || hov {
-                        D2dTheme::TEXT_PRIMARY
-                    } else {
-                        D2dTheme::TEXT_SECONDARY
-                    },
-                );
-                let cx = atr.right as f32 - 8.5;
-                let cy = (atr.top + atr.bottom) as f32 * 0.5;
-                if open {
-                    self.draw_line(cx - 2.6, cy + 1.3, cx, cy - 1.5, icon_col, 1.25);
-                    self.draw_line(cx, cy - 1.5, cx + 2.6, cy + 1.3, icon_col, 1.25);
-                } else {
-                    self.draw_line(cx - 2.6, cy - 1.3, cx, cy + 1.5, icon_col, 1.25);
-                    self.draw_line(cx, cy + 1.5, cx + 2.6, cy - 1.3, icon_col, 1.25);
-                }
-            } else {
-                let gx = (atr.left + atr.right) as f32 * 0.5 - 1.0;
-                let gy = (atr.top + atr.bottom) as f32 * 0.5 - 1.0;
-                self.draw_rrect(frect(gx - 4.0, gy - 4.0, gx + 4.0, gy + 4.0), 4.0, icon_col, 1.4, false);
-                self.draw_line(gx + 3.0, gy + 3.0, gx + 5.5, gy + 5.5, icon_col, 1.45);
-            }
-        }
-
-        // Expanded Collapsible Browser Address + Google Search Bar (y = TAB_BAR_H .. TAB_BAR_H + ADDR_BAR_H)
-        if state.address_bar_open {
-            let ay = bar_h;
-            let ab = ay + D2dTheme::ADDR_BAR_H as f32;
-            self.fill_rect(frect(0.0, ay, w, ab), D2dTheme::BG_CHROME);
-            self.draw_line(0.0, ay, w, ay, D2dTheme::BORDER_HAIRLINE, 1.0);
-            self.draw_line(0.0, ab - 0.5, w, ab - 0.5, D2dTheme::BORDER_HAIRLINE, 1.0);
-
-            // Forward [→] button
-            let fr = lo.addr_fwd_rect;
-            if fr.right > fr.left {
-                if active_is_web && state.hover_addr_fwd {
-                    self.fill_rrect(r2f(fr), 6.0, D2dTheme::BG_SURFACE_HOVER);
-                }
-                let fcol = if !active_is_web {
-                    D2dTheme::rgb(64, 64, 72)
-                } else if state.hover_addr_fwd {
-                    D2dTheme::TEXT_PRIMARY
-                } else {
-                    D2dTheme::TEXT_SECONDARY
-                };
-                let cx = (fr.left + fr.right) as f32 * 0.5;
-                let cy = (fr.top + fr.bottom) as f32 * 0.5;
-                self.draw_line(cx - 5.0, cy, cx + 5.0, cy, fcol, 1.6);
-                self.draw_line(cx + 1.0, cy - 4.0, cx + 5.0, cy, fcol, 1.6);
-                self.draw_line(cx + 1.0, cy + 4.0, cx + 5.0, cy, fcol, 1.6);
-            }
-
-            // Rounded Omnibox capsule (exact #141418 dark well matching WM_CTLCOLOREDIT)
-            let cr = lo.addr_bar_rect;
-            if cr.right > cr.left {
-                self.fill_rrect(r2f(cr), 8.0, D2dTheme::rgb(20, 20, 24));
-                self.draw_rrect(r2f(cr), 8.0, D2dTheme::rgba(112, 168, 245, 0.55), 1.0, false);
-
-                // Magnifying glass badge inside left of omnibox
-                let gx = cr.left as f32 + 13.0;
-                let gy = (cr.top + cr.bottom) as f32 * 0.5 - 0.5;
-                self.draw_rrect(frect(gx - 4.4, gy - 4.4, gx + 4.4, gy + 4.4), 4.4, D2dTheme::DOT_WEB, 1.45, false);
-                self.draw_line(gx + 3.2, gy + 3.2, gx + 6.0, gy + 6.0, D2dTheme::DOT_WEB, 1.55);
-
-                // Clear (×) button inside right of capsule
-                let xr = lo.addr_clear_rect;
-                if xr.right > xr.left {
-                    if state.hover_addr_clear {
-                        self.fill_rrect(r2f(xr), 5.0, D2dTheme::BG_SURFACE_HOVER);
-                    }
-                    let xcol = if state.hover_addr_clear {
-                        D2dTheme::TEXT_PRIMARY
-                    } else {
-                        D2dTheme::TEXT_MUTED
-                    };
-                    let cx = (xr.left + xr.right) as f32 * 0.5;
-                    let cy = (xr.top + xr.bottom) as f32 * 0.5;
-                    self.draw_line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, xcol, 1.35);
-                    self.draw_line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, xcol, 1.35);
-                }
-            }
-
-            // [Tìm / Đi] primary CTA button
-            let gr = lo.addr_go_rect;
-            if gr.right > gr.left {
-                self.fill_rrect(
-                    r2f(gr),
-                    7.0,
-                    if state.hover_addr_go {
-                        D2dTheme::PRIMARY_BG_HOVER
-                    } else {
-                        D2dTheme::PRIMARY_BG
-                    },
-                );
-                self.draw_text("Tìm / Đi", &self.fmt_small_center, r2f(gr), D2dTheme::PRIMARY_FG);
-            }
-
-            // [+ Tab mới] secondary button
-            let nr = lo.addr_newtab_rect;
-            if nr.right > nr.left {
-                self.fill_rrect(
-                    r2f(nr),
-                    7.0,
-                    if state.hover_addr_newtab {
-                        D2dTheme::BG_SURFACE_HOVER
-                    } else {
-                        D2dTheme::BG_SURFACE
-                    },
-                );
-                self.draw_rrect(
-                    r2f(nr),
-                    7.0,
-                    if state.hover_addr_newtab {
-                        D2dTheme::BORDER_HOVER
-                    } else {
-                        D2dTheme::BORDER_HAIRLINE
-                    },
-                    1.0,
-                    false,
-                );
-                self.draw_text(
-                    "+ Tab",
-                    &self.fmt_small_center,
-                    r2f(nr),
-                    if state.hover_addr_newtab {
-                        D2dTheme::TEXT_PRIMARY
-                    } else {
-                        D2dTheme::TEXT_SECONDARY
-                    },
-                );
-            }
-
-            // [▲] collapse button
-            let kr = lo.addr_collapse_rect;
-            if kr.right > kr.left {
-                if state.hover_addr_collapse {
-                    self.fill_rrect(r2f(kr), 6.0, D2dTheme::BG_SURFACE_HOVER);
-                }
-                let kcol = if state.hover_addr_collapse {
-                    D2dTheme::TEXT_PRIMARY
-                } else {
-                    D2dTheme::TEXT_SECONDARY
-                };
-                let cx = (kr.left + kr.right) as f32 * 0.5;
-                let cy = (kr.top + kr.bottom) as f32 * 0.5;
-                self.draw_line(cx - 4.0, cy + 2.0, cx, cy - 2.5, kcol, 1.5);
-                self.draw_line(cx, cy - 2.5, cx + 4.0, cy + 2.0, kcol, 1.5);
-            }
         }
 
         let chrome_h = chrome_top_dip as f32;
@@ -1774,31 +1773,42 @@ impl Renderer {
         let w = state.width;
         let pad_x = ((w - 1040) / 2).max(36);
         let content_w = (w - pad_x * 2).max(400);
-        let header_y = (D2dTheme::chrome_top_h(state.address_bar_open) + 28 - state.scroll_y) as f32;
+        let header_y = (D2dTheme::CHROME_H + 24 - state.scroll_y) as f32;
 
-        // Title + Subtitle (clamped strictly before right-aligned action buttons -> 0px overlap at 860px!)
+        // Title + Subtitle
+        let page_title = if state.page_index == 2 { "Lịch sử" } else { "RustHub" };
         self.draw_text(
-            "RustHub",
+            page_title,
             &self.fmt_heading,
-            frect(pad_x as f32, header_y - 2.0, (pad_x + 120) as f32, header_y + 34.0),
+            frect(pad_x as f32, header_y - 2.0, (pad_x + 150) as f32, header_y + 34.0),
             D2dTheme::TEXT_PRIMARY,
         );
-        let sub_left = pad_x as f32 + 114.0;
-        let sub_right = ((lo.btn_action_1.left - 14) as f32).min(pad_x as f32 + 480.0);
+        let sub_left = pad_x as f32 + if state.page_index == 2 { 112.0 } else { 114.0 };
+        let sub_right_anchor = if state.page_index == 2 {
+            lo.hist_clear_all_rect.left - 14
+        } else {
+            lo.btn_action_1.left - 14
+        };
+        let sub_right = (sub_right_anchor as f32).min(pad_x as f32 + 520.0);
         if sub_right - sub_left >= 90.0 {
+            let sub_text = if state.page_index == 2 {
+                format!("{} trang đã lưu · Xếp theo tần suất & mới nhất (Ctrl+H)", state.hist_total_count)
+            } else {
+                "Edge Dark UI · Native Rust · WebView2 gộp nhân".to_string()
+            };
             self.draw_text(
-                "Native Rust · Direct2D · WebView2 gộp nhân",
+                &sub_text,
                 &self.fmt_small,
                 frect(sub_left, header_y + 8.0, sub_right, header_y + 28.0),
                 D2dTheme::TEXT_MUTED,
             );
         }
 
-        // Segmented switcher pill container
+        // Segmented switcher pill container (3 Edge tabs: My Apps / Discover / History)
         let seg_bg = frect(
             lo.seg_my_apps.left as f32 - 3.0,
             lo.seg_my_apps.top as f32 - 3.0,
-            lo.seg_discover.right as f32 + 3.0,
+            lo.seg_history.right as f32 + 3.0,
             lo.seg_my_apps.bottom as f32 + 3.0,
         );
         self.fill_rrect(seg_bg, 8.0, D2dTheme::BG_CHROME);
@@ -1807,6 +1817,7 @@ impl Renderer {
         for (i, (r, label)) in [
             (lo.seg_my_apps, "Ứng dụng của tôi"),
             (lo.seg_discover, "Khám phá & Cài"),
+            (lo.seg_history, "Lịch sử duyệt"),
         ]
         .iter()
         .enumerate()
@@ -1829,6 +1840,8 @@ impl Renderer {
                 &self.fmt_small_center,
                 r2f(*r),
                 if active {
+                    D2dTheme::PRIMARY_BG
+                } else if hov {
                     D2dTheme::TEXT_PRIMARY
                 } else {
                     D2dTheme::TEXT_SECONDARY
@@ -1836,8 +1849,7 @@ impl Renderer {
             );
         }
 
-        // Top-right action buttons + visible History pill on switcher row
-        self.draw_pill_btn(lo.btn_history, "Lịch sử duyệt", false, state.hover_btn_history);
+        // Top-right action buttons
         if state.page_index == 0 {
             self.draw_pill_btn(lo.btn_action_1, "+ Thêm app", true, state.hover_top_btn == Some(0));
             self.draw_pill_btn(lo.btn_action_2, "Gắn cửa sổ", false, state.hover_top_btn == Some(1));
@@ -1852,7 +1864,7 @@ impl Renderer {
                 state.hover_top_btn == Some(2),
             );
             self.draw_pill_btn(lo.btn_action_4, "Mở tất cả", false, state.hover_top_btn == Some(3));
-        } else {
+        } else if state.page_index == 1 {
             self.draw_pill_btn(lo.btn_action_1, "+ Cài từ GitHub", true, state.hover_top_btn == Some(0));
             self.draw_pill_btn(
                 lo.btn_action_2,
@@ -1864,6 +1876,8 @@ impl Renderer {
                 false,
                 state.hover_top_btn == Some(1),
             );
+        } else {
+            self.draw_pill_btn(lo.hist_clear_all_rect, "Xóa lịch sử", false, state.hover_hist_clear);
         }
 
         // Banner notice
@@ -2047,7 +2061,7 @@ impl Renderer {
                     D2dTheme::TEXT_SECONDARY
                 },
             );
-        } else {
+        } else if state.page_index == 1 {
             // Discover category filters
             let labels = [
                 ("All", "Tất cả"),
@@ -2196,6 +2210,185 @@ impl Renderer {
                 };
                 self.draw_pill_btn(br, btn_txt, primary, bh);
             }
+        } else {
+            // Integrated Edge History Page (page_index == 2)
+            for (idx, r, label, active) in [
+                (0usize, lo.hist_filter_all_rect, "Mới nhất", !state.hist_sort_freq),
+                (1usize, lo.hist_filter_top_rect, "Hay truy cập", state.hist_sort_freq),
+            ] {
+                let hov = state.hover_hist_filter == Some(idx);
+                self.fill_rrect(
+                    r2f(r),
+                    15.0,
+                    if active {
+                        D2dTheme::PRIMARY_BG
+                    } else if hov {
+                        D2dTheme::BG_SURFACE_HOVER
+                    } else {
+                        D2dTheme::BG_SURFACE
+                    },
+                );
+                if !active {
+                    self.draw_rrect(r2f(r), 15.0, D2dTheme::BORDER_HAIRLINE, 1.0, false);
+                }
+                self.draw_text(
+                    label,
+                    &self.fmt_small_center,
+                    r2f(r),
+                    if active {
+                        D2dTheme::PRIMARY_FG
+                    } else {
+                        D2dTheme::TEXT_PRIMARY
+                    },
+                );
+            }
+
+            // History inline search capsule (Win32 EDIT sits cleanly inside right of search glass)
+            let sr = r2f(lo.hist_search_rect);
+            if sr.right > sr.left {
+                self.fill_rrect(sr, 15.0, D2dTheme::BG_OMNIBOX);
+                self.draw_rrect(sr, 15.0, D2dTheme::BORDER_HAIRLINE, 1.0, false);
+                let gx = sr.left + 15.0;
+                let gy = (sr.top + sr.bottom) * 0.5;
+                self.draw_rrect(frect(gx - 3.8, gy - 4.2, gx + 3.8, gy + 3.4), 3.8, D2dTheme::TEXT_SECONDARY, 1.3, false);
+                self.draw_line(gx + 2.7, gy + 2.4, gx + 5.2, gy + 4.9, D2dTheme::TEXT_SECONDARY, 1.4);
+            }
+
+            if state.hist_rows.is_empty() {
+                let ey = (lo.hist_search_rect.bottom + 18) as f32;
+                let er = frect(pad_x as f32, ey, (pad_x + content_w) as f32, ey + 96.0);
+                self.fill_rrect(er, 10.0, D2dTheme::BG_SURFACE);
+                self.draw_rrect(er, 10.0, D2dTheme::BORDER_HAIRLINE, 1.0, false);
+                self.draw_text(
+                    "Chưa có lịch sử duyệt web phù hợp.",
+                    &self.fmt_card_title,
+                    frect(er.left + 20.0, er.top + 18.0, er.right - 20.0, er.top + 48.0),
+                    D2dTheme::TEXT_PRIMARY,
+                );
+                self.draw_text(
+                    "Nhập từ khóa Google hoặc URL vào thanh địa chỉ ở trên để tự động lưu lịch sử.",
+                    &self.fmt_small,
+                    frect(er.left + 20.0, er.top + 48.0, er.right - 20.0, er.top + 76.0),
+                    D2dTheme::TEXT_MUTED,
+                );
+            } else {
+                for (i, entry) in state.hist_rows.iter().enumerate() {
+                    let Some(&rr) = lo.hist_row_rects.get(i) else {
+                        break;
+                    };
+                    let rf = r2f(rr);
+                    if rf.bottom < D2dTheme::CHROME_H as f32 || rf.top > state.height as f32 {
+                        continue;
+                    }
+                    let hov = state.hover_hist_row == Some(i);
+                    self.fill_rrect(
+                        rf,
+                        8.0,
+                        if hov {
+                            D2dTheme::BG_SURFACE_HOVER
+                        } else {
+                            D2dTheme::BG_SURFACE
+                        },
+                    );
+                    self.draw_rrect(
+                        rf,
+                        8.0,
+                        if hov {
+                            D2dTheme::BORDER_HOVER
+                        } else {
+                            D2dTheme::BORDER_HAIRLINE
+                        },
+                        1.0,
+                        false,
+                    );
+
+                    let ico_y = rf.top + ((rf.bottom - rf.top) - 18.0) * 0.5;
+                    self.draw_app_icon_or_monogram(
+                        "",
+                        &entry.url,
+                        &entry.host,
+                        true,
+                        frect(rf.left + 14.0, ico_y, rf.left + 32.0, ico_y + 18.0),
+                    );
+
+                    let title = if entry.title.trim().is_empty() {
+                        clean_url_display(&entry.url)
+                    } else {
+                        entry.title.trim()
+                    };
+                    let del_r = lo.hist_del_rects.get(i).copied().unwrap_or_default();
+                    let right_reserve = if del_r.right > del_r.left {
+                        rf.right - del_r.left as f32 + 178.0
+                    } else {
+                        210.0
+                    };
+                    let text_right = (rf.right - right_reserve).max(rf.left + 80.0);
+                    self.draw_text(
+                        title,
+                        &self.fmt_tab_bold,
+                        frect(rf.left + 44.0, rf.top + 6.0, text_right, rf.top + 25.0),
+                        D2dTheme::TEXT_PRIMARY,
+                    );
+                    self.draw_text(
+                        clean_url_display(&entry.url),
+                        &self.fmt_small,
+                        frect(rf.left + 44.0, rf.top + 24.0, text_right, rf.bottom - 5.0),
+                        D2dTheme::TEXT_MUTED,
+                    );
+
+                    // Visit frequency badge + relative timestamp
+                    let freq_col = if entry.visit_count >= 5 {
+                        D2dTheme::PRIMARY_BG
+                    } else {
+                        D2dTheme::TEXT_SECONDARY
+                    };
+                    let meta_right = if del_r.right > del_r.left {
+                        del_r.left as f32 - 8.0
+                    } else {
+                        rf.right - 12.0
+                    };
+                    let time_s = format_relative_time(entry.last_visited_ms);
+                    self.draw_text(
+                        &time_s,
+                        &self.fmt_small_right,
+                        frect(meta_right - 92.0, rf.top, meta_right, rf.bottom),
+                        D2dTheme::TEXT_MUTED,
+                    );
+                    let cnt_badge = frect(meta_right - 154.0, rf.top + 13.0, meta_right - 98.0, rf.bottom - 13.0);
+                    self.fill_rrect(
+                        cnt_badge,
+                        10.0,
+                        if entry.visit_count >= 5 {
+                            D2dTheme::rgba(96, 205, 255, 0.16)
+                        } else {
+                            D2dTheme::BG_CHROME
+                        },
+                    );
+                    self.draw_text(
+                        &format!("{} lần", entry.visit_count),
+                        &self.fmt_shield_count,
+                        cnt_badge,
+                        freq_col,
+                    );
+
+                    // Delete single history row ('✕')
+                    if del_r.right > del_r.left && (hov || state.hover_hist_del == Some(i)) {
+                        let dh = state.hover_hist_del == Some(i);
+                        if dh {
+                            self.fill_rrect(r2f(del_r), 5.0, D2dTheme::CLOSE_HOVER);
+                        }
+                        let dc = if dh {
+                            D2dTheme::TEXT_PRIMARY
+                        } else {
+                            D2dTheme::TEXT_MUTED
+                        };
+                        let cx = (del_r.left + del_r.right) as f32 * 0.5;
+                        let cy = (del_r.top + del_r.bottom) as f32 * 0.5;
+                        self.draw_line(cx - 3.3, cy - 3.3, cx + 3.3, cy + 3.3, dc, 1.3);
+                        self.draw_line(cx + 3.3, cy - 3.3, cx - 3.3, cy + 3.3, dc, 1.3);
+                    }
+                }
+            }
         }
 
         // Bottom shortcut & combined RAM footer bar
@@ -2308,6 +2501,24 @@ impl Renderer {
         }
     }
 
+    fn draw_toolbar_home_glyph(&self, r: RECT, col: D2D1_COLOR_F) {
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        self.draw_line(cx, cy - 5.6, cx - 5.8, cy - 0.3, col, 1.35);
+        self.draw_line(cx, cy - 5.6, cx + 5.8, cy - 0.3, col, 1.35);
+        self.draw_line(cx - 4.4, cy + 0.6, cx - 4.4, cy + 5.4, col, 1.35);
+        self.draw_line(cx + 4.4, cy + 0.6, cx + 4.4, cy + 5.4, col, 1.35);
+        self.draw_line(cx - 4.4, cy + 5.4, cx + 4.4, cy + 5.4, col, 1.35);
+    }
+
+    fn draw_puzzle_glyph(&self, r: RECT, col: D2D1_COLOR_F) {
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        self.draw_rrect(frect(cx - 4.8, cy - 3.8, cx + 4.2, cy + 4.8), 1.4, col, 1.3, false);
+        self.fill_circle(cx - 0.3, cy - 4.9, 1.7, col);
+        self.fill_circle(cx + 5.1, cy + 0.5, 1.7, col);
+    }
+
     fn draw_right_btn_glyph(
         &self,
         idx: usize,
@@ -2342,11 +2553,10 @@ impl Renderer {
                 self.draw_line(cx + 5.0, cy - 4.5, cx + 5.0, cy - 1.5, col, 1.3);
             }
             2 => {
-                // Settings sliders glyph
-                self.draw_line(cx - 5.5, cy - 3.0, cx + 5.5, cy - 3.0, col, 1.25);
-                self.draw_line(cx - 5.5, cy + 3.0, cx + 5.5, cy + 3.0, col, 1.25);
-                self.fill_circle(cx - 2.0, cy - 3.0, 2.0, col);
-                self.fill_circle(cx + 2.2, cy + 3.0, 2.0, col);
+                // Edge horizontal 3-dot ('⋯') Settings & More glyph
+                self.fill_circle(cx - 4.6, cy, 1.35, col);
+                self.fill_circle(cx, cy, 1.35, col);
+                self.fill_circle(cx + 4.6, cy, 1.35, col);
             }
             3 => {
                 // Minimize

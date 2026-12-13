@@ -172,15 +172,6 @@ impl BrowsingHistory {
         Self::load_from(Self::default_path())
     }
 
-    pub fn empty_stub() -> Self {
-        Self {
-            path: Self::default_path(),
-            entries: Vec::new(),
-            dirty: false,
-            last_saved: Instant::now(),
-        }
-    }
-
     pub fn load_from(path: PathBuf) -> Self {
         let mut entries = fs::read_to_string(&path)
             .ok()
@@ -350,6 +341,47 @@ impl BrowsingHistory {
         out
     }
 
+    pub fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn list_for_page(&self, query: &str, sort_by_freq: bool, limit: usize) -> Vec<HistoryEntry> {
+        let q_fold = fold_vietnamese_ascii(query.trim());
+        let tokens: Vec<&str> = q_fold.split_whitespace().filter(|t| !t.is_empty()).collect();
+        let mut out: Vec<HistoryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let url_f = fold_vietnamese_ascii(&e.url);
+                let title_f = fold_vietnamese_ascii(&e.title);
+                tokens
+                    .iter()
+                    .all(|tok| url_f.contains(tok) || title_f.contains(tok))
+            })
+            .cloned()
+            .collect();
+        if sort_by_freq {
+            out.sort_by(|a, b| {
+                b.visit_count
+                    .cmp(&a.visit_count)
+                    .then_with(|| b.last_visited_ms.cmp(&a.last_visited_ms))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+        } else {
+            out.sort_by(|a, b| {
+                b.last_visited_ms
+                    .cmp(&a.last_visited_ms)
+                    .then_with(|| b.visit_count.cmp(&a.visit_count))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+        }
+        out.truncate(limit);
+        out
+    }
+
     /// Returns matching history entries sorted with **frequently visited pages at the top**.
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
         if limit == 0 || self.entries.is_empty() {
@@ -429,6 +461,26 @@ impl BrowsingHistory {
         });
 
         scored.into_iter().take(limit).map(|x| x.3.clone()).collect()
+    }
+}
+
+pub fn format_relative_time(ts_ms: u64) -> String {
+    if ts_ms == 0 {
+        return "-".into();
+    }
+    let now = now_epoch_ms();
+    if now <= ts_ms {
+        return "Vừa xong".into();
+    }
+    let secs = (now - ts_ms) / 1000;
+    if secs < 60 {
+        "Vừa xong".into()
+    } else if secs < 3600 {
+        format!("{} phút trước", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} giờ trước", secs / 3600)
+    } else {
+        format!("{} ngày trước", secs / 86_400)
     }
 }
 
@@ -654,14 +706,14 @@ impl PopupInner {
                 };
                 if rt.BindDC(self.mem_dc, &full_px).is_ok() {
                     rt.BeginDraw();
-                    rt.Clear(Some(&D2dTheme::rgb(20, 20, 24)));
+                    rt.Clear(Some(&D2dTheme::rgb(43, 43, 43)));
 
                     // Border frame
-                    brush.SetColor(&D2dTheme::rgb(52, 56, 68));
+                    brush.SetColor(&D2dTheme::rgb(78, 78, 82));
                     rt.DrawRectangle(&frect(0.5, 0.5, wd - 0.5, hd - 0.5), brush, 1.0, None);
 
                     // Header strip
-                    brush.SetColor(&D2dTheme::rgb(26, 27, 34));
+                    brush.SetColor(&D2dTheme::rgb(35, 35, 37));
                     rt.FillRectangle(&frect(1.0, 1.0, wd - 1.0, POPUP_HDR_H as f32), brush);
                     brush.SetColor(&D2dTheme::BORDER_HAIRLINE);
                     rt.DrawLine(
@@ -750,13 +802,13 @@ impl PopupInner {
                                 radiusY: 6.0,
                             };
                             brush.SetColor(&if is_sel {
-                                D2dTheme::rgba(82, 139, 255, 0.22)
+                                D2dTheme::rgba(96, 205, 255, 0.22)
                             } else {
                                 D2dTheme::BG_SURFACE_HOVER
                             });
                             rt.FillRoundedRectangle(&r_row, brush);
                             if is_sel {
-                                brush.SetColor(&D2dTheme::rgba(112, 168, 245, 0.55));
+                                brush.SetColor(&D2dTheme::rgba(96, 205, 255, 0.60));
                                 rt.DrawRoundedRectangle(&r_row, brush, 1.0, None);
                             }
                         }
@@ -1256,6 +1308,16 @@ mod tests {
         let yt_match = h.suggest("youtube", 8);
         assert_eq!(yt_match[0].url, "https://www.youtube.com/");
         assert_eq!(yt_match[0].visit_count, 3);
+
+        // Integrated Edge History page queries (recent vs top frequency + total_count + relative time)
+        assert_eq!(h.total_count(), 5);
+        let top_page = h.list_for_page("", true, 10);
+        assert_eq!(top_page[0].url, "https://www.youtube.com/");
+        let filtered_page = h.list_for_page("tin tuc", false, 10);
+        assert_eq!(filtered_page.len(), 1);
+        assert_eq!(filtered_page[0].url, "https://vnexpress.net/");
+        assert_eq!(format_relative_time(0), "-");
+        assert_eq!(format_relative_time(now_epoch_ms()), "Vừa xong");
 
         // Persist + reload + delete + clear
         h.save();

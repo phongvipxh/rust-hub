@@ -1,8 +1,8 @@
 # RustHub v6.0
 
-Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.52 MB` stripped binary (`1,598,976 bytes`) with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `~13.1 MB` Private / `~20.0 MB` Working Set RAM, `0 MB` host GPU VRAM).
+Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.54 MB` stripped binary (`1,612,800 bytes`) with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `14.8 MB` host RAM at Overview, `0 MB` host GPU VRAM).
 
-RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube client, **YT Music (`ytm-rs`)**, **Spotifast**, or any attached desktop window) and **shared-process WebView2 web apps** (**YouTube (WebView2)**, **YT Music (WebView2)**, **Spotify (WebView2)**, **Messenger**, `Facebook`, `Instagram`, `TikTok`, `Threads`, or custom URLs) inside one frameless, flush-top tabbed shell with categorized **Discover**, visible **Browsing History** access (TabBar clock icon + Home/Discover **"Lịch sử duyệt"** pill + `Ctrl+H`), a full **Auto-Sleep Control Center**, and a streamlined **4-category Software Direct2D Settings UI**.
+RustHub mirrors **Microsoft Edge Phoenix Dark** chrome (`#202020` tab strip, `#3B3B3B` seamless active tab + toolbar, `#2B2B2B` omnibox pill & `#60CDFF` focus accent) while unifying **native Rust/desktop apps** (**Stream Tube** native YouTube client, **YT Music (`ytm-rs`)**, **Spotifast**, or any attached desktop window) and **shared-process WebView2 web apps** (**YouTube (WebView2)**, **YT Music (WebView2)**, **Spotify (WebView2)**, **Messenger**, `Facebook`, `Instagram`, `TikTok`, `Threads`, or custom URLs) inside a two-row browser shell featuring an always-visible **URL & Google Search pill**, pinned **Extensions Tray (AdBlock Shield + Filters)**, integrated **History Page (`Ctrl+H`)**, a full **Auto-Sleep Control Center**, and a streamlined **4-category Software Direct2D Settings UI**.
 
 ---
 
@@ -10,7 +10,8 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 | Layer | Implementation |
 | --- | --- |
-| **UI, Flush-Top Tabs & Compact Right Omnibox** | Pure Win32 + software Direct2D/DirectWrite (`0 MB` host GPU VRAM) dark frameless chrome, **flush-top tabs (`y = 0..38 DIP`)** with Fitts's Law infinite top-edge click targets & 3px top resize border, `[Home] [← Back] [↻ Reload]` on the left + **compact right-side `[🔍 Tìm · URL]` omnibox pill (`30..112 DIP`, `Ctrl+L`, `0 px` when collapsed, `40 DIP` expanded browser address + Google search bar with Win32 IME `EDIT`, live URL sync, `Alt+Enter` new tab, safe scheme guard)**, right-side **AdBlock Shield (`0..99+`)**, **Live Resource Monitor (`Ctrl+Shift+M`)**, `Detach`/`Reattach`, TabBar-only backbuffer shrinking, per-monitor DPI aware (`96–288 DPI`), unread pills, embedded multi-res icon & `RT_MANIFEST` |
+| **Edge Phoenix Dark Chrome, Omnibox & Extensions Tray** | Pure Win32 + software Direct2D/DirectWrite (`0 MB` host GPU VRAM) matching Edge Dark: **Row 1 (`y = 0..38 DIP`, `#202020`)** rounded-top active tabs merging seamlessly into **Row 2 (`y = 38..80 DIP`, `#3B3B3B`)** toolbar (`[←] [→] [↻] [🏠]`), wide centered **URL & Google Search pill (`#2B2B2B` always-mounted `EDIT` + `EM_SETCUEBANNER`, `#60CDFF` focus ring, HTTPS lock, frequency-sorted `HistoryPopup`, `Alt+Enter` new tab)**, right **Extensions Tray (`AdBlock Shield` + `Extensions Puzzle`)**, **`[🕒 History]`**, **`[📈 Monitor]`**, and **`⋯` Settings & More**, hiding cleanly (`0 DIP`) in fullscreen |
+| **Integrated History Page (`Ctrl+H`)** | Built-in `Trang Lịch sử` canvas (`page_index == 2`, reachable via toolbar `[🕒]`, 3-segment switcher `"Lịch sử duyệt"`, `Ctrl+H`, or popup `"Tất cả"`) with `"Mới nhất"` / `"Hay truy cập"` filter pills, live Vietnamese diacritic-insensitive `EDIT` filter box, visit-count badges, relative timestamps, click/middle-click open, per-item `✕` removal & Clear All |
 | **General Websites & Process Tuning** | Dedicated `isGeneralWeb` optimizer (`sendBeacon` analytics drop, `speculationrules`/`prerender`/`prefetch` removal, `img.decoding="async"` + below-fold lazy `img`/`iframe`, off-screen muted `<video>` `IntersectionObserver` + `preload="metadata"`, 0%-GPU hidden animation freeze) alongside tightened Shared WebView2 resource limits (`--renderer-process-limit=3`, `--js-flags=--max-old-space-size=256`, `128 MB` disk / `64 MB` media cache, `4s` silent-tab EcoQoS + `MEMORY_USAGE_LEVEL_LOW` trim) |
 | **Live Resource Monitor (`src/monitor.rs`)** | Built-in zero-GPU-VRAM software Direct2D real-time profiler (`Ctrl+Shift+M` or TabBar pulse button; `0%` CPU when closed) tracking live **RAM (Working Set & Private Commit)**, **CPU %**, **GPU 3D & Video Decode %**, and **Dedicated/Shared GPU VRAM MB** via locale-independent `pdh.dll` (`PdhAddEnglishCounterW`) + `ICoreWebView2Environment13::GetProcessExtendedInfos` per-tab attribution + instant **"Giải phóng RAM ngay"** & **"Ngủ các tab nền"** actions |
 | **Native YouTube Replacement (`Stream Tube`)** | Empirically benchmarked on RTX 3070: **`Stream Tube` (`Rust + GPUI + libmpv`, 1 process, `119.1 MB` WS / `147.8 MB` Private / `49 MB` VRAM)** beats `YouTube (Shared WebView2)` (`400.8 MB` WS / `633.0 MB` Private / `223.5 MB` VRAM + shared processes) by **3.4×–5.7×** with native DXVA2/D3D11VA hardware 4K decode, zero ads, built-in SponsorBlock, DeArrow, Return YouTube Dislike, and built-in 1-click SHA-256 + `yt-dlp` self-updater. One-time auto-migration replaces `web-youtube` in-place when installed (keeping `YouTube (Shared)` available in Discover) |
@@ -30,8 +31,8 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl + Shift + M` | Toggle Live Resource Monitor (RAM / CPU / GPU / VRAM) |
-| `Ctrl + L` | Open & focus collapsible Browser Address + Google Search bar (with frequency-sorted History suggestions) |
-| `Ctrl + H` (or **TabBar clock icon** / Home **"Lịch sử duyệt"** pill) | Open searchable Browsing History manager modal |
+| `Ctrl + L` | Focus Edge URL & Google Search pill (shows frequency-sorted History dropdown) |
+| `Ctrl + H` (or **Toolbar clock icon** / **"Lịch sử duyệt"** segment) | Open integrated Edge History Page (`Lịch sử duyệt`) inside the main canvas |
 | `Ctrl + T` | Open Home / New Tab dashboard |
 | `Ctrl + W` | Close active tab |
 | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Cycle tabs |
@@ -42,7 +43,7 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 
 ---
 
-## Module Structure (`build.rs` + `src/` — 19 Files, 37,575 LOC)
+## Module Structure (`build.rs` + `src/` — 19 Files, 36,298 LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
@@ -74,11 +75,11 @@ RustHub unifies **native Rust/desktop apps** (**Stream Tube** native YouTube cli
 # Run release unit & integration tests (28 suites)
 cargo test --release -- --nocapture
 
-# Build optimized stripped executable (~1.52 MB with embedded icon, manifest & auto-copied WebView2Loader.dll)
+# Build optimized stripped executable (~1.54 MB with embedded icon & PE manifest)
 cargo build --release
 ```
 
-Output binaries: `target/release/RustHub.exe` + `target/release/WebView2Loader.dll` (auto-copied by `build.rs`).
+Deployed binary: `RustHub.exe` (`1,612,800 bytes`, SHA-256 `19620055F0C78DB1791B56395485F62A53284444C7CB757AB7CAC0FAFD39AC6A`).
 
 ---
 
