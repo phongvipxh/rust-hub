@@ -42,6 +42,8 @@ use crate::webview::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -69,10 +71,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetAncestor, GetClientRect, GetForegroundWindow, GetLastActivePopup, GetMessageW, GetParent,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsChild, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    GetAncestor, GetClientRect, GetDlgCtrlID, GetForegroundWindow, GetLastActivePopup,
+    GetMessageW, GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
@@ -132,6 +134,56 @@ thread_local! {
     /// Cached `(addr_edit_hwnd, hist_edit_hwnd, dark_edit_bg_brush)` so synchronous `WM_CTLCOLOREDIT`
     /// during `SetWindowTextW` under an active `RefCell<HubApp>` mutable borrow never flashes white!
     static ADDR_EDIT_COLOR: Cell<(isize, isize, isize)> = const { Cell::new((0, 0, 0)) };
+}
+
+struct HubMutGuard<'a> {
+    guard: ManuallyDrop<std::cell::RefMut<'a, HubApp>>,
+    _com: crate::webview::ComBorrowGuard,
+}
+
+impl Deref for HubMutGuard<'_> {
+    type Target = HubApp;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for HubMutGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for HubMutGuard<'_> {
+    fn drop(&mut self) {
+        // Drop RefMut<HubApp> BEFORE ComBorrowGuard so COM STA flush runs completely unborrowed!
+        unsafe {
+            ManuallyDrop::drop(&mut self.guard);
+        }
+    }
+}
+
+struct HubCell<'a>(&'a RefCell<HubApp>);
+
+impl<'a> HubCell<'a> {
+    fn try_borrow(&self) -> Result<std::cell::Ref<'a, HubApp>, std::cell::BorrowError> {
+        self.0.try_borrow()
+    }
+    fn borrow(&self) -> std::cell::Ref<'a, HubApp> {
+        self.0.borrow()
+    }
+    fn try_borrow_mut(&self) -> Result<HubMutGuard<'a>, std::cell::BorrowMutError> {
+        self.0.try_borrow_mut().map(|g| HubMutGuard {
+            guard: ManuallyDrop::new(g),
+            _com: crate::webview::ComBorrowGuard::enter(),
+        })
+    }
+    fn borrow_mut(&self) -> HubMutGuard<'a> {
+        HubMutGuard {
+            guard: ManuallyDrop::new(self.0.borrow_mut()),
+            _com: crate::webview::ComBorrowGuard::enter(),
+        }
+    }
 }
 const MAX_OPEN_TABS: usize = 40;
 static FG_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
@@ -543,6 +595,7 @@ pub struct HubApp {
     addr_user_filtered: bool,
     pub hist_query: String,
     pub hist_sort_freq: bool,
+    hist_page_cache: (u64, String, bool, Vec<HistoryEntry>),
     pub hover_new_tab: bool,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
@@ -776,6 +829,7 @@ impl HubApp {
                 addr_user_filtered: false,
                 hist_query: String::new(),
                 hist_sort_freq: false,
+                hist_page_cache: (0, String::new(), false, Vec::new()),
                 hover_new_tab: false,
                 hover_tab: None,
                 hover_tab_close: None,
@@ -847,7 +901,7 @@ impl HubApp {
             let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
 
             {
-                let mut a = app.borrow_mut();
+                let mut a = HubCell(&app).borrow_mut();
                 if (!a.config.adblock_custom_rules.is_empty() && !adblock::custom_rules_path().is_file())
                     || (!a.config.adblock_custom_lists.is_empty() && !adblock::custom_lists_manifest_path().is_file())
                 {
@@ -1578,7 +1632,7 @@ impl HubApp {
             Vec::new()
         };
         let hist_rows = if self.active_tab.is_none() && self.page_index == 2 {
-            self.history.list_for_page(&self.hist_query, self.hist_sort_freq, 200)
+            self.cached_hist_rows().to_vec()
         } else {
             Vec::new()
         };
@@ -3533,6 +3587,22 @@ impl HubApp {
         }
     }
 
+    fn cached_hist_rows(&mut self) -> &[HistoryEntry] {
+        let rev = self.history.revision();
+        if self.hist_page_cache.0 != rev
+            || self.hist_page_cache.1 != self.hist_query
+            || self.hist_page_cache.2 != self.hist_sort_freq
+        {
+            self.hist_page_cache.0 = rev;
+            self.hist_page_cache.1 = self.hist_query.clone();
+            self.hist_page_cache.2 = self.hist_sort_freq;
+            self.hist_page_cache.3 =
+                self.history
+                    .list_for_page(&self.hist_query, self.hist_sort_freq, 200);
+        }
+        &self.hist_page_cache.3
+    }
+
     fn refresh_addr_suggestions(&mut self) {
         if !self.addr_focused
             || self.modal_open
@@ -4699,13 +4769,16 @@ impl HubApp {
         let lo = self.layout.clone();
 
         if !pt_in_rect(lo.addr_bar_rect, x, y) {
-            if self.addr_focused || (!self.addr_edit_hwnd.0.is_null() && unsafe { GetFocus() == self.addr_edit_hwnd }) {
-                self.unfocus_address_bar(false);
+            let was_addr_focused = self.addr_focused
+                || (!self.addr_edit_hwnd.0.is_null()
+                    && unsafe { GetFocus() == self.addr_edit_hwnd });
+            if was_addr_focused {
+                self.unfocus_address_bar(self.active_tab.is_some());
             }
             let click_hist_edit = self.active_tab.is_none()
                 && self.page_index == 2
                 && pt_in_rect(lo.hist_search_rect, x, y);
-            if !click_hist_edit && !self.modal_open {
+            if self.active_tab.is_none() && !click_hist_edit && !self.modal_open {
                 unsafe {
                     if GetFocus() != self.hwnd {
                         let _ = SetFocus(self.hwnd);
@@ -4972,7 +5045,7 @@ impl HubApp {
                 }
                 return;
             }
-            let hist_rows = self.history.list_for_page(&self.hist_query, self.hist_sort_freq, 200);
+            let hist_rows = self.cached_hist_rows().to_vec();
             for (i, entry) in hist_rows.iter().enumerate() {
                 if i < lo.hist_del_rects.len() && pt_in_rect(lo.hist_del_rects[i], x, y) {
                     self.history.remove_url(&entry.url);
@@ -5079,7 +5152,7 @@ impl HubApp {
 /// - Async events (`WM_LAUNCH_RESULT`, `WM_WEBVIEW_*`, `WM_STORE_EVENT`, `WM_FAVICON_READY`) never dropped
 /// - Global hotkeys cleanly suspended while modal is open (never hijacks other apps!)
 /// - Owned native child windows temporarily disabled so they cannot bury the modal dialog
-fn execute_modal_unborrowed(cell: &RefCell<HubApp>, action: PendingModal) {
+fn execute_modal_unborrowed(cell: &HubCell<'_>, action: PendingModal) {
     {
         let mut app = cell.borrow_mut();
         if app.modal_open || app.torn_down {
@@ -6026,7 +6099,8 @@ unsafe extern "system" fn hub_wnd_proc(
     if ptr == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let cell = &*(ptr as *const RefCell<HubApp>);
+    let raw_cell = &*(ptr as *const RefCell<HubApp>);
+    let cell = &HubCell(raw_cell);
 
     if msg == WM_WEBVIEW_DRAIN_NOTIFS {
         crate::webview::drain_handled_notifications();
@@ -6037,7 +6111,7 @@ unsafe extern "system" fn hub_wnd_proc(
         let _ = KillTimer(hwnd, TIMER_DEFERRED_DRAIN);
         // Must test try_borrow_mut() (not try_borrow()!) so an immutable Ref<HubApp> held across a COM pump
         // can NEVER trigger a WM_DRAIN_DEFERRED spin loop!
-        if cell.try_borrow_mut().is_err() {
+        if raw_cell.try_borrow_mut().is_err() {
             let has_any = DEFERRED_MSGS.with(|q| !q.borrow().is_empty());
             if has_any {
                 let _ = SetTimer(hwnd, TIMER_DEFERRED_DRAIN, 16, None);
@@ -6052,7 +6126,7 @@ unsafe extern "system" fn hub_wnd_proc(
                 break;
             };
             let dead = !IsWindow(hwnd).as_bool()
-                || cell.try_borrow().map(|a| a.torn_down).unwrap_or(false);
+                || raw_cell.try_borrow().map(|a| a.torn_down).unwrap_or(false);
             if dead {
                 if lp.0 != 0 {
                     if m == WM_LAUNCH_RESULT {
@@ -6071,14 +6145,14 @@ unsafe extern "system" fn hub_wnd_proc(
             }
             let _ = hub_wnd_proc_inner(hwnd, cell, m, wp, lp);
         }
-        if IsWindow(hwnd).as_bool() && cell.try_borrow_mut().is_ok() {
+        if IsWindow(hwnd).as_bool() && raw_cell.try_borrow_mut().is_ok() {
             schedule_deferred_drain_if_needed(hwnd);
         }
         return LRESULT(0);
     }
 
     let res = hub_wnd_proc_inner(hwnd, cell, msg, wparam, lparam);
-    if msg != WM_DESTROY && IsWindow(hwnd).as_bool() && cell.try_borrow_mut().is_ok() {
+    if msg != WM_DESTROY && IsWindow(hwnd).as_bool() && raw_cell.try_borrow_mut().is_ok() {
         schedule_deferred_drain_if_needed(hwnd);
     }
     res
@@ -6086,7 +6160,7 @@ unsafe extern "system" fn hub_wnd_proc(
 
 unsafe fn hub_wnd_proc_inner(
     hwnd: HWND,
-    cell: &RefCell<HubApp>,
+    cell: &HubCell<'_>,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
@@ -6765,10 +6839,13 @@ unsafe fn hub_wnd_proc_inner(
         }
         WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if app.addr_focused || (!app.addr_edit_hwnd.0.is_null() && GetFocus() == app.addr_edit_hwnd) {
-                    app.unfocus_address_bar(false);
+                let was_addr_focused = app.addr_focused
+                    || (!app.addr_edit_hwnd.0.is_null() && GetFocus() == app.addr_edit_hwnd);
+                if was_addr_focused {
+                    let restore = app.active_tab.is_some() && msg == WM_NCRBUTTONDOWN;
+                    app.unfocus_address_bar(restore);
                 }
-                if !app.modal_open && GetFocus() != hwnd {
+                if app.active_tab.is_none() && !app.modal_open && GetFocus() != hwnd {
                     let _ = SetFocus(hwnd);
                 }
             }
@@ -6779,8 +6856,13 @@ unsafe fn hub_wnd_proc_inner(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let (x, y) = app.phys_to_dip(px, py);
                 if !pt_in_rect(app.layout.addr_bar_rect, x, y) {
-                    app.unfocus_address_bar(false);
-                    if !app.modal_open && GetFocus() != hwnd {
+                    let was_addr_focused = app.addr_focused
+                        || (!app.addr_edit_hwnd.0.is_null() && GetFocus() == app.addr_edit_hwnd);
+                    if was_addr_focused {
+                        let restore = app.active_tab.is_some();
+                        app.unfocus_address_bar(restore);
+                    }
+                    if app.active_tab.is_none() && !app.modal_open && GetFocus() != hwnd {
                         let _ = SetFocus(hwnd);
                     }
                 }
@@ -6793,8 +6875,13 @@ unsafe fn hub_wnd_proc_inner(
             if let Ok(mut app) = cell.try_borrow_mut() {
                 let (x, y) = app.phys_to_dip(px, py);
                 if !pt_in_rect(app.layout.addr_bar_rect, x, y) {
-                    app.unfocus_address_bar(false);
-                    if !app.modal_open && GetFocus() != hwnd {
+                    let was_addr_focused = app.addr_focused
+                        || (!app.addr_edit_hwnd.0.is_null() && GetFocus() == app.addr_edit_hwnd);
+                    if was_addr_focused {
+                        let restore = app.active_tab.is_some();
+                        app.unfocus_address_bar(restore);
+                    }
+                    if app.active_tab.is_none() && !app.modal_open && GetFocus() != hwnd {
                         let _ = SetFocus(hwnd);
                     }
                 }
@@ -6823,7 +6910,7 @@ unsafe fn hub_wnd_proc_inner(
                     && y >= app.chrome_top_dip()
                 {
                     let lo = app.layout.clone();
-                    let rows = app.history.list_for_page(&app.hist_query, app.hist_sort_freq, 200);
+                    let rows = app.cached_hist_rows().to_vec();
                     for (i, entry) in rows.iter().enumerate() {
                         if i < lo.hist_row_rects.len()
                             && pt_in_rect(lo.hist_row_rects[i], x, y)
@@ -7422,9 +7509,11 @@ unsafe fn hub_wnd_proc_inner(
                     if WEB_EFF_DISPATCH_GEN.load(Ordering::SeqCst) != my_dispatch_gen {
                         return LRESULT(0);
                     }
-                    // Never trim renderers while an active/audible tab is still booting and has not reported its FrameId yet!
-                    let safe_trim =
-                        trim_bg_now && ((!any_web_visible && !any_web_audio) || !live_fids.is_empty());
+                    // Never trim renderers while ANY active/audible tab is still booting and has not reported its FrameId yet!
+                    let all_hot_have_fid = live_web_slots
+                        .iter()
+                        .all(|s| WebTabSlot::frame_id_rc(s) != 0);
+                    let safe_trim = trim_bg_now && all_hot_have_fid;
                     web_engine.sync_process_efficiency(
                         live_fids,
                         any_web_visible,
@@ -7769,6 +7858,7 @@ unsafe fn hub_wnd_proc_inner(
                 app.teardown();
             }
             discard_deferred_msgs_on_destroy();
+            crate::webview::discard_pending_com_ops();
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -7819,11 +7909,7 @@ unsafe fn hub_wnd_proc_inner(
                         }
                     }
                 } else if code == EN_KILLFOCUS_CODE {
-                    let should_blur = cell
-                        .try_borrow()
-                        .map(|app| ctrl == app.addr_edit_hwnd)
-                        .unwrap_or(true);
-                    if should_blur {
+                    if GetDlgCtrlID(ctrl) == IDC_ADDR_EDIT as i32 {
                         let _ = PostMessageW(hwnd, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
                     }
                 }
@@ -7860,7 +7946,9 @@ unsafe fn hub_wnd_proc_inner(
                         }
                     }
                     6 => {
-                        if app.addr_edit_hwnd.0.is_null() || GetFocus() != app.addr_edit_hwnd {
+                        if app.addr_focused
+                            && (app.addr_edit_hwnd.0.is_null() || GetFocus() != app.addr_edit_hwnd)
+                        {
                             app.unfocus_address_bar(false);
                         }
                     }
@@ -7970,9 +8058,11 @@ unsafe extern "system" fn addr_edit_subclass_proc(
 ) -> LRESULT {
     match msg {
         WM_KILLFOCUS => {
-            if let Ok(parent) = GetParent(hwnd) {
-                if !parent.0.is_null() {
-                    let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
+            if GetDlgCtrlID(hwnd) == IDC_ADDR_EDIT as i32 {
+                if let Ok(parent) = GetParent(hwnd) {
+                    if !parent.0.is_null() {
+                        let _ = PostMessageW(parent, WM_ADDR_BAR_ACTION, WPARAM(6), LPARAM(0));
+                    }
                 }
             }
         }

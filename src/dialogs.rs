@@ -4915,7 +4915,13 @@ unsafe extern "system" fn adblock_panel_wnd_proc(
             return LRESULT(0);
         }
         WM_PAINT => {
-            cell.borrow_mut().paint();
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.paint();
+            } else {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {

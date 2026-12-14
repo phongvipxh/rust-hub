@@ -9,6 +9,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -158,9 +159,14 @@ pub struct BrowsingHistory {
     entries: Vec<HistoryEntry>,
     dirty: bool,
     last_saved: Instant,
+    rev: u64,
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl BrowsingHistory {
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
     pub fn default_path() -> PathBuf {
         if let Some(dir) = HubConfig::multi_udf_override() {
             return dir.join("history.json");
@@ -211,6 +217,26 @@ impl BrowsingHistory {
             entries: merged,
             dirty: false,
             last_saved: Instant::now(),
+            rev: 1,
+            save_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn write_entries_to_disk(path: &Path, entries: Vec<HistoryEntry>) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let doc = HistoryFile { entries };
+        if let Ok(json) = serde_json::to_string_pretty(&doc) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                if fs::rename(&tmp, path).is_err() {
+                    let _ = fs::write(path, &json);
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::write(path, &json);
+            }
         }
     }
 
@@ -218,30 +244,35 @@ impl BrowsingHistory {
         if !self.dirty {
             return;
         }
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let doc = HistoryFile {
-            entries: self.entries.clone(),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&doc) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                if fs::rename(&tmp, &self.path).is_err() {
-                    let _ = fs::write(&self.path, &json);
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = fs::write(&self.path, &json);
-            }
-        }
+        let entries = self.entries.clone();
+        let path = self.path.clone();
+        let lock = self.save_lock.clone();
         self.dirty = false;
         self.last_saved = Instant::now();
+        if let Ok(_g) = lock.lock() {
+            Self::write_entries_to_disk(&path, entries);
+        };
+    }
+
+    pub fn save_async(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let entries = self.entries.clone();
+        let path = self.path.clone();
+        let lock = self.save_lock.clone();
+        self.dirty = false;
+        self.last_saved = Instant::now();
+        std::thread::spawn(move || {
+            if let Ok(_g) = lock.lock() {
+                Self::write_entries_to_disk(&path, entries);
+            }
+        });
     }
 
     pub fn save_if_dirty_due(&mut self) {
         if self.dirty && self.last_saved.elapsed() >= Duration::from_secs(5) {
-            self.save();
+            self.save_async();
         }
     }
 
@@ -290,6 +321,7 @@ impl BrowsingHistory {
             });
         }
         self.dirty = true;
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn update_title(&mut self, url: &str, title: &str) {
@@ -305,6 +337,7 @@ impl BrowsingHistory {
             if e.title != trimmed {
                 e.title = trimmed;
                 self.dirty = true;
+                self.rev = self.rev.wrapping_add(1);
             }
         }
     }
@@ -315,7 +348,8 @@ impl BrowsingHistory {
         self.entries.retain(|x| x.url != canon && x.url != url);
         if self.entries.len() != before {
             self.dirty = true;
-            self.save();
+            self.rev = self.rev.wrapping_add(1);
+            self.save_async();
             true
         } else {
             false
@@ -326,7 +360,8 @@ impl BrowsingHistory {
         if !self.entries.is_empty() || Path::new(&self.path).exists() {
             self.entries.clear();
             self.dirty = true;
-            self.save();
+            self.rev = self.rev.wrapping_add(1);
+            self.save_async();
         }
     }
 
@@ -648,6 +683,7 @@ impl PopupInner {
             let mut ps = PAINTSTRUCT::default();
             let hdc_win = BeginPaint(self.hwnd, &mut ps);
             if hdc_win.0.is_null() {
+                let _ = EndPaint(self.hwnd, &ps);
                 return;
             }
             let mut rc = RECT::default();
@@ -1192,6 +1228,10 @@ unsafe extern "system" fn history_popup_wnd_proc(
         WM_PAINT => {
             if let Ok(mut b) = rc_ref.try_borrow_mut() {
                 b.paint();
+            } else {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }

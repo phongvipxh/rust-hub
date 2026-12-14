@@ -1,6 +1,6 @@
 # RustHub v6.0
 
-Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.54 MB` stripped binary (`1,612,800 bytes`) with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `14.8 MB` host RAM at Overview, `0 MB` host GPU VRAM).
+Ultra-light native **Windows 11** desktop application hub written in pure **Rust + Win32 + Direct2D + WebView2** (`1.55 MB` stripped binary (`1,629,696 bytes`) with compressed PNG multi-res icon & PerMonitorV2/CommonControls6 PE manifest, `0` idle timers when empty, `14.8–25.3 MB` host RAM at Overview, `0 MB` host GPU VRAM).
 
 RustHub mirrors **Microsoft Edge Phoenix Dark** chrome (`#202020` tab strip, `#3B3B3B` seamless active tab + toolbar, `#2B2B2B` omnibox pill & `#60CDFF` focus accent) while unifying **native Rust/desktop apps** (**Stream Tube** native YouTube client, **YT Music (`ytm-rs`)**, **Spotifast**, or any attached desktop window) and **shared-process WebView2 web apps** (**YouTube (WebView2)**, **YT Music (WebView2)**, **Spotify (WebView2)**, **Messenger**, `Facebook`, `Instagram`, `TikTok`, `Threads`, or custom URLs) inside a two-row browser shell featuring an always-visible **URL & Google Search pill**, pinned **Extensions Tray (AdBlock Shield + Filters)**, integrated **History Page (`Ctrl+H`)**, a full **Auto-Sleep Control Center**, and a streamlined **4-category Software Direct2D Settings UI**.
 
@@ -75,11 +75,11 @@ RustHub mirrors **Microsoft Edge Phoenix Dark** chrome (`#202020` tab strip, `#3
 # Run release unit & integration tests (28 suites)
 cargo test --release -- --nocapture
 
-# Build optimized stripped executable (~1.54 MB with embedded icon & PE manifest)
+# Build optimized stripped executable (~1.55 MB with embedded icon & PE manifest)
 cargo build --release
 ```
 
-Deployed binary: `RustHub.exe` (`1,612,800 bytes`, SHA-256 `19620055F0C78DB1791B56395485F62A53284444C7CB757AB7CAC0FAFD39AC6A`).
+Deployed binary: `RustHub.exe` (`1,629,696 bytes`, SHA-256 `3E93F20C358C09706D5866F8D6F54315C1B5CB913A5D9CE51E7D1518C8393E8D`).
 
 ---
 

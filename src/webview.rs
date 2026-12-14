@@ -4,7 +4,7 @@ use crate::favicon;
 use crate::messenger;
 use crate::sponsorblock;
 use crate::sys::{get_process_tree_working_set_bytes, to_wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -357,7 +357,66 @@ unsafe extern "system" fn web_host_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,OptimizationTargetPrediction,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msEdgeVisualSearch,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=3 --disk-cache-size=134217728 --media-cache-size=67108864 --enable-gpu-rasterization --process-per-site --js-flags=--max-old-space-size=256";
+const SHARED_WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msEdgeSidebarV2,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,OptimizationTargetPrediction,InterestFeedContentSuggestions,TrackingProtection3pcd,ThirdPartyStoragePartitioning,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,OmniboxTriggerForPrerender2,PreloadMediaEngagementData,LiveCaption,msEdgeLiveCaption,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWebWidget,msEdgeReadAloud,msEdgeWorkspaces,msEdgeSplitScreen,msEdgeDrop,msEdgeWallet,msEdgeHubApps,msEdgeVisualSearch,msWebOOUI,msPdfOOUI,LensOverlay,AutofillServerCommunication,HeavyAdIntervention,SpeculationRulesPrefetchFuture --enable-features=QuickIntensiveWakeUpThrottlingAfterLoading,UseEcoQoSForBackgroundProcess --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api --no-first-run --no-pings --num-raster-threads=2 --renderer-process-limit=4 --disk-cache-size=134217728 --media-cache-size=67108864 --enable-gpu-rasterization --process-per-site --js-flags=--max-old-space-size=384";
+
+thread_local! {
+    static COM_BORROW_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PENDING_COM_OPS: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+    static FLUSHING_COM_OPS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII depth tracker ensuring WebView2 COM STA IPC never runs while `RefCell<HubApp>` is mutably
+/// borrowed (prevents COM `CCliModalLoop` re-entrancy from silently dropping clicks/timers/hotkeys).
+pub struct ComBorrowGuard;
+
+impl ComBorrowGuard {
+    pub fn enter() -> Self {
+        COM_BORROW_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for ComBorrowGuard {
+    fn drop(&mut self) {
+        let rem = COM_BORROW_DEPTH.with(|d| {
+            let v = d.get().saturating_sub(1);
+            d.set(v);
+            v
+        });
+        if rem == 0 {
+            flush_pending_com_ops();
+        }
+    }
+}
+
+pub fn run_or_defer_com(op: impl FnOnce() + 'static) {
+    if COM_BORROW_DEPTH.with(|d| d.get()) == 0 {
+        op();
+    } else {
+        PENDING_COM_OPS.with(|q| q.borrow_mut().push_back(Box::new(op)));
+    }
+}
+
+pub fn flush_pending_com_ops() {
+    if COM_BORROW_DEPTH.with(|d| d.get()) != 0 {
+        return;
+    }
+    if FLUSHING_COM_OPS.with(|f| f.replace(true)) {
+        return;
+    }
+    while COM_BORROW_DEPTH.with(|d| d.get()) == 0 {
+        let next = PENDING_COM_OPS.with(|q| q.borrow_mut().pop_front());
+        let Some(op) = next else {
+            break;
+        };
+        op();
+    }
+    FLUSHING_COM_OPS.with(|f| f.set(false));
+}
+
+pub fn discard_pending_com_ops() {
+    PENDING_COM_OPS.with(|q| q.borrow_mut().clear());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdblockFilterMode {
@@ -824,7 +883,7 @@ impl WebTabSlot {
             }
         }
         if let Some(ctl) = ctl {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 if need_bounds && valid_size {
                     let local_r = RECT {
                         left: 0,
@@ -837,16 +896,16 @@ impl WebTabSlot {
                 if need_vis {
                     let _ = ctl.SetIsVisible(show_now);
                 }
-            }
+            });
         }
     }
 
     pub fn notify_parent_moved_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let ctl = slot.borrow().controller.clone();
         if let Some(ctl) = ctl {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = ctl.NotifyParentWindowPositionChanged();
-            }
+            });
         }
     }
 
@@ -859,9 +918,9 @@ impl WebTabSlot {
             b.controller.clone()
         };
         if let Some(ctl) = ctl {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = ctl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-            }
+            });
         }
     }
 
@@ -968,13 +1027,13 @@ impl WebTabSlot {
         } else {
             "(function(){try{if(document.pictureInPictureElement)return 'pip';if(window.__rhFlushHiddenVideos)return window.__rhFlushHiddenVideos(false);}catch(e){}return 'ok';})()"
         });
-        unsafe {
+        run_or_defer_com(move || unsafe {
             if wv.ExecuteScript(PCWSTR(flush.as_ptr()), &script_done).is_err() {
                 if gen_arc.load(Ordering::SeqCst) == my_gen {
                     pend_flag.store(false, Ordering::SeqCst);
                 }
             }
-        }
+        });
     }
 
     /// Completes a deferred `TrySuspend` attempt after Chromium's audio/PiP teardown settles.
@@ -1042,16 +1101,21 @@ impl WebTabSlot {
             let def = b.pending_live_opts.borrow_mut().take();
             (wv, def)
         };
-        if let Some(wv) = wv_opt {
-            if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-                unsafe {
-                    let _ = wv3.Resume();
+        if wv_opt.is_some() || deferred.is_some() {
+            let slot_c = slot.clone();
+            run_or_defer_com(move || {
+                if let Some(wv) = wv_opt {
+                    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                        unsafe {
+                            let _ = wv3.Resume();
+                        }
+                    }
                 }
-            }
-        }
-        // Flush any Settings/Messenger update deferred while this tab was suspended so it wakes with fresh options!
-        if let Some((opt, reload_after)) = deferred {
-            Self::apply_live_options_rc_with_reload(slot, &opt, reload_after);
+                // Flush any Settings/Messenger update deferred while this tab was suspended so it wakes with fresh options!
+                if let Some((opt, reload_after)) = deferred {
+                    Self::apply_live_options_rc_with_reload(&slot_c, &opt, reload_after);
+                }
+            });
         }
     }
 
@@ -1080,9 +1144,9 @@ impl WebTabSlot {
             } else {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
             };
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv19.SetMemoryUsageTargetLevel(lvl);
-            }
+            });
         }
     }
 
@@ -1138,27 +1202,27 @@ impl WebTabSlot {
     pub fn go_back_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let wv = slot.borrow().webview.clone();
         if let Some(wv) = wv {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv.GoBack();
-            }
+            });
         }
     }
 
     pub fn go_forward_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let wv = slot.borrow().webview.clone();
         if let Some(wv) = wv {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv.GoForward();
-            }
+            });
         }
     }
 
     pub fn reload_rc(slot: &Rc<RefCell<WebTabSlot>>) {
         let wv = slot.borrow().webview.clone();
         if let Some(wv) = wv {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv.Reload();
-            }
+            });
         }
     }
 
@@ -1182,24 +1246,27 @@ impl WebTabSlot {
             )
         };
         if let Some(wv) = wv {
+            let url_c = url.to_string();
             if msgr_changed {
-                unsafe {
+                let opt_c = opt.clone();
+                let slot_c = slot.clone();
+                run_or_defer_com(move || unsafe {
                     register_document_start_script(
                         &wv,
-                        opt,
+                        &opt_c,
                         new_msgr,
                         is_ephemeral,
                         skip_bg_defer,
                         doc_ids,
                         doc_gen,
-                        PostScriptAction::Navigate(slot.clone()),
+                        PostScriptAction::Navigate(slot_c),
                     );
-                }
+                });
             } else {
-                let w = to_wide(url);
-                unsafe {
+                let w = to_wide(&url_c);
+                run_or_defer_com(move || unsafe {
                     let _ = wv.Navigate(PCWSTR(w.as_ptr()));
-                }
+                });
             }
         }
     }
@@ -1222,9 +1289,9 @@ impl WebTabSlot {
         };
         if let Some(wv) = wv {
             let js = to_wide("try{if(document.fullscreenElement){document.exitFullscreen().catch(function(){});}}catch(e){}");
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
-            }
+            });
         }
     }
 
@@ -1238,9 +1305,9 @@ impl WebTabSlot {
         };
         if let Some(wv) = wv {
             let w = to_wide(json);
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-            }
+            });
         }
     }
 
@@ -1658,9 +1725,9 @@ impl WebTabSlot {
             (ctl, host)
         };
         if let Some(ctl) = ctl {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = ctl.Close();
-            }
+            });
         }
         if !host.0.is_null() {
             unsafe {
@@ -1679,9 +1746,9 @@ impl WebTabSlot {
         self.is_suspended.store(false, Ordering::Relaxed);
         self.suspend_pending.store(false, Ordering::Relaxed);
         if let Some(ctl) = self.controller.take() {
-            unsafe {
+            run_or_defer_com(move || unsafe {
                 let _ = ctl.Close();
-            }
+            });
         }
         self.webview = None;
         if !self.host_hwnd.0.is_null() {
@@ -2325,7 +2392,16 @@ impl SharedWebEngine {
         }
         let options_iface: ICoreWebView2EnvironmentOptions = options_impl.into();
 
-        unsafe {
+        let init_c = self.initializing.clone();
+        let lang_c = self.env_language.clone();
+        let err_c = self.last_error.clone();
+        let env_gen_c = self.env_gen.clone();
+        let gen_snap = *self.env_gen.borrow();
+        let hub_hwnd = self.hub_hwnd;
+        run_or_defer_com(move || unsafe {
+            if *env_gen_c.borrow() != gen_snap || !*init_c.borrow() {
+                return;
+            }
             let hr = create_fn(
                 PCWSTR::null(),
                 PCWSTR(udf_w.as_ptr()),
@@ -2333,13 +2409,13 @@ impl SharedWebEngine {
                 handler.as_raw(),
             );
             if hr.is_err() {
-                *self.initializing.borrow_mut() = false;
-                *self.env_language.borrow_mut() = None;
-                *self.last_error.borrow_mut() =
+                *init_c.borrow_mut() = false;
+                *lang_c.borrow_mut() = None;
+                *err_c.borrow_mut() =
                     Some(format!("CreateCoreWebView2Environment lỗi: 0x{:08X}", hr.0));
-                let _ = PostMessageW(self.hub_hwnd, WM_WEBVIEW_ENV_READY, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(hub_hwnd, WM_WEBVIEW_ENV_READY, WPARAM(0), LPARAM(0));
             }
-        }
+        });
     }
 
     fn spawn_controller_for_slot(
@@ -2628,15 +2704,20 @@ impl SharedWebEngine {
                 Ok(())
             }));
 
-        unsafe {
-            if let Err(e) = env.CreateCoreWebView2Controller(target_hwnd, &handler) {
+        let env_c = env.clone();
+        let slot_run = slot.clone();
+        run_or_defer_com(move || unsafe {
+            if slot_run.borrow().closed {
+                return;
+            }
+            if let Err(e) = env_c.CreateCoreWebView2Controller(target_hwnd, &handler) {
                 // Handle synchronous COM failure (e.g. dead browser environment) -> never hang in "Đang mở..."!
-                slot.borrow_mut().error = Some(format!("WebView2 controller lỗi đồng bộ: {e}"));
-                WebTabSlot::apply_bounds_and_visibility_rc(&slot);
+                slot_run.borrow_mut().error = Some(format!("WebView2 controller lỗi đồng bộ: {e}"));
+                WebTabSlot::apply_bounds_and_visibility_rc(&slot_run);
                 let _ = PostMessageW(hub, WM_WEBVIEW_BROWSER_EXITED, WPARAM(0), LPARAM(0));
                 let _ = PostMessageW(hub, WM_WEBVIEW_TAB_READY, WPARAM(slot_id as usize), LPARAM(0));
             }
-        }
+        });
     }
 }
 
@@ -4770,15 +4851,15 @@ fn build_document_start_script(
       if (isIG || isThreads || isTikTok) {{
         rules.push('html {{ scrollbar-width: thin; }}');
       }}
-      // Freeze idle CSS shimmers, spinning vinyls, story rings & skeleton loaders to 0% GPU while tab is hidden!
-      rules.push('html.__rh_social_hidden *, html.__rh_social_hidden *::before, html.__rh_social_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      // Freeze idle CSS shimmers, spinning vinyls, story rings & skeleton loaders without universal * style recalc!
+      rules.push('html.__rh_social_hidden video, html.__rh_social_hidden canvas, html.__rh_social_hidden svg, html.__rh_social_hidden [class*="animate"], html.__rh_social_hidden [class*="spinner"], html.__rh_social_hidden [class*="skeleton"], html.__rh_social_hidden [class*="shimmer"] {{ animation-play-state: paused !important; transition: none !important; }}');
       if (document.documentElement) document.documentElement.classList.toggle('__rh_social_hidden', Boolean(document.hidden));
     }} else if (isSocial && document.documentElement) {{
       document.documentElement.classList.remove('__rh_social_hidden');
     }}
     if (isGeneralWeb && opt.optMedia) {{
       rules.push('html {{ scrollbar-width: thin; }}');
-      rules.push('html.__rh_gen_hidden *, html.__rh_gen_hidden *::before, html.__rh_gen_hidden *::after {{ animation-play-state: paused !important; transition: none !important; }}');
+      rules.push('html.__rh_gen_hidden video, html.__rh_gen_hidden canvas, html.__rh_gen_hidden svg, html.__rh_gen_hidden [class*="animate"], html.__rh_gen_hidden [class*="spinner"] {{ animation-play-state: paused !important; transition: none !important; }}');
       if (document.documentElement) document.documentElement.classList.toggle('__rh_gen_hidden', Boolean(document.hidden));
     }} else if (isGeneralWeb && document.documentElement) {{
       document.documentElement.classList.remove('__rh_gen_hidden');
@@ -5426,6 +5507,7 @@ fn build_document_start_script(
         }}
       }}
       var metaTimer = 0;
+      var lastMetaFullTs = 0;
       var pendingRoots = new Set();
       var metaObs = new MutationObserver(function(mutations) {{
         if (document.hidden) return;
@@ -5444,8 +5526,17 @@ fn build_document_start_script(
           var o2 = window.__RH_OPT;
           if (!o2 || (!o2.optMedia && !o2.adblock)) {{ pendingRoots.clear(); return; }}
           if (pendingRoots.size > 24) {{
+            var rootsCap = Array.from(pendingRoots).slice(0, 24);
             pendingRoots.clear();
-            scanMetaNode(document);
+            var nowTs = Date.now();
+            if (nowTs - lastMetaFullTs >= 2500) {{
+              lastMetaFullTs = nowTs;
+              scanMetaNode(document);
+            }} else {{
+              for (var rc = 0; rc < rootsCap.length; rc++) {{
+                if (rootsCap[rc].isConnected) scanMetaNode(rootsCap[rc]);
+              }}
+            }}
           }} else {{
             var roots = Array.from(pendingRoots);
             pendingRoots.clear();
@@ -5635,20 +5726,26 @@ fn build_document_start_script(
       function applySocialAdaptivePreload() {{
         if (!isSocial || !window.__RH_OPT || !window.__RH_OPT.autoHd || document.hidden) return;
         var capH = getAdaptiveCapHeight();
-        var weak = (capH <= 720 || stepDownTiers > 0);
+        var weak = (capH <= 480 || (stepDownTiers >= 2 && capH <= 720));
         var vh = window.innerHeight || 900;
         var vids = document.querySelectorAll('video');
+        var plans = [];
         for (var i = 0; i < vids.length; i++) {{
           var v = vids[i];
           if (!v || v.srcObject) continue;
           var r = v.getBoundingClientRect();
           var inView = r.bottom > 0 && r.top < vh && r.width > 80 && r.height > 80;
-          if (inView) {{
-            if (v.preload === 'none' || v.preload === 'metadata') {{
-              try {{ v.preload = 'auto'; }} catch(e) {{}}
+          plans.push([v, inView]);
+        }}
+        for (var j = 0; j < plans.length; j++) {{
+          var v2 = plans[j][0];
+          var inView2 = plans[j][1];
+          if (inView2) {{
+            if (v2.preload === 'none' || v2.preload === 'metadata') {{
+              try {{ v2.preload = 'auto'; }} catch(e) {{}}
             }}
-          }} else if (weak && v.paused) {{
-            try {{ v.preload = 'none'; }} catch(e) {{}}
+          }} else if (weak && !isIG && v2.paused) {{
+            try {{ v2.preload = 'none'; }} catch(e) {{}}
           }}
         }}
       }}
@@ -5859,9 +5956,9 @@ fn build_document_start_script(
       if (musicEl) musicObs.observe(musicEl, {{ subtree: true, childList: true }});
     }}
 
-    // General websites deep optimization: strip prerender/speculationrules bloat, async image decode,
-    // far-below-fold lazy images/iframes, off-screen muted video pause, and 0%-GPU hidden animation freeze.
-    if (isGeneralWeb) {{
+    // General websites deep optimization (top frame only): strip prerender/speculationrules bloat,
+    // async image decode, batched-read far-below-fold lazy images/iframes, off-screen muted video pause.
+    if (isGeneralWeb && isTop) {{
       var genVideoIo = null;
       var genObservedVids = typeof WeakSet === 'function' ? new WeakSet() : null;
       var genPausedTimer = 0;
@@ -5923,40 +6020,48 @@ fn build_document_start_script(
         var et = String(c.effectiveType || '4g').toLowerCase();
         return Boolean(c.saveData || et === 'slow-2g' || et === '2g' || et === '3g' || dl < 4.5 || rtt > 220);
       }}
-      function optGenImg(img, vh, slowNet) {{
-        if (!img.hasAttribute('decoding')) img.decoding = 'async';
-        if (!img.complete && (!img.getAttribute || !img.getAttribute('loading')) && img.getAttribute('fetchpriority') !== 'high') {{
-          var rect = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
-          var thresh = slowNet ? vh * 1.05 : vh * 1.4;
-          if (rect && rect.height > 0 && rect.top > thresh && (!img.closest || !img.closest('header, nav'))) {{
-            img.loading = 'lazy';
-          }}
-        }}
-      }}
-      function optGenFrame(fr, vh, slowNet) {{
-        if (!fr.getAttribute || !fr.getAttribute('loading')) {{
-          var frect = fr.getBoundingClientRect ? fr.getBoundingClientRect() : null;
-          var fthresh = slowNet ? vh * 1.05 : vh * 1.5;
-          if (frect && frect.height > 0 && frect.top > fthresh) {{
-            fr.loading = 'lazy';
-          }}
-        }}
-      }}
-      function optGenVid(v, vh, pipEl, slowNet) {{
-        if (!v || (pipEl && v === pipEl)) return;
-        if (v.paused && (!v.preload || (slowNet && v.preload === 'auto' && !v.autoplay))) {{
-          if (slowNet) {{
-            try {{ v.preload = 'metadata'; }} catch(e) {{}}
-          }} else {{
-            var vrect = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
-            if (vrect && (vrect.top > vh * 1.35 || vrect.bottom < -300)) {{
-              try {{ v.preload = 'metadata'; }} catch(e) {{}}
+      function collectGenTargets(root, vh, slowNet, imgWrites, frameWrites, vidWrites, pipEl) {{
+        if (!root) return;
+        var tag = root.tagName || '';
+        if (tag === 'IMG') {{
+          if (!root.hasAttribute('decoding')) root.decoding = 'async';
+          if ((!root.dataset || !root.dataset.__rhGenOpt) && !root.complete && (!root.getAttribute || !root.getAttribute('loading')) && root.getAttribute('fetchpriority') !== 'high') {{
+            var rect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+            var thresh = slowNet ? vh * 1.05 : vh * 1.4;
+            if (rect && rect.height > 0 && rect.top > thresh && (!root.closest || !root.closest('header, nav'))) {{
+              imgWrites.push(root);
             }}
           }}
+          if (root.dataset) root.dataset.__rhGenOpt = '1';
+          return;
         }}
-        if (genVideoIo && (!genObservedVids || !genObservedVids.has(v))) {{
-          if (genObservedVids) genObservedVids.add(v);
-          genVideoIo.observe(v);
+        if (tag === 'IFRAME') {{
+          if ((!root.dataset || !root.dataset.__rhGenOpt) && (!root.getAttribute || !root.getAttribute('loading'))) {{
+            var frect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+            var fthresh = slowNet ? vh * 1.05 : vh * 1.5;
+            if (frect && frect.height > 0 && frect.top > fthresh) {{
+              frameWrites.push(root);
+            }}
+          }}
+          if (root.dataset) root.dataset.__rhGenOpt = '1';
+          return;
+        }}
+        if (tag === 'VIDEO') {{
+          ensureGenVideoIo();
+          if (root !== pipEl && root.paused && (!root.preload || (slowNet && root.preload === 'auto' && !root.autoplay))) {{
+            if (slowNet) {{
+              vidWrites.push(root);
+            }} else {{
+              var vrect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+              if (vrect && (vrect.top > vh * 1.35 || vrect.bottom < -300)) {{
+                vidWrites.push(root);
+              }}
+            }}
+          }}
+          if (genVideoIo && (!genObservedVids || !genObservedVids.has(root))) {{
+            if (genObservedVids) genObservedVids.add(root);
+            genVideoIo.observe(root);
+          }}
         }}
       }}
       function optimizeGeneralNode(root) {{
@@ -5965,23 +6070,25 @@ fn build_document_start_script(
         if (!window.__RH_OPT || !window.__RH_OPT.optMedia) return;
         var vh = window.innerHeight || 900;
         var slowNet = isSlowConn();
-        var tag = root.tagName || '';
-        if (tag === 'IMG') {{ optGenImg(root, vh, slowNet); }}
-        else if (tag === 'IFRAME') {{ optGenFrame(root, vh, slowNet); }}
-        else if (tag === 'VIDEO') {{
-          ensureGenVideoIo();
-          optGenVid(root, vh, document.pictureInPictureElement || null, slowNet);
+        var pipEl = document.pictureInPictureElement || null;
+        var imgWrites = [];
+        var frameWrites = [];
+        var vidWrites = [];
+        // Read phase FIRST (zero interleaved forced synchronous reflow!)
+        collectGenTargets(root, vh, slowNet, imgWrites, frameWrites, vidWrites, pipEl);
+        if (root.querySelectorAll) {{
+          var imgs = root.querySelectorAll('img:not([data-__rh-gen-opt])');
+          for (var i = 0; i < imgs.length; i++) collectGenTargets(imgs[i], vh, slowNet, imgWrites, frameWrites, vidWrites, pipEl);
+          var frames = root.querySelectorAll('iframe:not([data-__rh-gen-opt])');
+          for (var f = 0; f < frames.length; f++) collectGenTargets(frames[f], vh, slowNet, imgWrites, frameWrites, vidWrites, pipEl);
+          var vids = root.querySelectorAll('video');
+          for (var j = 0; j < vids.length; j++) collectGenTargets(vids[j], vh, slowNet, imgWrites, frameWrites, vidWrites, pipEl);
         }}
-        if (!root.querySelectorAll) return;
-        var imgs = root.querySelectorAll('img');
-        for (var i = 0; i < imgs.length; i++) optGenImg(imgs[i], vh, slowNet);
-        var frames = root.querySelectorAll('iframe');
-        for (var f = 0; f < frames.length; f++) optGenFrame(frames[f], vh, slowNet);
-        var vids = root.querySelectorAll('video');
-        if (vids.length) {{
-          ensureGenVideoIo();
-          var pipEl = document.pictureInPictureElement || null;
-          for (var j = 0; j < vids.length; j++) optGenVid(vids[j], vh, pipEl, slowNet);
+        // Write phase AFTER all geometry reads
+        for (var wi = 0; wi < imgWrites.length; wi++) imgWrites[wi].loading = 'lazy';
+        for (var wf = 0; wf < frameWrites.length; wf++) frameWrites[wf].loading = 'lazy';
+        for (var wv = 0; wv < vidWrites.length; wv++) {{
+          try {{ vidWrites[wv].preload = 'metadata'; }} catch(e) {{}}
         }}
       }}
       var genConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
@@ -6030,6 +6137,7 @@ fn build_document_start_script(
       }});
       optimizeGeneralNode(document);
       var genTimer = 0;
+      var lastGenFullTs = 0;
       var genRoots = new Set();
       var genObs = new MutationObserver(function(mutations) {{
         if (document.hidden || !window.__RH_OPT || (!window.__RH_OPT.optMedia && !window.__RH_OPT.adblock)) return;
@@ -6044,8 +6152,17 @@ fn build_document_start_script(
           genTimer = 0;
           if (document.hidden || !window.__RH_OPT || (!window.__RH_OPT.optMedia && !window.__RH_OPT.adblock)) {{ genRoots.clear(); return; }}
           if (genRoots.size > 24) {{
+            var capArr = Array.from(genRoots).slice(0, 24);
             genRoots.clear();
-            optimizeGeneralNode(document);
+            var nowG = Date.now();
+            if (nowG - lastGenFullTs >= 2500) {{
+              lastGenFullTs = nowG;
+              optimizeGeneralNode(document);
+            }} else {{
+              for (var rg = 0; rg < capArr.length; rg++) {{
+                if (capArr[rg].isConnected) optimizeGeneralNode(capArr[rg]);
+              }}
+            }}
           }} else {{
             var arr = Array.from(genRoots);
             genRoots.clear();
